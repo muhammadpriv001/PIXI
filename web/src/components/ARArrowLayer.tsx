@@ -109,11 +109,11 @@ export default function ARArrowLayer() {
   return (
     <div
       ref={wrapRef}
-      className="pointer-events-none fixed left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 transition-opacity duration-500"
+      className="hud-navigation-cue pointer-events-none fixed left-1/2 -translate-x-1/2 flex flex-col items-center gap-2 transition-opacity duration-500"
       style={{
         zIndex: 11,
         opacity: 0,
-        top: "12%",
+        top: "22%",
       }}
     >
       {/* 2D chevron arrow */}

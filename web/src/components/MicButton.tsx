@@ -3,8 +3,8 @@
 import { useStore } from "@/lib/store";
 
 /**
- * Floating mic button for mobile (no keyboard).
- * Dispatches the same spacebar press/release events that VoiceController listens to.
+ * Floating mic button positioned at the HUD chin — 
+ * bottom center, just above the lower HUD border frame.
  */
 export default function MicButton() {
   const listening = useStore((s) => s.listening);
@@ -20,23 +20,22 @@ export default function MicButton() {
       onPointerDown={() => fire("keydown")}
       onPointerUp={() => fire("keyup")}
       onPointerCancel={() => fire("keyup")}
-      className={`fixed bottom-6 right-4 z-30 flex h-14 w-14 items-center justify-center rounded-full border-2 transition-all duration-200 md:bottom-8 md:right-8 ${
+      className={`hud-mic-button fixed left-1/2 -translate-x-1/2 flex h-11 w-11 items-center justify-center rounded-full border-2 transition-all duration-200 select-none ${
         listening
-          ? "mic-pulse border-red-400/60 bg-red-500/30 shadow-[0_0_20px_rgba(239,68,68,0.4)]"
-          : "border-cyan-400/30 bg-black/60 shadow-[0_0_20px_rgba(34,211,238,0.15)] backdrop-blur-md hover:border-cyan-400/50 hover:bg-cyan-500/10"
+          ? "mic-pulse border-red-400/80 bg-red-500/40 shadow-[0_0_20px_rgba(239,68,68,0.6)]"
+          : "border-cyan-400/50 bg-black/70 shadow-[0_0_20px_rgba(34,211,238,0.3)] backdrop-blur-md hover:border-cyan-400 hover:bg-cyan-500/20"
       }`}
-      style={{ zIndex: 28 }}
+      style={{ zIndex: 30, bottom: "7%" }}
       aria-label={listening ? "Stop listening" : "Hold to talk"}
     >
       {listening ? (
-        /* Animated sound waves */
-        <div className="flex items-center gap-[3px]">
+        <div className="flex items-center gap-[2px]">
           {[0, 1, 2, 3, 4].map((i) => (
             <div
               key={i}
-              className="w-[3px] rounded-full bg-red-300"
+              className="w-[2.5px] rounded-full bg-red-300"
               style={{
-                height: `${10 + Math.random() * 14}px`,
+                height: `${8 + Math.random() * 12}px`,
                 animation: `hud-mic-bar ${0.4 + i * 0.1}s ease-in-out infinite alternate`,
                 animationDelay: `${i * 0.08}s`,
               }}
@@ -44,10 +43,9 @@ export default function MicButton() {
           ))}
         </div>
       ) : (
-        /* Mic icon */
         <svg
-          width="22"
-          height="22"
+          width="18"
+          height="18"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"

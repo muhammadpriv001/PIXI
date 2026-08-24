@@ -165,6 +165,19 @@ function dedupeMerge(a: PlaceResult[], b: PlaceResult[]): PlaceResult[] {
   return out.slice(0, 10);
 }
 
+function sortByProximity(
+  places: PlaceResult[],
+  lat: number,
+  lng: number
+): PlaceResult[] {
+  return [...places].sort(
+    (a, b) =>
+      (a.location.lat - lat) ** 2 +
+      (a.location.lng - lng) ** 2 -
+      ((b.location.lat - lat) ** 2 + (b.location.lng - lng) ** 2)
+  );
+}
+
 async function nominatimSearch(q: string): Promise<PlaceResult[]> {
   const wait = 1100 - (Date.now() - lastFallbackCallAt);
   if (wait > 0) await new Promise((r) => setTimeout(r, wait));
@@ -213,7 +226,7 @@ async function overpassCategorySearch(
   const tagExprs = Array.from(
     new Set(
       tags.map((t) => {
-        const [k, v] = t.split(":");
+        const [k] = t.split(":");
         const values = tags
           .filter((x) => x.startsWith(`${k}:`))
           .map((x) => x.split(":")[1]);
@@ -314,7 +327,7 @@ export async function GET(request: NextRequest) {
   if (categoryTags && hasCoords) {
     const categoryPlaces = await overpassCategorySearch(categoryTags, lat, lng);
     if (categoryPlaces.length) {
-      return NextResponse.json(categoryPlaces, {
+      return NextResponse.json(sortByProximity(categoryPlaces, lat, lng), {
         headers: { "Cache-Control": "no-store" },
       });
     }
@@ -333,7 +346,7 @@ export async function GET(request: NextRequest) {
     ]);
     const merged = dedupeMerge(photonPlaces, maptilerPlaces);
     if (merged.length) {
-      return NextResponse.json(merged, {
+      return NextResponse.json(sortByProximity(merged, lat, lng), {
         headers: { "Cache-Control": "no-store" },
       });
     }
@@ -344,9 +357,12 @@ export async function GET(request: NextRequest) {
   // 3. Last resort: Nominatim.
   try {
     const places = await nominatimSearch(q);
-    return NextResponse.json(places, {
+    return NextResponse.json(
+      hasCoords ? sortByProximity(places, lat, lng) : places,
+      {
       headers: { "Cache-Control": "no-store" },
-    });
+      }
+    );
   } catch (err) {
     console.error("geocode failed", err);
     return NextResponse.json({ error: "Search failed" }, { status: 502 });

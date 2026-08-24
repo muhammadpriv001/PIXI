@@ -281,12 +281,13 @@ export default function VoiceController() {
         return;
       }
 
-      store.setPendingIntent(intent);
+      store.setPendingIntent(null);
       speak(
         intent.action === "navigate"
-          ? `Navigate to ${intent.query}? Press Enter to confirm.`
-          : `Search for ${intent.query}? Press Enter to confirm.`
+          ? `Navigating to ${intent.query}.`
+          : `Searching for ${intent.query}.`
       );
+      await exec(intent);
     } catch (err) {
       console.error("intent parse error", err);
       store.setStatusMessage("Could not interpret that command.");
