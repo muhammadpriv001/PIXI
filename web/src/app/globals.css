@@ -19,6 +19,7 @@
 html,
 body {
   height: 100%;
+  width: 100%;
   overflow: hidden;
   overscroll-behavior: none;
 }
@@ -29,15 +30,63 @@ body {
   font-family: var(--font-sans), Arial, Helvetica, sans-serif;
 }
 
-aside::-webkit-scrollbar,
-aside *::-webkit-scrollbar {
-  display: none;
+/* Desktop and laptop HUDs fill their available viewport. */
+.hud-stage {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
 }
 
-aside,
-aside * {
-  scrollbar-width: none;
-  -ms-overflow-style: none;
+/* Phones keep the desktop 16:9 composition, letterboxed against the black body. */
+@media (max-width: 767px), (hover: none) and (pointer: coarse) {
+  .hud-stage {
+    top: 50%;
+    left: 50%;
+    width: min(100vw, 177.777778dvh);
+    height: auto;
+    aspect-ratio: 1920 / 1080;
+    transform: translate(-50%, -50%);
+  }
+
+  /* VR/mobile HUD elements stay visually compact inside the 1920x1080 stage. */
+  .hud-header,
+  .hud-telemetry,
+  .hud-route-readout,
+  .hud-control-panel,
+  #hud-minimap,
+  .hud-mic-button,
+  .hud-navigation-cue {
+    scale: 0.72;
+  }
+
+  .hud-header {
+    transform-origin: top left;
+  }
+
+  .hud-telemetry,
+  .hud-route-readout,
+  .hud-control-panel {
+    transform-origin: top right;
+  }
+
+  #hud-minimap,
+  .hud-mic-button,
+  .hud-navigation-cue {
+    transform-origin: center;
+  }
+}
+
+/* ══ Hide scrollbars across the entire website ══ */
+*::-webkit-scrollbar {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+}
+
+* {
+  scrollbar-width: none !important;
+  -ms-overflow-style: none !important;
 }
 
 /* ══ Futuristic HUD animations ══ */
@@ -48,15 +97,6 @@ aside * {
   }
   to {
     transform: rotate(360deg);
-  }
-}
-
-@keyframes hud-scanline {
-  0% {
-    transform: translateY(-100%);
-  }
-  100% {
-    transform: translateY(100vh);
   }
 }
 
@@ -82,25 +122,6 @@ aside * {
   }
 }
 
-@keyframes hud-glow-breathe {
-  0%,
-  100% {
-    opacity: 0.3;
-  }
-  50% {
-    opacity: 0.6;
-  }
-}
-
-@keyframes hud-border-trace {
-  0% {
-    background-position: 0% 50%;
-  }
-  100% {
-    background-position: 200% 50%;
-  }
-}
-
 /* ── Scanline overlay effect ── */
 .hud-scanlines::before {
   content: "";
@@ -112,8 +133,8 @@ aside * {
     0deg,
     transparent,
     transparent 2px,
-    rgba(34, 211, 238, 0.015) 2px,
-    rgba(34, 211, 238, 0.015) 4px
+    rgba(34, 211, 238, 0.012) 2px,
+    rgba(34, 211, 238, 0.012) 4px
   );
 }
 
@@ -127,8 +148,8 @@ aside * {
   background: radial-gradient(
     ellipse at center,
     transparent 55%,
-    rgba(0, 0, 0, 0.5) 85%,
-    rgba(0, 0, 0, 0.8) 100%
+    rgba(0, 0, 0, 0.4) 85%,
+    rgba(0, 0, 0, 0.75) 100%
   );
 }
 
@@ -146,23 +167,31 @@ aside * {
 .hud-glass {
   background: linear-gradient(
     to bottom,
-    rgba(9, 26, 46, 0.45),
-    rgba(12, 36, 64, 0.2)
+    rgba(9, 26, 46, 0.75),
+    rgba(12, 36, 64, 0.5)
   );
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
-  border-right: 1px solid rgba(34, 211, 238, 0.12);
-  box-shadow: inset -20px 0 40px -30px rgba(34, 211, 238, 0.2);
+  border: 1px solid rgba(34, 211, 238, 0.25);
+  box-shadow: 0 0 30px rgba(0, 0, 0, 0.8), inset 0 0 20px rgba(34, 211, 238, 0.1);
 }
 
 /* ── HUD data readout styling ── */
 .hud-readout {
   font-family: var(--font-geist-mono), "Courier New", monospace;
   letter-spacing: 0.12em;
-  text-shadow: 0 0 8px var(--hud-glow);
+  text-shadow: 0 0 10px rgba(34, 211, 238, 0.9), 0 0 20px rgba(34, 211, 238, 0.4), 0 2px 4px rgba(0, 0, 0, 0.9);
 }
 
-/* ── Hide leaflet controls in circular minimap ── */
+/* Keep long destination names inside the compact telemetry block. */
+.hud-route-destination {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+/* ── Hide leaflet controls ── */
 .leaflet-control-container {
   display: none !important;
 }

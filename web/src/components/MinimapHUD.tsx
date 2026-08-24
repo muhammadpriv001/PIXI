@@ -5,17 +5,25 @@ import L from "leaflet";
 import "leaflet/dist/leaflet.css";
 import { useStore } from "@/lib/store";
 
-/* ── Free dark tiles — no API key needed ── */
 const TILE_URL =
   "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png";
 const TILE_ATTRIBUTION =
   '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/">CARTO</a>';
 
-/* ── Neon glow colors ── */
 const CYAN = "#22d3ee";
 const CYAN_DIM = "rgba(34,211,238,0.25)";
 const ORANGE = "#f97316";
 const ROUTE_GLOW = "#67e8f9";
+
+/*
+ * HUD png ring center (percentage of the image):
+ *   Original image: 1529×861
+ *   Ring center approx: x≈200/1529 ≈ 13.1%, y≈660/861 ≈ 76.7%
+ *   Ring radius approx: 100px in a 1529-wide image ≈ 6.5%
+ *
+ * Since we stretch with object-fill, these percentages
+ * map directly to viewport percentages.
+ */
 
 export default function MinimapHUD() {
   const mapDivRef = useRef<HTMLDivElement>(null);
@@ -99,7 +107,6 @@ export default function MinimapHUD() {
       });
     }
 
-    // Ensure Leaflet tile calculations stay sharp
     map.invalidateSize();
   }, [position, recenterNonce]);
 
@@ -113,7 +120,6 @@ export default function MinimapHUD() {
     }
     layer.clearLayers();
 
-    // Accuracy ring
     if (positionAccuracy && positionAccuracy < 800) {
       L.circle([position.lat, position.lng], {
         radius: positionAccuracy,
@@ -134,7 +140,6 @@ export default function MinimapHUD() {
 
     const dest = route?.destination ?? selectedPlace?.location ?? null;
 
-    // Route glow line (wider, dimmer)
     if (route && route.points.length > 1) {
       L.polyline(
         route.points.map((p) => [p.lat, p.lng] as [number, number]),
@@ -147,7 +152,6 @@ export default function MinimapHUD() {
         }
       ).addTo(layer);
 
-      // Route core line
       L.polyline(
         route.points.map((p) => [p.lat, p.lng] as [number, number]),
         {
@@ -160,9 +164,7 @@ export default function MinimapHUD() {
       ).addTo(layer);
     }
 
-    // Destination marker
     if (dest) {
-      // Outer glow
       L.circleMarker([dest.lat, dest.lng], {
         radius: 12,
         color: ORANGE,
@@ -170,7 +172,6 @@ export default function MinimapHUD() {
         fillColor: ORANGE,
         fillOpacity: 0.25,
       }).addTo(layer);
-      // Inner dot
       L.circleMarker([dest.lat, dest.lng], {
         radius: 6,
         color: "#fff",
@@ -192,28 +193,29 @@ export default function MinimapHUD() {
     }
   }, [route, selectedPlace]);
 
+  /*
+   * Position: center of the HUD ring in the png is at ~13.1% from left, ~76.7% from top.
+   * The ring diameter is roughly 13vw (responsive).
+   * We use transform: translate(-50%, -50%) to center the element on that point.
+   */
   return (
     <div
       id="hud-minimap"
-      className="fixed bottom-5 left-5 aspect-square w-[min(38vh,320px)] select-none"
-      style={{ zIndex: 15 }}
+      className="fixed select-none rounded-full overflow-hidden"
+      style={{
+        zIndex: 15,
+        left: "16.2%",
+        top: "80.5%",
+        width: "min(14.5vw, 185px)",
+        height: "min(14.5vw, 185px)",
+        transform: "translate(-50%, -50%)",
+        border: "2.5px solid rgba(18, 97, 167, 1)",
+        boxShadow:
+          "0 0 0 1px rgba(165, 243, 252, 0.95), 0 0 0 3px rgba(8, 47, 73, 0.8), 0 0 18px rgba(34, 211, 238, 0.42), 0 0 36px rgba(14, 165, 233, 0.2), inset 1px 1px 2px rgba(207, 250, 254, 0.65), inset -3px -3px 5px rgba(8, 47, 73, 0.9)",
+      }}
     >
-      {/* Outer ring glow */}
-      <div
-        className="absolute -inset-1 rounded-full"
-        style={{
-          background:
-            "conic-gradient(from 0deg, transparent 0%, rgba(34,211,238,0.15) 25%, transparent 50%, rgba(34,211,238,0.1) 75%, transparent 100%)",
-          animation: "hud-ring-spin 12s linear infinite",
-        }}
-      />
-
-      {/* Border ring */}
-      <div className="absolute inset-0 rounded-full border-2 border-cyan-400/30 shadow-[0_0_40px_rgba(34,211,238,0.2),inset_0_0_30px_rgba(0,0,0,0.6)]" />
-
-      {/* Circular Clipping Mask */}
-      <div className="absolute inset-[2px] rounded-full overflow-hidden" style={{ zIndex: 1 }}>
-        {/* Rotated Container for Map */}
+      {/* Circular Mask for Map Tiles */}
+      <div className="absolute inset-0 rounded-full overflow-hidden">
         <div
           ref={rotateRef}
           className="absolute -inset-[30%] w-[160%] h-[160%] will-change-transform"
@@ -228,88 +230,80 @@ export default function MinimapHUD() {
           />
         </div>
       </div>
-          
-          {/* Compass Ring Container (Rotates with Map) */}
-          <div ref={compassRingRef} className="absolute inset-0 pointer-events-none will-change-transform" style={{ zIndex: 2, transformOrigin: "center center" }}>
-            {/* North indicator */}
-            <div className="absolute left-1/2 top-1 -translate-x-1/2 flex flex-col items-center">
-              <div
-                className="h-0 w-0"
-                style={{
-                  borderLeft: "5px solid transparent",
-                  borderRight: "5px solid transparent",
-                  borderBottom: "8px solid #22d3ee",
-                  filter: "drop-shadow(0 0 4px rgba(34,211,238,0.9))",
-                }}
-              />
-              <span className="mt-0.5 text-[9px] font-black tracking-widest text-cyan-300" style={{ textShadow: "0 0 6px rgba(34,211,238,0.8)" }}>
-                N
+
+      {/* Compass Ring Container (Rotates with Map) */}
+      <div
+        ref={compassRingRef}
+        className="absolute inset-0 pointer-events-none will-change-transform"
+        style={{ zIndex: 2, transformOrigin: "center center" }}
+      >
+        <div className="absolute left-1/2 top-0.5 -translate-x-1/2 flex flex-col items-center">
+          <div
+            className="h-0 w-0"
+            style={{
+              borderLeft: "4px solid transparent",
+              borderRight: "4px solid transparent",
+              borderBottom: "6px solid #22d3ee",
+              filter: "drop-shadow(0 0 4px rgba(34,211,238,0.9))",
+            }}
+          />
+          <span
+            className="text-[7px] font-black tracking-widest text-cyan-300"
+            style={{ textShadow: "0 0 6px rgba(34,211,238,0.8)" }}
+          >
+            N
+          </span>
+        </div>
+
+        {(["E", "S", "W"] as const).map((dir, i) => {
+          const angle = (i + 1) * 90;
+          return (
+            <div
+              key={dir}
+              className="absolute"
+              style={{
+                top: "50%",
+                left: "50%",
+                transform: `rotate(${angle}deg) translateY(-45%) rotate(-${angle}deg)`,
+                transformOrigin: "0 0",
+                marginLeft: "-0.2rem",
+                marginTop: "-0.4rem",
+              }}
+            >
+              <span
+                className="text-[8px] font-bold tracking-wider text-cyan-400/80"
+                style={{ textShadow: "0 0 4px rgba(0,0,0,0.9)" }}
+              >
+                {dir}
               </span>
             </div>
+          );
+        })}
+      </div>
 
-            {/* Compass cardinal points around the ring */}
-            {(["E", "S", "W"] as const).map((dir, i) => {
-              const angle = (i + 1) * 90; // E=90, S=180, W=270
-              return (
-                <div
-                  key={dir}
-                  className="absolute"
-                  style={{
-                    top: "50%",
-                    left: "50%",
-                    transform: `rotate(${angle}deg) translateY(-46%) rotate(-${angle}deg)`,
-                    transformOrigin: "0 0",
-                    marginLeft: "-0.25rem", // offset for centering letter
-                    marginTop: "-0.5rem"
-                  }}
-                >
-                  <span className="text-[10px] font-bold tracking-wider text-cyan-400/70" style={{ textShadow: "0 0 4px rgba(0,0,0,0.8)" }}>
-                    {dir}
-                  </span>
-                </div>
-              );
-            })}
-          </div>
-
-        {/* Inner ring overlay */}
-        <div className="pointer-events-none absolute inset-[2px] rounded-full ring-1 ring-inset ring-cyan-400/10" style={{ zIndex: 3 }} />
-
-        {/* Center player chevron (always points up = forward) */}
-        <div className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2" style={{ zIndex: 10 }}>
-          <svg
-            width="36"
-            height="36"
-            viewBox="0 0 24 24"
-            style={{ filter: "drop-shadow(0 0 8px rgba(34,211,238,0.9)) drop-shadow(0 0 16px rgba(34,211,238,0.4))" }}
-          >
-            <path
-              d="M12 2 L18 20 L12 16 L6 20 Z"
-              fill="#67e8f9"
-              stroke="#0e7490"
-              strokeWidth="0.8"
-              opacity="0.95"
-            />
-          </svg>
-        </div>
-
-        {/* Crosshair rings */}
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center" style={{ zIndex: 10 }}>
-          <div className="h-3 w-3 rounded-full border border-cyan-400/20" />
-        </div>
-
+      {/* Center player chevron */}
       <div
-        className="pointer-events-none absolute -top-1 left-1/2 -translate-x-1/2"
-        style={{
-          width: "10px",
-          height: "10px",
-          transform: "translateX(-50%) rotate(45deg)",
-          borderLeft: "2px solid rgba(34,211,238,0.7)",
-          borderTop: "2px solid rgba(34,211,238,0.7)",
-          background: "rgba(0,0,0,0.7)",
-          borderRadius: "3px 0 0 0",
-          zIndex: 20
-        }}
-      />
+        className="pointer-events-none absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+        style={{ zIndex: 10 }}
+      >
+        <svg
+          width="26"
+          height="26"
+          viewBox="0 0 24 24"
+          style={{
+            filter:
+              "drop-shadow(0 0 8px rgba(34,211,238,0.9)) drop-shadow(0 0 16px rgba(34,211,238,0.4))",
+          }}
+        >
+          <path
+            d="M12 2 L18 20 L12 16 L6 20 Z"
+            fill="#67e8f9"
+            stroke="#0e7490"
+            strokeWidth="0.8"
+            opacity="0.95"
+          />
+        </svg>
+      </div>
     </div>
   );
 }

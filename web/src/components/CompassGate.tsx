@@ -33,9 +33,14 @@ function getOrientationCtor(): OrientationCtor | undefined {
 }
 
 export default function CompassGate() {
-  const [showButton, setShowButton] = useState(false);
+  // iOS requires a user gesture for permission; other platforms auto-start.
+  const [showButton, setShowButton] = useState(
+    () =>
+      typeof window !== "undefined" &&
+      !!getOrientationCtor()?.requestPermission &&
+      navigator.maxTouchPoints > 0
+  );
   const [busy, setBusy] = useState(false);
-  const [compassActive, setCompassActive] = useState(false);
   const listenersRef = useRef<Array<{ event: string; handler: EventListener }>>(
     []
   );
@@ -43,13 +48,6 @@ export default function CompassGate() {
   const lastUpdateRef = useRef(0);
 
   const lastCompassAt = useStore((s) => s.lastCompassAt);
-
-  useEffect(() => {
-    if (lastCompassAt > 0) {
-      setShowButton(false);
-      setCompassActive(true);
-    }
-  }, [lastCompassAt]);
 
 const getScreenAngle = (): number => {
   if (typeof window !== "undefined") {
@@ -90,22 +88,6 @@ const getScreenAngle = (): number => {
     }
 
     useStore.getState().setHeading(smoothedRef.current, "compass");
-
-    // Broadcast mobile phone compass to PC server
-    if (now - lastUpdateRef.current > 100) {
-      const pos = useStore.getState().position;
-      const acc = useStore.getState().positionAccuracy;
-      void fetch("/api/sensor-sync", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          heading: smoothedRef.current,
-          lat: pos?.lat,
-          lng: pos?.lng,
-          accuracy: acc,
-        }),
-      }).catch(() => {});
-    }
   }, []);
 
   /** Start listening to compass events */
@@ -159,8 +141,6 @@ const getScreenAngle = (): number => {
       { event: "deviceorientationabsolute", handler: absoluteHandler },
       { event: "deviceorientation", handler: orientationHandler },
     ];
-
-    setCompassActive(true);
   }, [applyHeading]);
 
   /** Auto-start on Android (no permission needed) */
@@ -170,21 +150,10 @@ const getScreenAngle = (): number => {
     // Android: no requestPermission → just start immediately
     if (!ctor?.requestPermission) {
       startCompass();
-
-      // Verify compass is actually firing after 2 seconds
-      const checkTimer = setTimeout(() => {
-        if (useStore.getState().lastCompassAt === 0) {
-          // Compass didn't fire — device may not have a magnetometer
-          // or the browser blocks it. Don't show error, GPS heading works.
-          setCompassActive(false);
-        }
-      }, 2000);
-
-      return () => clearTimeout(checkTimer);
+      return;
     }
 
-    // iOS: needs user gesture for permission
-    if (navigator.maxTouchPoints > 0) setShowButton(true);
+    // iOS: needs user gesture for permission (button shown via initial state)
 
     // Try to auto-enable on first tap anywhere
     const tryAutoEnable = () => {
@@ -202,32 +171,7 @@ const getScreenAngle = (): number => {
     };
     window.addEventListener("pointerdown", tryAutoEnable);
 
-    // Laptop PC fallback: poll sensor sync server to receive live phone compass
-    const syncInterval = setInterval(async () => {
-      // Only poll if desktop hasn't received local compass event in last 2 seconds
-      if (Date.now() - useStore.getState().lastCompassAt > 2000) {
-        try {
-          const res = await fetch("/api/sensor-sync");
-          if (res.ok) {
-            const data = await res.json();
-            if (
-              typeof data.heading === "number" &&
-              Date.now() - data.updatedAt < 5000
-            ) {
-              useStore.getState().setHeading(data.heading, "compass");
-              if (typeof data.lat === "number" && typeof data.lng === "number") {
-                useStore.getState().setPosition(data.lat, data.lng, data.accuracy || 10);
-              }
-            }
-          }
-        } catch {
-          /* offline or server issue */
-        }
-      }
-    }, 100);
-
     return () => {
-      clearInterval(syncInterval);
       window.removeEventListener("pointerdown", tryAutoEnable);
     };
   }, [startCompass]);
@@ -238,7 +182,6 @@ const getScreenAngle = (): number => {
     if (!wsUrl || typeof window === "undefined") return;
 
     const sockets: WebSocket[] = [];
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
     const connect = () => {
       let baseUrl = wsUrl.trim();
@@ -372,7 +315,6 @@ const getScreenAngle = (): number => {
           s.close();
         } catch {}
       }
-      if (reconnectTimer) clearTimeout(reconnectTimer);
     };
   }, [applyHeading]);
 
@@ -405,7 +347,8 @@ const getScreenAngle = (): number => {
     }
   };
 
-  if (!showButton) return null;
+  // Hide the prompt as soon as live compass data arrives.
+  if (!showButton || lastCompassAt > 0) return null;
 
   return (
     <button

@@ -20,7 +20,7 @@ Rules:
 function fallbackParse(transcript: string): Intent {
   const t = transcript.trim().toLowerCase();
   const navMatch = t.match(
-    /^(?:ok |hey )?(?:navigate|directions?|route|take me|drive me|go|head|get me)\s+(?:to|towards)?\s*(?:the )?(.+)$/
+    /^(?:ok |hey )?(?:(?:start|begin)\s+)?(?:navigate|navigation|directions?|route|take me|drive me|go|head|get me)\s+(?:to|towards)?\s*(?:the )?(.+)$/
   );
   if (navMatch) return { action: "navigate", query: navMatch[1], confidence: 0.7 };
   const searchMatch = t.match(
@@ -109,6 +109,13 @@ export async function POST(request: NextRequest) {
   }
   if (!transcript || !transcript.trim()) {
     return NextResponse.json({ error: "empty transcript" }, { status: 400 });
+  }
+
+  // Handle unambiguous navigation language locally so an LLM outage or an
+  // overly conservative model response cannot block hands-free routing.
+  const fallbackIntent = fallbackParse(transcript);
+  if (fallbackIntent.action !== "unknown") {
+    return NextResponse.json(fallbackIntent);
   }
 
   const groqKey = process.env.GROQ_API_KEY;
