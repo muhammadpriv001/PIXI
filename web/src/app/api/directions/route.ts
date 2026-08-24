@@ -69,8 +69,11 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "invalid coordinates" }, { status: 400 });
   }
 
-  const url = `${OSRM_URL}/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=polyline&steps=true`;
+  console.log('[API DIRECTIONS] Request:', { origin, destination, destName, from, to });
 
+  const url = `${OSRM_URL}/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=polyline&steps=true`;
+  
+  console.log('[API DIRECTIONS] Calling OSRM:', url);
   try {
     const res = await fetch(url, { cache: "no-store" });
     const data = (await res.json()) as {
