@@ -2,6 +2,18 @@
 
 import { create } from "zustand";
 import type { Intent, PlaceResult, RouteData } from "./types";
+import { formatDuration } from "./geo";
+
+function speak(text: string) {
+  try {
+    const u = new SpeechSynthesisUtterance(text);
+    u.rate = 1.05;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(u);
+  } catch {
+    /* speech synthesis unavailable */
+  }
+}
 
 export type HeadingSource = "gps" | "compass" | "manual" | "route";
 
@@ -156,16 +168,48 @@ export const useStore = create<AppState>((set, get) => ({
         target = places[0];
       }
 
-      if (intent.action === "search") {
-        set({
-          selectedPlace: target,
-          route: null,
-          statusMessage: `Found ${target.name}, ${target.address}.`,
-        });
+if (intent.action === "search") {
+      set({
+        selectedPlace: target,
+        route: null,
+        statusMessage: `Found ${target.name}, ${target.address}.`,
+      });
+      return;
+    }
+
+    if (intent.action === "eta") {
+      const query = intent.query?.trim();
+      if (!query) return;
+      // Search for the place using the query and user location
+      const params = new URLSearchParams({ q: query });
+      if (intent.placeId) params.set("place_id", intent.placeId);
+      params.set("lat", String(pos.lat));
+      params.set("lng", String(pos.lng));
+      const res = await fetch(`/api/places?${params}`);
+      if (!res.ok) throw new Error(`places ${res.status}`);
+      const places: PlaceResult[] = await res.json();
+      if (!places.length) {
+        set({ statusMessage: `No results for “${query}”.` });
         return;
       }
-
+      // Use the nearest place
+      const place = places[0];
       const dirParams = new URLSearchParams({
+        origin: `${pos.lat},${pos.lng}`,
+        destination: `${place.location.lat},${place.location.lng}`,
+        dest_name: place.name,
+      });
+      const dirRes = await fetch(`/api/directions?${dirParams}`);
+      if (!dirRes.ok) throw new Error(`directions ${dirRes.status}`);
+      const route = (await dirRes.json()) as RouteData;
+      // Only display the ETA time, do NOT set route or selectedPlace
+      const etaText = `ETA ${formatDuration(route.durationSeconds)}.`;
+      set({ statusMessage: etaText });
+      speak(etaText);
+      return;
+    }
+
+    const dirParams = new URLSearchParams({
         origin: `${pos.lat},${pos.lng}`,
         destination: `${target.location.lat},${target.location.lng}`,
         dest_name: target.name,

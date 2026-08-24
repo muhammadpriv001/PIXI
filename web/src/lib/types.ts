@@ -31,6 +31,7 @@ export type IntentAction =
   | "search"
   | "cancel"
   | "recenter"
+  | "eta"
   | "unknown";
 
 export interface Intent {

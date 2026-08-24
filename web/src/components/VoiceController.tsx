@@ -4,13 +4,10 @@ import { useCallback, useEffect, useRef } from "react";
 import { useStore } from "@/lib/store";
 import type { Intent } from "@/lib/types";
 
-const WS_URL =
-  "wss://api.deepgram.com/v1/listen?model=nova-2&smart_format=true&punctuate=true&language=en&endpointing=500&interim_results=true";
-
 /* Double-clap trigger tuning */
-const CLAP_SPIKE_LEVEL = 0.55;
-const CLAP_QUIET_LEVEL = 0.12;
-const CLAP_WINDOW_MS = 500;
+const CLAP_SPIKE_LEVEL = 0.30;
+const CLAP_QUIET_LEVEL = 0.08;
+const CLAP_WINDOW_MS = 600;
 const CLAP_COOLDOWN_MS = 1500;
 const CLAP_POLL_MS = 40;
 
@@ -59,9 +56,6 @@ function speak(text: string) {
 }
 
 export default function VoiceController() {
-  const recorderRef = useRef<MediaRecorder | null>(null);
-  const wsRef = useRef<WebSocket | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
   const browserRecRef = useRef<SpeechRecognitionLike | null>(null);
   const finalTranscriptRef = useRef("");
   const busyRef = useRef(false);
@@ -79,6 +73,14 @@ export default function VoiceController() {
   const capTimerRef = useRef<number | null>(null);
   const lastSpeechAtRef = useRef(0);
   const heardSpeechRef = useRef(false);
+
+  const pendingClapRef = useRef(false);
+
+  const fireSpaceEvent = useCallback((type: "keydown" | "keyup") => {
+    window.dispatchEvent(
+      new KeyboardEvent(type, { code: "Space", bubbles: true })
+    );
+  }, []);
 
   const executeIntent = useCallback(async (intent: Intent) => {
     await useStore.getState().executeIntent(intent);
@@ -100,10 +102,12 @@ export default function VoiceController() {
 
         if (intent.action === "cancel") {
           store.setPendingIntent(null);
+          speak("Navigation cancelled.");
           exec(intent);
           return;
         }
         if (intent.action === "recenter") {
+          speak("Recentering map.");
           exec(intent);
           return;
         }
@@ -128,9 +132,9 @@ export default function VoiceController() {
             : `Searching for ${intent.query}.`
         );
         await exec(intent);
-      } catch (err) {
-        console.error("intent parse error", err);
+      } catch {
         store.setStatusMessage("Could not interpret that command.");
+        speak("Sorry, something went wrong. Please try again.");
       }
     },
     []
@@ -148,22 +152,10 @@ export default function VoiceController() {
     if (!busyRef.current) return;
     busyRef.current = false;
     try {
-      recorderRef.current?.stop();
-    } catch {
-      /* already stopped */
-    }
-    try {
       browserRecRef.current?.stop();
     } catch {
       /* not started */
     }
-    setTimeout(() => {
-      if (wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.close();
-      }
-      streamRef.current?.getTracks().forEach((t) => t.stop());
-      streamRef.current = null;
-    }, 400);
     useStore.getState().setListening(false);
   }, []);
 
@@ -172,7 +164,7 @@ export default function VoiceController() {
     const store = useStore.getState();
     if (!Ctor) {
       store.setStatusMessage(
-        "Voice unavailable: invalid Deepgram key and this browser has no built-in speech recognition."
+        "Voice unavailable: this browser has no built-in speech recognition."
       );
       busyRef.current = false;
       return;
@@ -180,7 +172,7 @@ export default function VoiceController() {
     const rec = new Ctor();
     browserRecRef.current = rec;
     rec.lang = "en-US";
-    rec.continuous = false;
+    rec.continuous = true;
     rec.interimResults = true;
     rec.maxAlternatives = 1;
     rec.onresult = (e) => {
@@ -201,15 +193,22 @@ export default function VoiceController() {
     };
     rec.onend = () => {
       browserRecRef.current = null;
-      useStore.getState().setListening(false);
       const transcript = finalTranscriptRef.current.trim();
+      busyRef.current = false;
+      useStore.getState().setListening(false);
       useStore.getState().setTranscript(transcript);
-      if (transcript.length > 1 && !busyRef.current) {
+      if (transcript.length > 1) {
         void processTranscript(transcript, executeIntent);
       }
-      busyRef.current = false;
     };
-    rec.onerror = () => {
+    rec.onerror = (e) => {
+      const err = e as { error?: string };
+      if (err?.error === "not-allowed") {
+        busyRef.current = false;
+        pendingClapRef.current = true;
+        useStore.getState().setListening(false);
+        return;
+      }
       /* onend fires after onerror and handles state reset */
     };
     try {
@@ -217,11 +216,13 @@ export default function VoiceController() {
       useStore.getState().setListening(true);
     } catch {
       busyRef.current = false;
+      pendingClapRef.current = true;
+      useStore.getState().setListening(false);
     }
   }, [executeIntent, processTranscript]);
 
   const startListening = useCallback(
-    async (trigger: "push" | "clap" = "push") => {
+    (trigger: "push" | "clap" = "push") => {
       const store = useStore.getState();
       if (store.listening || busyRef.current) return;
       busyRef.current = true;
@@ -260,79 +261,10 @@ export default function VoiceController() {
         }, CLAP_MAX_DURATION_MS);
       }
 
-    let token: string | null = null;
-    try {
-      const res = await fetch("/api/voice-token", { method: "POST" });
-      if (res.ok) {
-        token = (await res.json()).token;
-      }
-    } catch {
-      /* network issue — fall through to browser recognition */
-    }
-    if (!token) {
       startBrowserRecognition();
-      return;
-    }
-
-    let stream: MediaStream;
-    try {
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    } catch {
-      store.setStatusMessage("Microphone permission denied.");
-      busyRef.current = false;
-      return;
-    }
-    streamRef.current = stream;
-
-    const ws = new WebSocket(WS_URL);
-    wsRef.current = ws;
-
-    const recorder = new MediaRecorder(stream, {
-      mimeType: MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : "audio/webm",
-    });
-    recorderRef.current = recorder;
-
-    ws.onopen = () => {
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0 && ws.readyState === WebSocket.OPEN) {
-          ws.send(e.data);
-        }
-      };
-      recorder.start(250);
-      useStore.getState().setListening(true);
-    };
-
-    ws.onmessage = (event) => {
-      const data = JSON.parse(event.data as string);
-      const alt = data?.channel?.alternatives?.[0];
-      if (!alt?.transcript) return;
-      lastSpeechAtRef.current = Date.now();
-      heardSpeechRef.current = true;
-      if (data.is_final) {
-        finalTranscriptRef.current += ` ${alt.transcript}`;
-      }
-      useStore
-        .getState()
-        .setTranscript(
-          `${finalTranscriptRef.current} ${alt.transcript}`.trim()
-        );
-    };
-
-    ws.onclose = () => {
-      const transcript = finalTranscriptRef.current.trim();
-      useStore.getState().setTranscript(transcript);
-      if (transcript.length > 1 && !busyRef.current) {
-        void processTranscript(transcript, executeIntent);
-      }
-      busyRef.current = false;
-    };
-    ws.onerror = () => {
-      useStore.getState().setStatusMessage("Speech service error.");
-      busyRef.current = false;
-    };
-  }, [executeIntent, startBrowserRecognition, stopListening, processTranscript]);
+    },
+    [startBrowserRecognition, stopListening]
+  );
 
   /* Double-clap trigger: cheap persistent mic amplitude monitor. */
   const pollClaps = useCallback(() => {
@@ -355,15 +287,15 @@ export default function VoiceController() {
       if (now - lastSpikeAtRef.current <= CLAP_WINDOW_MS) {
         lastSpikeAtRef.current = 0;
         lastTriggerAtRef.current = now;
-        useStore.getState().setStatusMessage("Clap detected — listening…");
-        void startListening("clap");
+        pendingClapRef.current = true;
+        fireSpaceEvent("keydown");
       } else {
         lastSpikeAtRef.current = now;
       }
     } else if (peak < CLAP_QUIET_LEVEL) {
       wasQuietRef.current = true;
     }
-  }, [startListening]);
+  }, []);
 
   const ensureClapMonitor = useCallback(() => {
     if (analyserRef.current || typeof window === "undefined") return;
@@ -428,7 +360,12 @@ export default function VoiceController() {
       if (isTypingTarget(e.target)) return;
       if (e.code === "Space") {
         e.preventDefault();
-        void startListening();
+        if (pendingClapRef.current) {
+          pendingClapRef.current = false;
+          void startListening("clap");
+        } else {
+          void startListening();
+        }
       } else if (e.code === "Enter" && useStore.getState().pendingIntent) {
         e.preventDefault();
         void confirmPending(true);
