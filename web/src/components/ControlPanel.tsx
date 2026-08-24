@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import type { ReactNode } from "react";
 import { useStore } from "@/lib/store";
 import type { PlaceResult } from "@/lib/types";
 import { formatDistance, formatDuration } from "@/lib/geo";
@@ -14,6 +15,9 @@ export default function ControlPanel() {
   const listening = useStore((s) => s.listening);
   const transcript = useStore((s) => s.transcript);
   const pendingIntent = useStore((s) => s.pendingIntent);
+  const sensorServerConnected = useStore((s) => s.sensorServerConnected);
+  const sensorServerUrl = useStore((s) => s.sensorServerUrl);
+  const sensorOrientationOffset = useStore((s) => s.sensorOrientationOffset);
 
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
@@ -104,6 +108,7 @@ export default function ControlPanel() {
         {/* Keyboard hints */}
         <div className="shrink-0 flex flex-wrap gap-1">
           <Hint k="SPACE" label="talk" />
+          <Hint icon={<ClapIcon />} label="clap ×2 talk" />
           <Hint k="↵" label="confirm" />
           <Hint k="ESC" label="cancel" />
           <Hint k="← →" label="heading" />
@@ -242,19 +247,19 @@ export default function ControlPanel() {
               </p>
               <span
                 className={`text-[7.5px] font-bold uppercase tracking-wider ${
-                  useStore((s) => s.sensorServerConnected)
+                  sensorServerConnected
                     ? "text-emerald-400"
                     : "text-white/40"
                 }`}
               >
-                {useStore((s) => s.sensorServerConnected)
+                {sensorServerConnected
                   ? "● LIVE"
                   : "○ OFF"}
               </span>
             </div>
             <input
               type="text"
-              value={useStore((s) => s.sensorServerUrl)}
+              value={sensorServerUrl}
               onChange={(e) =>
                 useStore.getState().setSensorServerUrl(e.target.value)
               }
@@ -279,7 +284,7 @@ export default function ControlPanel() {
                       useStore.getState().setSensorOrientationOffset(opt.value)
                     }
                     className={`rounded px-1 py-0.5 text-[8px] font-bold transition ${
-                      useStore((s) => s.sensorOrientationOffset) === opt.value
+                      sensorOrientationOffset === opt.value
                         ? "border border-cyan-400/60 bg-cyan-500/30 text-cyan-100"
                         : "border border-cyan-400/15 bg-black/40 text-cyan-300/50 hover:text-cyan-100"
                     }`}
@@ -327,13 +332,35 @@ export default function ControlPanel() {
   );
 }
 
-function Hint({ k, label }: { k: string; label: string }) {
+function Hint({ k, icon, label }: { k?: string; icon?: ReactNode; label: string }) {
   return (
     <span className="inline-flex items-center gap-0.5 rounded border border-cyan-400/20 bg-cyan-500/10 px-1 py-0.5 text-[8px]">
-      <kbd className="font-bold tracking-wider text-cyan-300 hud-readout">
-        {k}
-      </kbd>
+      {icon ?? (
+        <kbd className="font-bold tracking-wider text-cyan-300 hud-readout">
+          {k}
+        </kbd>
+      )}
       <span className="text-cyan-100/50">{label}</span>
     </span>
+  );
+}
+
+function ClapIcon() {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className="h-2.5 w-2.5 text-cyan-300"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+    >
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <path d="M8.2 8.2a5.4 5.4 0 0 0 0 7.6M15.8 8.2a5.4 5.4 0 0 1 0 7.6" />
+      <path
+        d="M5.4 5.4a9.3 9.3 0 0 0 0 13.2M18.6 5.4a9.3 9.3 0 0 1 0 13.2"
+        strokeOpacity="0.55"
+      />
+    </svg>
   );
 }
