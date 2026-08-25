@@ -176,29 +176,56 @@ const getScreenAngle = (): number => {
     };
   }, [startCompass]);
 
-  /* ── Android Sensor Server WebSocket Client (ws://192.168.100.81:8080) ── */
+  /* ── Hydrate saved sensor URL from localStorage (after mount to avoid hydration mismatch) ── */
   useEffect(() => {
-    const wsUrl = useStore.getState().sensorServerUrl;
+    try {
+      const saved = localStorage.getItem("sensorServerUrl");
+      if (saved && saved !== useStore.getState().sensorServerUrl) {
+        useStore.getState().setSensorServerUrl(saved);
+      }
+    } catch {}
+  }, []);
+
+  /* ── Android Sensor Server WebSocket Client ── */
+  useEffect(() => {
+    let wsUrl = useStore.getState().sensorServerUrl;
     if (!wsUrl || typeof window === "undefined") return;
 
     const sockets: WebSocket[] = [];
+    let destroyed = false;
 
-    const connect = () => {
-      let baseUrl = wsUrl.trim();
+    // Sensor fallback chain: try these in order
+    const SENSOR_TYPES = [
+      "android.sensor.orientation",         // e-compass (best, needs magnetometer)
+      "android.sensor.rotation_vector",     // quaternion-based heading
+      "android.sensor.game_rotation_vector",// no magnetometer, relative heading
+      "android.sensor.magnetic_field",      // raw magnetometer → heading from atan2
+    ];
+
+    let currentSensorIdx = 0;
+
+    const connect = (url: string) => {
+      let baseUrl = url.trim();
       if (!baseUrl.startsWith("ws://") && !baseUrl.startsWith("wss://")) {
         baseUrl = `ws://${baseUrl}`;
       }
       if (baseUrl.endsWith("/")) baseUrl = baseUrl.slice(0, -1);
 
-      // Connect strictly to orientation sensor (e-compass azimuth) to avoid conflicts
-      const targetUrls: string[] = [];
-      if (baseUrl.includes("/sensor/connect")) {
-        targetUrls.push(baseUrl);
-      } else {
-        targetUrls.push(`${baseUrl}/sensor/connect?type=android.sensor.orientation`);
-      }
+      if (destroyed) return;
 
-      for (const targetUrl of targetUrls) {
+      const tryNextSensor = () => {
+        if (destroyed) return;
+        currentSensorIdx++;
+        if (currentSensorIdx < SENSOR_TYPES.length) {
+          startConnection(baseUrl, SENSOR_TYPES[currentSensorIdx]);
+        }
+      };
+
+      const startConnection = (baseUrl: string, sensorType: string) => {
+        const targetUrl = baseUrl.includes("/sensor/connect")
+          ? baseUrl
+          : `${baseUrl}/sensor/connect?type=${sensorType}`;
+
         try {
           const ws = new WebSocket(targetUrl);
 
@@ -206,64 +233,108 @@ const getScreenAngle = (): number => {
             useStore.getState().setSensorServerConnected(true);
           };
 
-          ws.onmessage = (msg) => {
+          ws.onmessage = async (msg) => {
             try {
-              const data = JSON.parse(msg.data);
+              let raw: string;
+              if (typeof msg.data === "string") {
+                raw = msg.data;
+              } else if (msg.data instanceof ArrayBuffer) {
+                raw = new TextDecoder().decode(msg.data);
+              } else if (msg.data instanceof Blob) {
+                raw = await msg.data.text();
+              } else {
+                return;
+              }
+
+              let parsed: unknown;
+              try {
+                parsed = JSON.parse(raw);
+              } catch {
+                const match = raw.match(/\{[\s\S]*\}/);
+                if (match) {
+                  parsed = JSON.parse(match[0]);
+                } else {
+                  return;
+                }
+              }
+
               useStore.getState().setSensorServerConnected(true);
 
-              const items = Array.isArray(data) ? data : [data];
+              const items = Array.isArray(parsed) ? parsed : [parsed];
 
               for (const item of items) {
                 if (!item) continue;
-                const typeStr = String(
-                  item.type || item.name || item.sensor || item.sensorType || ""
-                ).toLowerCase();
                 const values = item.values || item.data || item.vector || item.orient;
 
-                // Conventional flat e-compass azimuth degree calculation
-                let azimuth = NaN;
-                if (Array.isArray(values) && values.length > 0) {
-                  azimuth = Number(values[0]);
-                } else if (typeof values === "number") {
-                  azimuth = values;
-                } else if (typeof item.azimuth === "number") {
-                  azimuth = item.azimuth;
-                } else if (typeof item.heading === "number") {
-                  azimuth = item.heading;
-                }
-
-                if (!Number.isNaN(azimuth)) {
-                  if (Math.abs(azimuth) <= 2 * Math.PI) {
-                    azimuth = (azimuth * 180) / Math.PI;
+                // ── Orientation sensor: values[0] = azimuth degrees ──
+                if (sensorType === "android.sensor.orientation") {
+                  let azimuth = NaN;
+                  if (Array.isArray(values) && values.length > 0) {
+                    azimuth = Number(values[0]);
+                  } else if (typeof item.azimuth === "number") {
+                    azimuth = item.azimuth;
+                  } else if (typeof item.heading === "number") {
+                    azimuth = item.heading;
                   }
-                  const offset = useStore.getState().sensorOrientationOffset || 0;
-                  azimuth = (azimuth + offset + 360) % 360;
-                  applyHeading(azimuth);
+                  if (!Number.isNaN(azimuth)) {
+                    if (Math.abs(azimuth) <= 2 * Math.PI) azimuth = (azimuth * 180) / Math.PI;
+                    const offset = useStore.getState().sensorOrientationOffset || 0;
+                    azimuth = (azimuth + offset + 360) % 360;
+                    applyHeading(azimuth);
+                  }
                 }
 
-                // Extract Location / GPS
+                // ── Rotation vector: quaternion → heading ──
                 if (
-                  typeStr.includes("loc") ||
-                  typeStr.includes("gps") ||
-                  item.type === 1
+                  sensorType === "android.sensor.rotation_vector" ||
+                  sensorType === "android.sensor.game_rotation_vector"
                 ) {
-                  if (Array.isArray(values) && values.length >= 2) {
-                    const lat = Number(values[0]);
-                    const lng = Number(values[1]);
-                    const acc = Number(values[2]) || 10;
-                    if (!Number.isNaN(lat) && !Number.isNaN(lng)) {
-                      useStore.getState().setPosition(lat, lng, acc);
+                  if (Array.isArray(values) && values.length >= 3) {
+                    const x = Number(values[0]);
+                    const y = Number(values[1]);
+                    const z = Number(values[2]);
+                    const w = values.length >= 4 ? Number(values[3]) : 0;
+                    // Heading from rotation vector (yaw)
+                    let azimuth: number;
+                    if (w !== 0) {
+                      // Full quaternion
+                      azimuth = Math.atan2(
+                        2 * (w * z + x * y),
+                        1 - 2 * (y * y + z * z)
+                      );
+                    } else {
+                      // 3-component rotation vector (sinθ/2 * axis)
+                      azimuth = Math.atan2(y, x);
                     }
+                    let deg = ((azimuth * 180) / Math.PI + 360) % 360;
+                    const offset = useStore.getState().sensorOrientationOffset || 0;
+                    deg = (deg + offset + 360) % 360;
+                    applyHeading(deg);
+                  }
+                }
+
+                // ── Magnetic field: heading from atan2(By, Bx) ──
+                if (sensorType === "android.sensor.magnetic_field") {
+                  if (Array.isArray(values) && values.length >= 2) {
+                    const bx = Number(values[0]);
+                    const by = Number(values[1]);
+                    let azimuth = ((Math.atan2(by, bx) * 180) / Math.PI + 360) % 360;
+                    const offset = useStore.getState().sensorOrientationOffset || 0;
+                    azimuth = (azimuth + offset + 360) % 360;
+                    applyHeading(azimuth);
                   }
                 }
               }
             } catch {
-              /* ignore non-json */
+              /* ignore parse errors */
             }
           };
 
-          ws.onclose = () => {
-            // Check if any socket is still connected
+          ws.onclose = (e) => {
+            if (e.code === 4001) {
+              tryNextSensor();
+              return;
+            }
             const anyConnected = sockets.some((s) => s.readyState === WebSocket.OPEN);
             useStore.getState().setSensorServerConnected(anyConnected);
           };
@@ -274,18 +345,35 @@ const getScreenAngle = (): number => {
         } catch {
           /* connection error */
         }
-      }
+      };
+
+      startConnection(baseUrl, SENSOR_TYPES[currentSensorIdx]);
     };
 
-    connect();
+    connect(wsUrl);
+
+    // Reconnect when URL changes via store subscription
+    const unsub = useStore.subscribe((s) => {
+      if (s.sensorServerUrl !== wsUrl) {
+        wsUrl = s.sensorServerUrl;
+        currentSensorIdx = 0;
+        for (const s of sockets) {
+          try { s.close(); } catch {}
+        }
+        sockets.length = 0;
+        connect(wsUrl);
+      }
+    });
 
     // Server-side Node proxy fallback for browser security / CORS bypass
     const proxyPollTimer = setInterval(async () => {
       try {
         const rawUrl = useStore.getState().sensorServerUrl;
+        if (!rawUrl) return;
         const hostMatch = rawUrl.match(/(?:ws:\/\/)?([^\/:]+)(?::(\d+))?/);
-        const host = hostMatch ? hostMatch[1] : "192.168.100.81";
-        const port = hostMatch && hostMatch[2] ? hostMatch[2] : "8080";
+        const host = hostMatch?.[1];
+        const port = hostMatch?.[2];
+        if (!host || !port) return;
 
         const res = await fetch(`/api/sensor-server-proxy?host=${host}&port=${port}`);
         if (res.ok) {
@@ -309,6 +397,8 @@ const getScreenAngle = (): number => {
     }, 150);
 
     return () => {
+      destroyed = true;
+      unsub();
       clearInterval(proxyPollTimer);
       for (const s of sockets) {
         try {

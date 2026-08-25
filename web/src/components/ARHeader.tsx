@@ -17,9 +17,9 @@ export default function ARHeader() {
         className="hud-header fixed flex items-center gap-2 px-2 py-1.5 select-none"
        style={{
          zIndex: 30,
-         left: "2.25%",
+         left: "1.5%",
          top: "9%",
-         transform: "rotate(4deg) scaleX(1.55) scaleY(1.15)",
+         transform: "rotate(6deg) scaleX(1.55) scaleY(1.15)",
          transformOrigin: "top left",
        }}
      >
