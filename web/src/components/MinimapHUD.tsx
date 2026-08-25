@@ -205,7 +205,7 @@ export default function MinimapHUD() {
       style={{
         zIndex: 15,
         left: "16.2%",
-        top: "80.5%",
+        top: "83%",
         width: "min(14.5vw, 185px)",
         height: "min(14.5vw, 185px)",
         transform: "translate(-50%, -50%)",

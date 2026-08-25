@@ -1,17 +1,25 @@
 import { NextRequest, NextResponse } from "next/server";
 import http from "http";
 
+const SENSOR_TYPES = [
+  "android.sensor.orientation",
+  "android.sensor.rotation_vector",
+  "android.sensor.game_rotation_vector",
+  "android.sensor.magnetic_field",
+];
+
 let activeSocket: any = null;
 let isConnecting = false;
 let lastHeading = 0;
 let lastUpdatedAt = 0;
+let currentSensorIdx = 0;
 
-function connectBridge(host: string, port: string) {
+function connectBridge(host: string, port: string, sensorType: string) {
   if (activeSocket || isConnecting) return;
   isConnecting = true;
 
   try {
-    const req = http.request(`http://${host}:${port}/sensor/connect?type=android.sensor.orientation`, {
+    const req = http.request(`http://${host}:${port}/sensor/connect?type=${sensorType}`, {
       headers: {
         Connection: "Upgrade",
         Upgrade: "websocket",
@@ -27,33 +35,54 @@ function connectBridge(host: string, port: string) {
       socket.on("data", (chunk: Buffer) => {
         try {
           const text = chunk.toString("utf8");
-          const idx = text.indexOf("values");
-          if (idx !== -1) {
-            const startIdx = text.lastIndexOf("{", idx);
-            const endIdx = text.indexOf("}", idx);
-            if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-              const jsonStr = text.slice(startIdx, endIdx + 1);
-              const data = JSON.parse(jsonStr);
-              if (Array.isArray(data.values) && data.values.length > 0) {
-                let azimuth = Number(data.values[0]);
-                if (!Number.isNaN(azimuth)) {
-                  if (Math.abs(azimuth) <= 2 * Math.PI) {
-                    azimuth = (azimuth * 180) / Math.PI;
-                  }
-                  lastHeading = (azimuth + 360) % 360;
-                  lastUpdatedAt = Date.now();
-                }
-              }
+          const match = text.match(/\{[^{}]*"values"[^{}]*\}/);
+          if (!match) return;
+          const data = JSON.parse(match[0]);
+          if (!Array.isArray(data.values) || data.values.length === 0) return;
+
+          let heading = 0;
+
+          if (sensorType === "android.sensor.orientation") {
+            let azimuth = Number(data.values[0]);
+            if (!Number.isNaN(azimuth)) {
+              if (Math.abs(azimuth) <= 2 * Math.PI) azimuth = (azimuth * 180) / Math.PI;
+              heading = (azimuth + 360) % 360;
             }
+          } else if (
+            sensorType === "android.sensor.rotation_vector" ||
+            sensorType === "android.sensor.game_rotation_vector"
+          ) {
+            const x = Number(data.values[0]);
+            const y = Number(data.values[1]);
+            const z = Number(data.values[2]);
+            const w = data.values.length >= 4 ? Number(data.values[3]) : 0;
+            let azimuth: number;
+            if (w !== 0) {
+              azimuth = Math.atan2(2 * (w * z + x * y), 1 - 2 * (y * y + z * z));
+            } else {
+              azimuth = Math.atan2(y, x);
+            }
+            heading = ((azimuth * 180) / Math.PI + 360) % 360;
+          } else if (sensorType === "android.sensor.magnetic_field") {
+            const bx = Number(data.values[0]);
+            const by = Number(data.values[1]);
+            heading = ((Math.atan2(by, bx) * 180) / Math.PI + 360) % 360;
           }
+
+          lastHeading = heading;
+          lastUpdatedAt = Date.now();
         } catch {
           /* ignore non-json frame */
         }
       });
 
-      socket.on("close", () => {
+      socket.on("close", (code: number | boolean) => {
         activeSocket = null;
         isConnecting = false;
+        if (Number(code) === 4001 && currentSensorIdx < SENSOR_TYPES.length - 1) {
+          currentSensorIdx++;
+          connectBridge(host, port, SENSOR_TYPES[currentSensorIdx]);
+        }
       });
 
       socket.on("error", () => {
@@ -76,10 +105,13 @@ function connectBridge(host: string, port: string) {
 
 export async function GET(req: NextRequest) {
   const { searchParams } = new URL(req.url);
-  const host = searchParams.get("host") || "192.168.100.81";
-  const port = searchParams.get("port") || "8080";
+  const host = searchParams.get("host");
+  const port = searchParams.get("port");
+  if (!host || !port) {
+    return NextResponse.json({ connected: false, heading: 0, updatedAt: 0 });
+  }
 
-  connectBridge(host, port);
+  connectBridge(host, port, SENSOR_TYPES[currentSensorIdx]);
 
   return NextResponse.json({
     connected: activeSocket !== null,

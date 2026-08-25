@@ -18,9 +18,14 @@ export default function ControlPanel() {
   const sensorServerConnected = useStore((s) => s.sensorServerConnected);
   const sensorServerUrl = useStore((s) => s.sensorServerUrl);
   const sensorOrientationOffset = useStore((s) => s.sensorOrientationOffset);
+  const discoveredServers = useStore((s) => s.discoveredServers);
+  const scanningServers = useStore((s) => s.scanningServers);
 
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
+  const [deviceDropdownOpen, setDeviceDropdownOpen] = useState(false);
+  const [customUrlMode, setCustomUrlMode] = useState(false);
+  const [customUrl, setCustomUrl] = useState("");
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const runSearch = useCallback(
@@ -56,6 +61,21 @@ export default function ControlPanel() {
       if (debounceRef.current) clearTimeout(debounceRef.current);
     };
   }, [query, runSearch]);
+
+  const scanForDevices = useCallback(async () => {
+    useStore.getState().setScanningServers(true);
+    try {
+      const res = await fetch("/api/discover-servers");
+      if (res.ok) {
+        const data = await res.json();
+        useStore.getState().setDiscoveredServers(data.devices ?? []);
+      }
+    } catch {
+      useStore.getState().setDiscoveredServers([]);
+    } finally {
+      useStore.getState().setScanningServers(false);
+    }
+  }, []);
 
   const startNavigation = useCallback(
     async (place: PlaceResult) => {
@@ -257,15 +277,120 @@ export default function ControlPanel() {
                   : "○ OFF"}
               </span>
             </div>
-            <input
-              type="text"
-              value={sensorServerUrl}
-              onChange={(e) =>
-                useStore.getState().setSensorServerUrl(e.target.value)
-              }
-              placeholder="ws://192.168.100.81:8080"
-              className="mt-0.5 w-full rounded border border-cyan-400/25 bg-black/60 px-2 py-0.5 text-[10px] text-cyan-100 placeholder-cyan-400/30 focus:border-cyan-400 focus:outline-none"
-            />
+
+            {/* Device selector row */}
+            <div className="mt-0.5 flex items-center gap-1">
+              <button
+                onClick={() => setDeviceDropdownOpen((v) => !v)}
+                className="flex min-w-0 flex-1 items-center gap-1 rounded border border-cyan-400/25 bg-black/60 px-2 py-0.5 text-left text-[10px] text-cyan-100 hover:border-cyan-400/40 transition"
+              >
+                <span className="truncate">
+                  {customUrlMode
+                    ? customUrl || "Enter URL..."
+                    : sensorServerUrl
+                      ? sensorServerUrl.replace(/^ws:\/\//, "")
+                      : "No device selected"}
+                </span>
+                <svg
+                  className={`ml-auto h-2.5 w-2.5 shrink-0 text-cyan-400/60 transition-transform ${
+                    deviceDropdownOpen ? "rotate-180" : ""
+                  }`}
+                  viewBox="0 0 12 12"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                >
+                  <path d="M2 4.5L6 8.5L10 4.5" />
+                </svg>
+              </button>
+              <button
+                onClick={() => void scanForDevices()}
+                disabled={scanningServers}
+                className="shrink-0 rounded border border-cyan-400/25 bg-black/60 px-1.5 py-0.5 text-[8px] font-bold uppercase tracking-wider text-cyan-400/70 hover:border-cyan-400/50 hover:text-cyan-300 disabled:opacity-40 transition"
+              >
+                {scanningServers ? "..." : "SCAN"}
+              </button>
+            </div>
+
+            {/* Dropdown list */}
+            {deviceDropdownOpen && (
+              <div className="mt-1 max-h-32 overflow-y-auto rounded-lg border border-cyan-400/30 bg-black/90 backdrop-blur-md">
+                {discoveredServers.length === 0 && !scanningServers && (
+                  <p className="px-2 py-1.5 text-[9px] text-cyan-400/40">
+                    No devices found. Tap SCAN.
+                  </p>
+                )}
+                {scanningServers && (
+                  <p className="px-2 py-1.5 text-[9px] text-cyan-300/60">
+                    Scanning network...
+                  </p>
+                )}
+                {discoveredServers.map((d) => {
+                  const url = `ws://${d.ip}:${d.port}`;
+                  const active = sensorServerUrl === url;
+                  return (
+                    <button
+                      key={`${d.ip}:${d.port}`}
+                      onClick={() => {
+                        useStore.getState().setSensorServerUrl(url);
+                        setCustomUrlMode(false);
+                        setDeviceDropdownOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-1.5 px-2 py-1 text-left transition hover:bg-cyan-500/15 ${
+                        active ? "bg-cyan-500/10" : ""
+                      }`}
+                    >
+                      <span
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                          active ? "bg-emerald-400" : "bg-cyan-400/30"
+                        }`}
+                      />
+                      <span className="text-[10px] text-cyan-100">
+                        {d.ip}:{d.port}
+                      </span>
+                    </button>
+                  );
+                })}
+                <button
+                  onClick={() => {
+                    setCustomUrlMode(true);
+                    setDeviceDropdownOpen(false);
+                  }}
+                  className="flex w-full items-center gap-1.5 border-t border-cyan-400/15 px-2 py-1 text-left transition hover:bg-cyan-500/15"
+                >
+                  <span className="text-[10px] text-cyan-400/50">Custom URL...</span>
+                </button>
+              </div>
+            )}
+
+            {/* Custom URL input */}
+            {customUrlMode && (
+              <div className="mt-0.5 flex items-center gap-1">
+                <input
+                  type="text"
+                  value={customUrl}
+                  onChange={(e) => setCustomUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && customUrl.trim()) {
+                      let url = customUrl.trim();
+                      if (!url.startsWith("ws://") && !url.startsWith("wss://")) {
+                        url = `ws://${url}`;
+                      }
+                      useStore.getState().setSensorServerUrl(url);
+                      setCustomUrlMode(false);
+                    }
+                  }}
+                  placeholder="ws://192.168.100.81:8080"
+                  className="w-full rounded border border-cyan-400/25 bg-black/60 px-2 py-0.5 text-[10px] text-cyan-100 placeholder-cyan-400/30 focus:border-cyan-400 focus:outline-none"
+                />
+                <button
+                  onClick={() => setCustomUrlMode(false)}
+                  className="shrink-0 text-[9px] text-cyan-400/50 hover:text-white"
+                >
+                  ✕
+                </button>
+              </div>
+            )}
 
             {/* Mount Mode Selector */}
             <div className="mt-1 flex items-center justify-between">

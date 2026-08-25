@@ -81,7 +81,7 @@ export default function HUDReadout() {
         className="hud-telemetry pointer-events-none fixed flex flex-col items-end gap-0.5 select-none"
         style={{
           zIndex: 30,
-          right: "2.5%",
+          right: "2%",
           top: "5%",
           transform: "rotate(-4deg) scale(0.9)",
           transformOrigin: "top right",
@@ -131,7 +131,7 @@ export default function HUDReadout() {
         style={{
           zIndex: 30,
           display: "none",
-          right: "calc(2.5% + 11rem)",
+          right: "calc(2% + 10rem)",
           top: "10%",
           transform: "rotate(-5deg) scale(0.9)",
           transformOrigin: "top right",

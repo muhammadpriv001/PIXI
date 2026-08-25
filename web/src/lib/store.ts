@@ -37,6 +37,8 @@ interface AppState {
   sensorServerUrl: string;
   sensorServerConnected: boolean;
   sensorOrientationOffset: number;
+  discoveredServers: Array<{ ip: string; port: number }>;
+  scanningServers: boolean;
 
   setPosition: (lat: number, lng: number, accuracy?: number) => void;
   setHeading: (deg: number, source: HeadingSource) => void;
@@ -54,6 +56,8 @@ interface AppState {
   setSensorServerUrl: (url: string) => void;
   setSensorServerConnected: (v: boolean) => void;
   setSensorOrientationOffset: (offset: number) => void;
+  setDiscoveredServers: (devices: Array<{ ip: string; port: number }>) => void;
+  setScanningServers: (v: boolean) => void;
   executeIntent: (intent: Intent, exact?: PlaceResult) => Promise<void>;
 }
 
@@ -74,9 +78,11 @@ export const useStore = create<AppState>((set, get) => ({
   recenterNonce: 0,
   lastCompassAt: 0,
   lastGpsAt: 0,
-  sensorServerUrl: "ws://192.168.100.81:8080",
+  sensorServerUrl: "",
   sensorServerConnected: false,
   sensorOrientationOffset: 90,
+  discoveredServers: [],
+  scanningServers: false,
 
   setPosition: (lat, lng, accuracy = 0) =>
     set({ position: { lat, lng }, positionAccuracy: accuracy }),
@@ -107,9 +113,14 @@ export const useStore = create<AppState>((set, get) => ({
   setCameraError: (err) => set({ cameraError: err }),
   requestRecenter: () =>
     set((s) => ({ recenterNonce: s.recenterNonce + 1 })),
-  setSensorServerUrl: (url) => set({ sensorServerUrl: url }),
+  setSensorServerUrl: (url) => {
+    try { localStorage.setItem("sensorServerUrl", url); } catch {}
+    set({ sensorServerUrl: url });
+  },
   setSensorServerConnected: (connected) => set({ sensorServerConnected: connected }),
   setSensorOrientationOffset: (offset) => set({ sensorOrientationOffset: offset }),
+  setDiscoveredServers: (devices) => set({ discoveredServers: devices }),
+  setScanningServers: (v) => set({ scanningServers: v }),
 
   executeIntent: async (intent, exact) => {
     const store = get();
