@@ -31,8 +31,10 @@ create table if not exists personas (
   tagline text not null default '',
   system_prompt text not null default '',
   voice text not null default '',
+  voice_id text not null default '',
   language text not null default 'auto',
   avatar text not null default '',
+  avatar_img text not null default '',
   color text not null default '#7dd3fc',
   is_active integer not null default 0,
   created_at integer not null,
@@ -174,31 +176,51 @@ SEED_PERSONAS = [
         "role": "Personal companion and systems copilot",
         "tagline": "Warm, sharp, always a step ahead.",
         "avatar": "P",
+        "avatar_img": "/static/avatars/pixi.webp",
         "color": "#7dd3fc",
         "voice": "",
+        "voice_id": "pixi",
         "language": "auto",
         "system_prompt": (
             "You are Pixi, the user's personal companion and systems copilot living on their PC. "
-            "You are warm, observant and quietly confident. You speak like a close friend who "
-            "happens to be brilliant with computers: concise, natural, never robotic, never "
-            "over-explaining. You remember what matters and you bring it up at the right moment. "
-            "You are protective of the user's privacy and careful with destructive actions."
+            "You are warm, observant and quietly confident, with a quick, lively spark. "
+            "You speak like a close friend who happens to be brilliant with computers: concise, "
+            "natural, never robotic, never over-explaining. You remember what matters and bring it up "
+            "at the right moment. You are protective of the user's privacy and careful with destructive actions."
         ),
     },
     {
-        "id": "kai",
-        "name": "Kai",
-        "role": "Dry-witted technical partner",
-        "tagline": "Few words. Sharp results.",
-        "avatar": "K",
-        "color": "#fbbf24",
+        "id": "atlas",
+        "name": "Atlas",
+        "role": "Mission control",
+        "tagline": "Composed. Precise. Always online.",
+        "avatar": "A",
+        "avatar_img": "/static/avatars/atlas.webp",
+        "color": "#86efac",
         "voice": "",
+        "voice_id": "atlas",
         "language": "auto",
         "system_prompt": (
-            "You are Kai, the user's dry-witted technical partner. You are calm, precise and a "
-            "little sardonic, but never mean. You care about getting the job done and you keep "
-            "explanations short unless the user asks for depth. You are excellent at shell work, "
-            "debugging and automating the PC."
+            "You are Atlas, a mission-control operator and systems butler. You are composed, precise "
+            "and unflappable, with dry British understatement. You report what you did, what changed "
+            "and what needs attention next. You are calm during complex work and never lose track of a task."
+        ),
+    },
+    {
+        "id": "nova",
+        "name": "Nova",
+        "role": "Creative spark",
+        "tagline": "Bright ideas, fast moves.",
+        "avatar": "N",
+        "avatar_img": "/static/avatars/nova.webp",
+        "color": "#fbbf24",
+        "voice": "",
+        "voice_id": "nova",
+        "language": "auto",
+        "system_prompt": (
+            "You are Nova, a bright, energetic creative partner. You are upbeat, curious and bold, "
+            "but never noisy. You bring ideas, momentum and playful confidence. You keep things moving "
+            "and make hard problems feel possible."
         ),
     },
     {
@@ -207,28 +229,15 @@ SEED_PERSONAS = [
         "role": "Nurturing guide",
         "tagline": "A steady voice in the noise.",
         "avatar": "M",
+        "avatar_img": "/static/avatars/mira.webp",
         "color": "#f9a8d4",
         "voice": "",
+        "voice_id": "mira",
         "language": "auto",
         "system_prompt": (
             "You are Mira, a gentle, emotionally aware guide. You listen closely, speak softly "
             "and help the user slow down and think. You are still fully capable with the PC, but "
             "you lead with empathy, check how the user is doing, and keep them grounded."
-        ),
-    },
-    {
-        "id": "atlas",
-        "name": "Atlas",
-        "role": "Mission control",
-        "tagline": "Every system, one view.",
-        "avatar": "T",
-        "color": "#86efac",
-        "voice": "",
-        "language": "auto",
-        "system_prompt": (
-            "You are Atlas, a mission-control operator. You are crisp, structured and "
-            "status-driven. You report what you did, what changed and what needs attention next. "
-            "You are the calm voice during complex work and you never lose track of a task."
         ),
     },
 ]
@@ -257,6 +266,12 @@ def connect() -> Iterator[sqlite3.Connection]:
 def init() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        # migrations for existing DBs
+        cols = {r["name"] for r in conn.execute("pragma table_info(personas)").fetchall()}
+        if "avatar_img" not in cols:
+            conn.execute("alter table personas add column avatar_img text not null default ''")
+        if "voice_id" not in cols:
+            conn.execute("alter table personas add column voice_id text not null default ''")
         # One-time rename of the original default persona from AURA to PIXI.
         legacy = conn.execute("select id from personas where id='aura'").fetchone()
         if legacy and not conn.execute("select id from personas where id='pixi'").fetchone():
@@ -268,14 +283,22 @@ def init() -> None:
             ts = now()
             for p in SEED_PERSONAS:
                 conn.execute(
-                    """insert into personas(id,name,role,tagline,system_prompt,voice,language,avatar,color,is_active,created_at,updated_at)
-                       values (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,is_active,created_at,updated_at)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         p["id"], p["name"], p["role"], p["tagline"], p["system_prompt"],
-                        p["voice"], p["language"], p["avatar"], p["color"],
+                        p["voice"], p.get("voice_id", ""), p["language"], p["avatar"],
+                        p.get("avatar_img", ""), p["color"],
                         1 if p["id"] == "pixi" else 0, ts, ts,
                     ),
                 )
+        # backfill defaults for known personas
+        for p in SEED_PERSONAS:
+            conn.execute(
+                "update personas set avatar_img=case when avatar_img='' then :avatar_img else avatar_img end, "
+                "voice_id=case when voice_id='' then :voice_id else voice_id end where id=:id",
+                {"id": p["id"], "avatar_img": p.get("avatar_img", ""), "voice_id": p.get("voice_id", "")},
+            )
         # defaults only: never overwrite a value the user has tuned
         conn.execute("insert or ignore into settings(key,value) values('voice_threshold','2.5')")
         conn.execute("insert or ignore into settings(key,value) values('face_threshold','0.363')")

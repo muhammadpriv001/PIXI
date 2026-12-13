@@ -1,4 +1,4 @@
-/* PIXI — holographic desktop companion front end */
+/* PIXI - holographic desktop companion front end */
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -29,7 +29,98 @@ const S = {
   hubRot: { x: 56, z: -42, zoom: 1 },
   hubDragging: null,
   ob: { step: 1, faceShots: [], faceUploaded: false, voiceReady: false, busy: false },
+  avatars: [],
+  selectedAvatar: "/static/avatars/pixi.webp",
 };
+
+const VOICE_CATALOG = [
+  { id: "pixi",  label: "Pixi - female, warm (Friday-like)",   gender: "female", hint: ["zira","aria","jenny","samantha","victoria","google uk english female","female"], rate: 1.02, pitch: 1.12, volume: 1 },
+  { id: "atlas", label: "Atlas - male, British (JARVIS-like)",  gender: "male",   hint: ["george","ryan","daniel","google uk english male","brian","guy","english united kingdom","male"], rate: 0.96, pitch: 0.88, volume: 1 },
+  { id: "nova",  label: "Nova - female, bright",               gender: "female", hint: ["ava","sara","libby","hazel","emma","google us english","female"], rate: 1.08, pitch: 1.18, volume: 1 },
+  { id: "mira",  label: "Mira - female, calm",                 gender: "female", hint: ["sonia","natasha","susan","linda","serena","female"], rate: 0.96, pitch: 1.04, volume: 0.98 },
+  { id: "ember", label: "Ember - female, bold",                gender: "female", hint: ["michelle","jenny","aria","female"], rate: 1.04, pitch: 1.08, volume: 1 },
+  { id: "sage",  label: "Sage - neutral, steady",              gender: "neutral",hint: ["alex","davis","mark","guy","male"], rate: 0.98, pitch: 0.96, volume: 1 },
+];
+
+function voiceProfileFor(persona) {
+  const id = (persona?.voice_id || persona?.id || "pixi").toLowerCase();
+  return VOICE_CATALOG.find(v => v.id === id) || VOICE_CATALOG.find(v => id.includes("atlas") ? v.id==="atlas" : id.includes("nova") ? v.id==="nova" : id.includes("mira") ? v.id==="mira" : false) || VOICE_CATALOG[0];
+}
+
+function pickBrowserVoice(profile) {
+  const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+  if (!voices.length) return null;
+  const lang = (LANG_LOCALE[S.lang] || "en-US").toLowerCase();
+  const hints = profile.hint || [];
+  let best = null, bestScore = -999;
+  for (const v of voices) {
+    const name = (v.name || "").toLowerCase();
+    const vl = (v.lang || "").toLowerCase();
+    let score = 0;
+    if (vl === lang) score += 8;
+    else if (vl.startsWith(lang.slice(0,2))) score += 5;
+    else if (vl.startsWith("en")) score += 3;
+    hints.forEach((h, i) => { if (name.includes(h) || vl.includes(h)) score += (hints.length - i) * 1.4; });
+    if (profile.gender === "male" && /(david|mark|george|daniel|guy|ryan|james|brian|male)/.test(name)) score += 4;
+    if (profile.gender === "female" && /(zira|jenny|aria|sara|sonia|ava|hazel|libby|samantha|victoria|susan|female)/.test(name)) score += 4;
+    if (profile.id === "atlas" && /(en-gb|united kingdom|british)/.test(name + " " + vl)) score += 8;
+    if (score > bestScore) { bestScore = score; best = v; }
+  }
+  return best;
+}
+
+function avatarFace(url) {
+  if (!url) return "";
+  if (url.includes("-face.") || url.endsWith("/face.webp")) return url;
+  if (url.endsWith("/avatar.webp")) return url.replace(/\/avatar\.webp$/, "/face.webp");
+  if (url.includes("/images/")) return url.replace(/\/[^\/]+\.webp$/, "/face.webp");
+  return url.replace(/\.webp(\?|$)/, "-face.webp");
+}
+function avatarImg(url, cls="") {
+  if (!url) return "";
+  return `<img class="${cls}" src="${escapeHtml(url)}" alt="" loading="lazy" decoding="async" />`;
+}
+
+function personaAvatarHTML(p, cls="avatar") {
+  const url = p?.avatar_img || "";
+  if (url) return `<span class="${cls} has-img" style="--c:${escapeHtml(p?.color || "#7dd3fc")}">${avatarImg(avatarFace(url),"avatar-img")}</span>`;
+  return `<span class="${cls}" style="--c:${escapeHtml(p?.color || "#7dd3fc")}">${escapeHtml((p?.avatar || p?.name || "P").slice(0,1))}</span>`;
+}
+
+async function loadAvatars() {
+  try {
+    const r = await api("/api/avatars");
+    S.avatars = r.avatars || [];
+  } catch { S.avatars = []; }
+}
+
+function renderAvatarGallery(containerId, selectedUrl) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.innerHTML = (S.avatars || []).map(a => `
+    <button type="button" class="avatar-choice ${selectedUrl === a.url ? "active" : ""}" data-url="${escapeHtml(a.url)}" title="${escapeHtml(a.name)}">
+      <img src="${escapeHtml(avatarFace(a.url))}" alt="${escapeHtml(a.name)}" loading="lazy" />
+      <span>${escapeHtml(a.name)}</span>
+    </button>`).join("");
+}
+
+function wireAvatarGallery(containerId, onPick) {
+  const el = document.getElementById(containerId);
+  if (!el) return;
+  el.onclick = (e) => {
+    const btn = e.target.closest(".avatar-choice");
+    if (!btn) return;
+    el.querySelectorAll(".avatar-choice").forEach(b => b.classList.toggle("active", b === btn));
+    onPick(btn.dataset.url);
+  };
+}
+
+function fillVoiceSelect(selectId, selectedId) {
+  const el = document.getElementById(selectId);
+  if (!el) return;
+  el.innerHTML = VOICE_CATALOG.map(v => `<option value="${v.id}" ${v.id===selectedId?"selected":""}>${escapeHtml(v.label)}</option>`).join("");
+}
+
 
 const LANG_LOCALE = { auto: "en-US", en: "en-US", hi: "hi-IN", ur: "ur-PK", roman: "en-IN" };
 
@@ -81,7 +172,7 @@ function logEvent(text) {
   const box = $("#voice-eventlog");
   if (!box) return;
   const el = document.createElement("div");
-  el.textContent = `▸ ${text}`;
+  el.textContent = `> ${text}`;
   box.prepend(el);
   while (box.children.length > 3) box.lastChild.remove();
 }
@@ -222,7 +313,7 @@ async function recordFixed(ms = 3500) {
 async function recordClips(n, ms = 3500, label = "sample") {
   const out = [];
   for (let i = 0; i < n; i++) {
-    toast(`Recording ${label} ${i + 1}/${n} — speak now (${Math.round(ms / 1000)}s)…`);
+    toast(`Recording ${label} ${i + 1}/${n} - speak now (${Math.round(ms / 1000)}s)...`);
     out.push(await recordFixed(ms));
   }
   return out;
@@ -263,17 +354,19 @@ function speak(text) {
     .replace(/```[\s\S]*?```/g, " code block ")
     .replace(/[*_`#>]/g, "")
     .replace(/\[(.*?)\]\(.*?\)/g, "$1")
-    .slice(0, 700);
+    .slice(0, 900);
   if (!clean.trim()) return;
   window.speechSynthesis.cancel();
+  const persona = (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
+  const profile = voiceProfileFor(persona);
   const u = new SpeechSynthesisUtterance(clean);
   const locale = LANG_LOCALE[S.lang] || "en-US";
   u.lang = locale;
-  const voices = window.speechSynthesis.getVoices();
-  const match = voices.find(v => v.lang === locale) || voices.find(v => v.lang.startsWith(locale.slice(0, 2)));
+  const match = pickBrowserVoice(profile);
   if (match) u.voice = match;
-  u.rate = 1.02;
-  u.pitch = 1.0;
+  u.rate = profile.rate ?? 1.0;
+  u.pitch = profile.pitch ?? 1.0;
+  u.volume = profile.volume ?? 1.0;
   window.speechSynthesis.speak(u);
 }
 
@@ -307,7 +400,7 @@ function lockOut(message) {
 async function setupRecord(btn) {
   if (S.busy) return;
   btn.classList.add("rec");
-  btn.innerHTML = '<span class="dot"></span>Recording… release to stop';
+  btn.innerHTML = '<span class="dot"></span>Recording... release to stop';
   try {
     const blob = await recordFor();
     if (blob && blob.size > 4000) S.setupSamples.push(blob);
@@ -326,7 +419,7 @@ async function setupSave() {
   form.append("name", name);
   S.setupSamples.forEach((b, i) => form.append("files", b, `sample-${i}.wav`));
   $("#setup-save").disabled = true;
-  $("#setup-hint").textContent = "Building your voiceprint…";
+  $("#setup-hint").textContent = "Building your voiceprint...";
   try {
     const res = await apiForm("/api/voice/enroll", form);
     if (!res.httpOk || res.ok === false) throw new Error(res.error || "Enrollment failed");
@@ -335,7 +428,7 @@ async function setupSave() {
     await loadState();
     showLock("unlock");
     refreshLockButtons();
-    $("#unlock-status").textContent = "Voice profile ready — hold the mic and say something.";
+    $("#unlock-status").textContent = "Voice profile ready - hold the mic and say something.";
   } catch (err) {
     toast(err.message, "bad");
     $("#setup-save").disabled = false;
@@ -362,7 +455,7 @@ async function unlockVoice(button) {
   if (S.busy) return;
   button.classList.add("rec");
   $("#lock-orb").classList.add("listening");
-  $("#unlock-status").textContent = "Listening… hold and speak naturally.";
+  $("#unlock-status").textContent = "Listening... hold and speak naturally.";
   $("#unlock-status").className = "status";
   let blob;
   try {
@@ -376,7 +469,7 @@ async function unlockVoice(button) {
   }
   button.classList.remove("rec");
   $("#lock-orb").classList.remove("listening");
-  $("#unlock-status").textContent = "Checking your voiceprint…";
+  $("#unlock-status").textContent = "Checking your voiceprint...";
   const form = new FormData();
   form.append("audio", blob, "unlock.wav");
   const res = await apiForm("/api/voice/verify", form);
@@ -498,6 +591,7 @@ async function captureShot() {
 /* ------------------------------------------------------------------ */
 async function loadState() {
   const st = await api("/api/state");
+  await loadAvatars();
   S.personas = st.personas || [];
   S.needsSetup = !!st.needs_setup;
   S.faceEnrolled = !!st.face_enrolled;
@@ -528,6 +622,37 @@ async function loadState() {
   return st;
 }
 
+
+function ensurePresenceBox() {
+  if ($("#character-presence")) return;
+  const host = $("#stage") || $("#messages")?.parentElement || document.body;
+  const box = document.createElement("div");
+  box.id = "character-presence";
+  box.className = "character-presence";
+  box.innerHTML = `<img id="character-pose" class="character-pose" alt="" /><div class="character-presence-text"><b id="character-presence-name">PIXI</b><span id="character-presence-line">Ready.</span></div>`;
+  host.appendChild(box);
+}
+
+function setCharacterPose(pose="idle", text="") {
+  ensurePresenceBox();
+  const p = (S.personas||[]).find(x=>x.id===S.personaId) || {};
+  const id = p.id || "pixi";
+  const img = $("#character-pose");
+  if (img) { img.src = `/api/characters/${encodeURIComponent(id)}/poses/${encodeURIComponent(pose)}.webp`; img.style.display="block"; img.onerror=()=>{ img.style.display="none"; }; }
+  const name = $("#character-presence-name"); if (name) name.textContent = p.name || "PIXI";
+  const line = $("#character-presence-line"); if (line && text) line.textContent = text;
+}
+
+async function loadCharacterGreeting() {
+  const p = (S.personas||[]).find(x=>x.id===S.personaId) || {};
+  if (!p.id) return;
+  try {
+    const r = await api(`/api/characters/${encodeURIComponent(p.id)}/greeting`);
+    if (r?.ok) { setCharacterPose(r.pose || "idle", r.text || ""); }
+  } catch {
+    setCharacterPose("idle", p.tagline || "Ready.");
+  }
+}
 function applyPersona(p) {
   if (!p) return;
   const color = p.color || "#22d3ee";
@@ -536,11 +661,13 @@ function applyPersona(p) {
   $("#persona-avatar") && ($("#persona-avatar").textContent = p.avatar || (p.name || "P")[0]);
   $("#brand").textContent = p.avatar || (p.name || "P")[0];
   $("#orb-letter").textContent = p.avatar || (p.name || "P")[0];
-  $("#node-character-name").textContent = p.name || "—";
+  $("#node-character-name").textContent = p.name || "-";
   const title = $("#voice-title");
   if (title) title.textContent = p.id === "pixi" ? "SYSTEM READY" : (p.name || "CHARACTER").toUpperCase() + " READY";
   const hero = $("#voice-sub");
-  if (hero) hero.textContent = p.tagline || "Speak or type — I can act on this PC.";
+  if (hero) hero.textContent = p.tagline || "Speak or type - I can act on this PC.";
+  setCharacterPose("idle", p.tagline || "Ready.");
+  setTimeout(loadCharacterGreeting, 800);
 }
 
 function renderPersonas() {
@@ -553,7 +680,7 @@ function renderPersonas() {
     b.style.setProperty("--persona-color", p.color || "#22d3ee");
     b.style.color = p.color || "#22d3ee";
     b.textContent = p.avatar || (p.name || "?")[0];
-    b.title = `${p.name} — ${p.role || "character"} (click to select, double-click to edit)`;
+    b.title = `${p.name} - ${p.role || "character"} (click to select, double-click to edit)`;
     b.onclick = () => selectPersona(p.id);
     b.ondblclick = () => openPersonaEditor(p);
     strip.appendChild(b);
@@ -597,8 +724,9 @@ function addMessage(role, text, meta = "") {
   wrap.className = "msg " + role;
   const p = S.personas.find(x => x.id === S.personaId);
   const badge = document.createElement("div");
-  badge.className = "badge";
-  badge.textContent = role === "user" ? "YOU" : (p?.avatar || "P");
+  badge.className = "badge" + (role !== "user" && p?.avatar_img ? " has-img" : "");
+  if (role === "user") badge.textContent = "YOU";
+  else badge.innerHTML = p?.avatar_img ? avatarImg(avatarFace(p.avatar_img), "avatar-img") : escapeHtml(p?.avatar || "P");
   const body = document.createElement("div");
   body.className = "body";
   const bubble = document.createElement("div");
@@ -621,7 +749,7 @@ function addTyping() {
   $("#messages .welcome")?.remove();
   const wrap = document.createElement("div");
   wrap.className = "msg assistant typing-wrap";
-  wrap.innerHTML = `<div class="badge">…</div><div class="body"><div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div></div>`;
+  wrap.innerHTML = `<div class="badge">...</div><div class="body"><div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div></div>`;
   $("#messages").appendChild(wrap);
   scrollBottom();
   return wrap;
@@ -655,12 +783,15 @@ async function sendText(text) {
     if (res.tools?.length) {
       for (const t of res.tools.slice(-3)) {
         const ok = t.result?.ok !== false;
-        setTicker(`${t.tool} · ${ok ? "done" : "failed"}`);
+        setTicker(`${t.tool}  /  ${ok ? "done" : "failed"}`);
         logEvent(`${t.tool} ${ok ? "done" : "failed"}`);
       }
     }
-    addMessage("assistant", res.reply || "(no reply)", `${res.model || "offline"} · ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
+    addMessage("assistant", res.reply || "(no reply)", `${res.model || "offline"} / ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
     if (res.error) toast(`Grok: ${res.error}`, "bad");
+    const mood = (res.reply||"").toLowerCase();
+    const pose = /error|failed|sorry|cannot|can't/.test(mood) ? "sad" : /done|ready|great|success|nice|good|happy|perfect/.test(mood) ? "happy" : /wow|surpris|whoa|oh!/.test(mood) ? "surprised" : /checking|looking|let me|working|hmm/.test(mood) ? "side" : "idle";
+    setCharacterPose(pose, (res.reply||"").split(/[.!?\n]/)[0].slice(0,70));
     speak(res.reply || "");
     loadMemory();
     loadNotes();
@@ -684,9 +815,9 @@ async function talk(button, mode = "hold") {
   button?.classList.add("rec");
   $("#orb").classList.add("listening");
   $("#vc-label").textContent = mode === "space"
-    ? "Listening… double-press Space (or Esc) to send"
-    : "Listening… release to stop";
-  setTicker("listening…");
+    ? "Listening... double-press Space (or Esc) to send"
+    : "Listening... release to stop";
+  setTicker("listening...");
   const speech = startSpeech();
   let blob;
   try {
@@ -694,7 +825,7 @@ async function talk(button, mode = "hold") {
   } catch (err) {
     button?.classList.remove("rec");
     $("#orb").classList.remove("listening");
-    $("#vc-label").textContent = "Opening the voice channel…";
+    $("#vc-label").textContent = "Opening the voice channel...";
     setTicker("");
     const msg = err?.name === "NotAllowedError"
       ? "Microphone permission denied. Allow mic access for this site, then double-press Space again."
@@ -706,21 +837,21 @@ async function talk(button, mode = "hold") {
     await new Promise(r => setTimeout(r, 700));
     speech.stop();
   }
-  setTicker("checking voiceprint…");
-  $("#vc-label").textContent = "Checking your voiceprint…";
+  setTicker("checking voiceprint...");
+  $("#vc-label").textContent = "Checking your voiceprint...";
   const form = new FormData();
   form.append("audio", blob, "voice.wav");
   form.append("persona_id", S.personaId || "");
   form.append("lang", S.lang);
   const check = await apiForm("/api/chat/voice", form);
   $("#orb").classList.remove("listening");
-  $("#vc-label").textContent = "Opening the voice channel…";
+  $("#vc-label").textContent = "Opening the voice channel...";
   if (!check.ok) {
     setTicker("");
     if (check.reason === "no_models") {
       toast("No voiceprint yet. Add one in Settings, then spoken commands will work. Typing always works.", "bad");
     } else {
-      toast("Voice not recognized — ignored (background speaker).", "bad");
+      toast("Voice not recognized - ignored (background speaker).", "bad");
     }
     return;
   }
@@ -742,7 +873,7 @@ async function loadHistory() {
     const box = $("#messages");
     box.innerHTML = "";
     if (!msgs.length) {
-      box.innerHTML = `<div class="welcome"><div class="hello">Hey.</div><p class="muted">I'm here. Ask me anything, or just say “open Chrome”.</p></div>`;
+      box.innerHTML = `<div class="welcome"><div class="hello">Hey.</div><p class="muted">I'm here. Ask me anything, or just say "open Chrome".</p></div>`;
       return;
     }
     for (const m of msgs) addMessage(m.role === "assistant" ? "assistant" : "user", m.text);
@@ -774,13 +905,13 @@ async function loadMemory(query = "") {
     if (list) {
       list.innerHTML = "";
       if (!items.length) {
-        list.innerHTML = `<p class="muted small">Nothing stored yet. Talk, or add a memory with ＋.</p>`;
+        list.innerHTML = `<p class="muted small">Nothing stored yet. Talk, or add a memory with +.</p>`;
       } else {
         for (const m of items) {
           const el = document.createElement("div");
           el.className = "memory-item";
-          el.innerHTML = `<div class="kind">${escapeHtml(m.kind || "fact")} · ${Number(m.importance || 0).toFixed(1)} · ${escapeHtml(fmtTime(m.created_at))}</div>
-            <div>${escapeHtml(m.text)}</div><button class="del" title="Delete">✕</button>`;
+          el.innerHTML = `<div class="kind">${escapeHtml(m.kind || "fact")}  /  ${Number(m.importance || 0).toFixed(1)}  /  ${escapeHtml(fmtTime(m.created_at))}</div>
+            <div>${escapeHtml(m.text)}</div><button class="del" title="Delete">x</button>`;
           el.querySelector(".del").onclick = async () => {
             await api(`/api/memory/${m.id}`, { method: "DELETE" });
             el.remove();
@@ -803,7 +934,7 @@ function renderNotes(items) {
   if (!list) return;
   list.innerHTML = "";
   if (!items.length) {
-    list.innerHTML = `<p class="muted small">No notes yet. Add one — PIXI will remember it.</p>`;
+    list.innerHTML = `<p class="muted small">No notes yet. Add one - PIXI will remember it.</p>`;
     return;
   }
   for (const m of items.slice(0, 40)) {
@@ -857,7 +988,7 @@ async function loadWorld() {
       box.appendChild(el);
     }
     const st = res.stats || {};
-    $("#world-stats").textContent = `${st.memories ?? 0} memories · ${st.intentions ?? 0} open loops`;
+    $("#world-stats").textContent = `${st.memories ?? 0} memories  /  ${st.intentions ?? 0} open loops`;
   } catch {
     box.innerHTML = `<div class="world-card"><span class="tag">LOCAL</span><h4>Your bridge is ready</h4><p>Speak from the lock screen to load today's briefing.</p></div>`;
   }
@@ -923,13 +1054,13 @@ function renderVisual(spec) {
       el.style.borderColor = layer.color;
       el.style.background = `linear-gradient(135deg, ${layer.color}22, rgba(5, 16, 24, 0.55))`;
     }
-    const items = (layer.items || []).slice(0, 3).map(x => `<em>· ${escapeHtml(x)}</em>`).join("");
+    const items = (layer.items || []).slice(0, 3).map(x => `<em> /  ${escapeHtml(x)}</em>`).join("");
     el.innerHTML = `<div class="iso-items">${items}</div><span>${escapeHtml(layer.label || "Layer")}</span>`;
     scene.appendChild(el);
   });
   $("#hub-title").textContent = spec.title || "Visual sketch";
   $("#hub-caption").textContent = spec.caption || "";
-  const flow = (spec.flow || []).join("  →  ");
+  const flow = (spec.flow || []).join("  ->  ");
   $("#hub-result").textContent = flow ? `Flow: ${flow}` : "";
   S.hubRot = { x: 56, z: -42, zoom: 1 };
   applyHubTransform();
@@ -938,15 +1069,15 @@ function renderVisual(spec) {
 async function loadVisual(prompt) {
   prompt = (prompt || "").trim();
   if (!prompt) return;
-  $("#hub-engine").textContent = "drawing…";
-  $("#hub-title").textContent = "Sketching…";
+  $("#hub-engine").textContent = "drawing...";
+  $("#hub-title").textContent = "Sketching...";
   $("#hub-caption").textContent = prompt;
   try {
     const res = await api("/api/visual", { method: "POST", body: JSON.stringify({ prompt }) });
     renderVisual(res.spec || {});
     $("#hub-engine").textContent = res.engine === "grok" ? "grok visual" : "offline visual";
-    setTicker(`visual · ${res.spec?.title || prompt}`);
-    logEvent(`visual · ${prompt.slice(0, 48)}`);
+    setTicker(`visual  /  ${res.spec?.title || prompt}`);
+    logEvent(`visual  /  ${prompt.slice(0, 48)}`);
   } catch (err) {
     $("#hub-engine").textContent = "error";
     toast(err.message, "bad");
@@ -991,9 +1122,9 @@ async function openSettings() {
     $("#set-key").value = "";
     $("#set-key").placeholder = s.has_key
       ? (s.key_source === "env"
-        ? "using XAI_API_KEY from aura/.env — leave blank to keep"
-        : "key saved — leave blank to keep")
-      : "xai-… (stored locally in pixi.db)";
+        ? "using XAI_API_KEY from aura/.env - leave blank to keep"
+        : "key saved - leave blank to keep")
+      : "xai-... (stored locally in pixi.db)";
     $("#set-model").value = s.xai_model || "";
     $("#set-pin").value = "";
     $("#voice-thresh").value = Number(s.voice_threshold || 2.5);
@@ -1003,7 +1134,7 @@ async function openSettings() {
     $("#set-face-required").checked = !!s.face_required;
     $("#set-app-lock").checked = !!s.app_lock;
     $("#face-state").textContent = st.face_models_ready
-      ? (st.face_enrolled ? "Face models ready · face enrolled." : "Face models ready · not enrolled yet.")
+      ? (st.face_enrolled ? "Face models ready  /  face enrolled." : "Face models ready  /  not enrolled yet.")
       : "Face models not downloaded yet.";
     const box = $("#voice-profiles");
     box.innerHTML = "";
@@ -1014,7 +1145,7 @@ async function openSettings() {
       box.appendChild(el);
     }
     if (!st.voices?.length) box.innerHTML = `<p class="muted small">No voice profiles yet.</p>`;
-    $("#memory-db-info").textContent = `${st.stats?.memories ?? 0} memories · ${st.stats?.turns ?? 0} turns · local SQLite`;
+    $("#memory-db-info").textContent = `${st.stats?.memories ?? 0} memories  /  ${st.stats?.turns ?? 0} turns  /  local SQLite`;
     $("#settings-modal").classList.remove("hidden");
   } catch (err) { toast(err.message, "bad"); }
 }
@@ -1050,8 +1181,8 @@ function openCharacters() {
   for (const p of S.personas) {
     const row = document.createElement("div");
     row.className = "character-row";
-    row.innerHTML = `<div class="avatar" style="color:${escapeHtml(p.color || "#22d3ee")};background:${escapeHtml(p.color || "#22d3ee")}18">${escapeHtml(p.avatar || p.name[0])}</div>
-      <div class="info"><b>${escapeHtml(p.name)}${p.is_active ? " · active" : ""}</b><span>${escapeHtml(p.role || "character")} — ${escapeHtml(p.tagline || "")}</span></div>
+    row.innerHTML = `<div class="avatar ${p.avatar_img ? "has-img":""}" style="color:${escapeHtml(p.color || "#22d3ee")};background:${escapeHtml(p.color || "#22d3ee")}18">${p.avatar_img ? avatarImg(avatarFace(p.avatar_img),"avatar-img") : escapeHtml(p.avatar || p.name[0])}</div>
+      <div class="info"><b>${escapeHtml(p.name)}${p.is_active ? " / active" : ""}</b><span>${escapeHtml(p.role || "character")} - ${escapeHtml(p.tagline || "")}</span></div>
       <button class="btn ghost tiny" data-activate>Use</button>
       <button class="btn ghost tiny" data-edit>Edit</button>`;
     row.querySelector("[data-activate]").onclick = async () => { await selectPersona(p.id); openCharacters(); };
@@ -1062,42 +1193,96 @@ function openCharacters() {
 }
 
 function openPersonaEditor(p = null) {
-  S.editing = p ? p.id : null;
-  $("#persona-modal-title").textContent = p ? "Edit character" : "New character";
+  S.editing = p?.id || null;
+  S.selectedAvatar = p?.avatar_img || (S.avatars[0]?.url || "/static/avatars/pixi.webp");
+  $("#persona-modal-title").textContent = p ? `Edit ${p.name}` : "New character";
+  const pid = $("#p-id"); if (pid) pid.value = p?.id || "";
   $("#p-name").value = p?.name || "";
   $("#p-avatar").value = p?.avatar || "";
-  $("#p-color").value = p?.color || "#22d3ee";
+  $("#p-color").value = p?.color || "#7dd3fc";
   $("#p-role").value = p?.role || "";
   $("#p-tagline").value = p?.tagline || "";
   $("#p-prompt").value = p?.system_prompt || "";
   $("#p-language").value = p?.language || "auto";
-  $("#p-delete").classList.toggle("hidden", !p || p.is_active);
-  $("#characters-modal").classList.add("hidden");
+  fillVoiceSelect("p-voice", p?.voice_id || (p?.name || "pixi").toLowerCase());
+  renderAvatarGallery("p-avatar-gallery", S.selectedAvatar);
+  wireAvatarGallery("p-avatar-gallery", (url) => { S.selectedAvatar = url; const st=$("#p-avatar-status"); if(st) st.textContent = "Avatar selected."; });
+  const st=$("#p-avatar-status"); if(st) st.textContent = "Pick a game-style avatar, or upload/capture a photo to stylize it into the same 2D style.";
+  $("#p-delete").classList.toggle("hidden", !p || !!p.is_active);
+  $("#p-delete").onclick = () => deletePersona(p.id);
   $("#persona-modal").classList.remove("hidden");
+}
+
+async function stylizeAvatarFile(file) {
+  if (!file) return;
+  const st = $("#p-avatar-status");
+  if (st) st.textContent = "Stylizing photo into a 2D game character...";
+  const fd = new FormData();
+  fd.append("image", file, file.name || "photo.png");
+  try {
+    const r = await apiForm("/api/avatar/stylize", fd);
+    if (!r.ok) throw new Error(r.error || "Stylize failed");
+    S.selectedAvatar = r.url;
+    if (!S.avatars.find(a => a.url === r.url)) S.avatars.unshift({id:"custom-"+Date.now(),name:"Custom",url:r.url});
+    renderAvatarGallery("p-avatar-gallery", S.selectedAvatar);
+    wireAvatarGallery("p-avatar-gallery", (url) => { S.selectedAvatar = url; if(st) st.textContent = "Avatar selected."; });
+    if (st) st.textContent = "Custom 2D avatar created.";
+    toast("Avatar created.", "ok");
+  } catch (e) { if(st) st.textContent = e.message; toast(e.message, "bad"); }
+}
+
+async function captureAvatarPhoto() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+    const video = document.createElement("video");
+    video.srcObject = stream; video.muted = true; await video.play();
+    await new Promise(r => setTimeout(r, 600));
+    const c = document.createElement("canvas"); c.width = 512; c.height = 512;
+    const ctx = c.getContext("2d");
+    const side = Math.min(video.videoWidth, video.videoHeight);
+    ctx.drawImage(video, (video.videoWidth-side)/2, (video.videoHeight-side)/2, side, side, 0, 0, 512, 512);
+    stream.getTracks().forEach(t => t.stop());
+    const blob = await new Promise(r => c.toBlob(r, "image/png"));
+    await stylizeAvatarFile(new File([blob], "capture.png", {type:"image/png"}));
+  } catch (e) { toast("Camera unavailable: " + e.message, "bad"); }
 }
 
 async function savePersona() {
   const name = $("#p-name").value.trim();
-  if (!name) return toast("Give the character a name.", "bad");
+  if (!name) return toast("Name is required.", "bad");
   const body = {
     name,
     avatar: ($("#p-avatar").value || name[0]).toUpperCase(),
+    avatar_img: S.selectedAvatar || "",
     color: $("#p-color").value,
     role: $("#p-role").value.trim(),
     tagline: $("#p-tagline").value.trim(),
     system_prompt: $("#p-prompt").value.trim(),
     language: $("#p-language").value,
+    voice_id: $("#p-voice")?.value || "pixi",
   };
   try {
-    let saved;
-    if (S.editing) saved = await api(`/api/personas/${S.editing}`, { method: "PUT", body: JSON.stringify(body) });
-    else saved = await api("/api/personas", { method: "POST", body: JSON.stringify(body) });
-    S.personas = await api("/api/personas");
+    if (S.editing) await api(`/api/personas/${S.editing}`, { method: "PUT", body: JSON.stringify(body) });
+    else {
+      // AI-assisted creation: generate full character folder/sprites from brief
+      const brief = {
+        name,
+        type: body.role || "companion",
+        looks: ($("#p-looks")?.value || "").trim(),
+        persona: body.system_prompt || body.tagline || "friendly companion",
+        role: body.role,
+        tagline: body.tagline,
+        voice_id: body.voice_id,
+        color: body.color,
+      };
+      toast("Creating character...", "");
+      const created = await api("/api/characters/create", { method: "POST", body: JSON.stringify(brief) });
+      const pid = created?.character?.persona_id || created?.character?.id;
+      if (pid) await selectPersona(pid);
+    }
     $("#persona-modal").classList.add("hidden");
-    toast(S.editing ? "Character updated." : "Character created.", "ok");
-    if (!S.editing) await selectPersona(saved.id);
-    else if (saved.id === S.personaId) await selectPersona(saved.id, false);
-    renderPersonas();
+    await loadState();
+    toast("Character saved.", "ok");
   } catch (err) { toast(err.message, "bad"); }
 }
 
@@ -1121,7 +1306,7 @@ function showApproval(a) {
   const card = document.createElement("div");
   card.className = "approval-card";
   card.dataset.approval = a.id;
-  card.innerHTML = `<h4>Approval needed — ${escapeHtml(a.tool)}</h4>
+  card.innerHTML = `<h4>Approval needed - ${escapeHtml(a.tool)}</h4>
     <p class="muted small">${escapeHtml(a.reason || "This action changes something on your PC.")}</p>
     <pre>${escapeHtml(JSON.stringify(a.args || {}, null, 2))}</pre>
     <div class="row"><button class="btn danger tiny" data-no>Deny</button><button class="btn primary tiny" data-yes>Approve</button></div>`;
@@ -1129,7 +1314,7 @@ function showApproval(a) {
   card.querySelector("[data-no]").onclick = () => decideApproval(a.id, false, card);
   $("#approvals").appendChild(card);
   speak("I need your approval for a system action.");
-  logEvent(`approval · ${a.tool}`);
+  logEvent(`approval  /  ${a.tool}`);
 }
 
 async function decideApproval(id, approved, card) {
@@ -1150,10 +1335,10 @@ function connectWs() {
     try { data = JSON.parse(ev.data); } catch { return; }
     if (data.type === "tool") {
       if (data.status === "start") {
-        setTicker(`${data.tool} · running…`);
+        setTicker(`${data.tool}  /  running...`);
         logEvent(`${data.tool} running`);
       } else if (data.status === "done") {
-        setTicker(`${data.tool} · ${data.result?.ok === false ? "failed" : "done"}`);
+        setTicker(`${data.tool}  /  ${data.result?.ok === false ? "failed" : "done"}`);
         logEvent(`${data.tool} ${data.result?.ok === false ? "failed" : "done"}`);
         loadTools();
       }
@@ -1191,8 +1376,8 @@ async function refreshAwareness() {
     const a = await api("/api/awareness");
     $("#clock-pill").textContent = a.time || $("#clock-pill").textContent;
     const bits = [a.date, a.os, a.cpu != null ? `cpu ${a.cpu}%` : "", a.memory != null ? `ram ${a.memory}%` : "", a.disk_free_gb != null ? `${a.disk_free_gb} GB free` : ""].filter(Boolean);
-    $("#clock-pill").title = bits.join(" · ");
-    logEvent(bits.join(" · "));
+    $("#clock-pill").title = bits.join("  /  ");
+    logEvent(bits.join("  /  "));
   } catch { /* ignore */ }
 }
 
@@ -1204,7 +1389,7 @@ function toggleAwareness() {
   if (S.awareness) {
     refreshAwareness();
     S.awarenessTimer = setInterval(refreshAwareness, 15000);
-    toast("Awareness on — ambient status is live.", "ok");
+    toast("Awareness on - ambient status is live.", "ok");
   } else {
     $("#clock-pill").title = "";
     toast("Awareness off.");
@@ -1216,18 +1401,18 @@ function toggleAwareness() {
 /* ------------------------------------------------------------------ */
 const OB_PRESETS = {
   pixi: {
-    name: "Pixi", role: "Personal companion", tagline: "A companion that lives inside your PC.",
-    prompt: "", color: "#22d3ee", avatar: "P",
+    name: "Pixi", role: "Personal companion", tagline: "Warm, sharp, always a step ahead.",
+    prompt: "", color: "#22d3ee", avatar: "P", avatar_img: "/static/avatars/pixi.webp", voice_id: "pixi",
   },
   atlas: {
-    name: "Atlas", role: "Mission control", tagline: "Calm, exact, gets things done.",
+    name: "Atlas", role: "Mission control", tagline: "Composed. Precise. Always online.",
     prompt: "You are Atlas, a mission-control companion. Be precise, structured and calm. Lead with the answer, then the steps. Challenge vague plans and keep the user on track.",
-    color: "#34d399", avatar: "A",
+    color: "#34d399", avatar: "A", avatar_img: "/static/avatars/atlas.webp", voice_id: "atlas",
   },
   nova: {
-    name: "Nova", role: "Curious friend", tagline: "Playful, warm, asks good questions.",
-    prompt: "You are Nova, a curious and playful companion. Be warm, witty and encouraging. Ask one good follow-up question at a time, and keep replies light unless the user needs depth.",
-    color: "#f472b6", avatar: "N",
+    name: "Nova", role: "Creative spark", tagline: "Bright ideas, fast moves.",
+    prompt: "You are Nova, a bright, energetic creative partner. Be warm, witty and encouraging. Keep momentum high and make hard problems feel possible.",
+    color: "#fbbf24", avatar: "N", avatar_img: "/static/avatars/nova.webp", voice_id: "nova",
   },
 };
 
@@ -1247,6 +1432,8 @@ function obApplyPreset(key) {
   $("#ob-prompt").value = p.prompt;
   $("#ob-color").value = p.color;
   $("#ob-avatar").value = p.avatar;
+  if (p.avatar_img) { S.selectedAvatar = p.avatar_img; renderAvatarGallery("ob-avatar-gallery", S.selectedAvatar); wireAvatarGallery("ob-avatar-gallery",(url)=>{S.selectedAvatar=url;}); }
+  if (p.voice_id) fillVoiceSelect("ob-voice", p.voice_id);
   $$(".ob-preset").forEach(b => b.classList.toggle("active", b.dataset.preset === key));
 }
 
@@ -1275,6 +1462,10 @@ function showOnboarding() {
   } else {
     obApplyPreset("pixi");
   }
+  fillVoiceSelect("ob-voice", active.voice_id || "pixi");
+  renderAvatarGallery("ob-avatar-gallery", active.avatar_img || S.selectedAvatar || "/static/avatars/pixi.webp");
+  wireAvatarGallery("ob-avatar-gallery", (url)=>{ S.selectedAvatar = url; });
+  S.selectedAvatar = active.avatar_img || S.selectedAvatar || "/static/avatars/pixi.webp";
   obVoiceStatus();
   obRenderStep();
 }
@@ -1285,7 +1476,7 @@ function obVoiceStatus() {
   el.className = "ob-status" + (S.ob.voiceReady ? " ok" : "");
   el.textContent = S.ob.voiceReady
     ? `Voiceprint ready${S.voiceNames?.length ? ": " + S.voiceNames.join(", ") : ""}. Spoken commands will be checked against it.`
-    : "No voiceprint yet. Record samples, import a package, or skip — typed commands still work.";
+    : "No voiceprint yet. Record samples, import a package, or skip - typed commands still work.";
 }
 
 function obRenderStep() {
@@ -1298,7 +1489,7 @@ function obRenderStep() {
   $("#ob-back").classList.toggle("hidden", step === 1);
   $("#ob-next").textContent = step === 5 ? "Finish setup" : "Continue";
   $("#ob-next").disabled = false;
-  obHint(step === 1 ? "Voice filters spoken commands — it never locks the app."
+  obHint(step === 1 ? "Voice filters spoken commands - it never locks the app."
     : step === 2 ? "You can create more characters afterwards."
     : step === 3 ? "You can skip this and add face photos later."
     : step === 4 ? "Optional, but recommended for spoken commands."
@@ -1311,7 +1502,7 @@ function obRenderSummary() {
   const box = $("#ob-summary");
   if (!box) return;
   const rows = [
-    ["You", $("#ob-name").value.trim() || "—"],
+    ["You", $("#ob-name").value.trim() || "-"],
     ["Companion", $("#ob-persona-name").value.trim() || "Pixi"],
     ["Voice", S.ob.voiceReady ? "ready" : "not added"],
     ["Face photos", S.ob.faceShots.length ? `${S.ob.faceShots.length} captured` : (S.faceEnrolled ? "already enrolled" : "skipped")],
@@ -1323,14 +1514,14 @@ function obRenderSummary() {
 
 async function obStartCamera() {
   if (obCam.stream || !navigator.mediaDevices?.getUserMedia) {
-    if (!navigator.mediaDevices?.getUserMedia) $("#ob-face-hint").textContent = "Camera unavailable — skip this step.";
+    if (!navigator.mediaDevices?.getUserMedia) $("#ob-face-hint").textContent = "Camera unavailable - skip this step.";
     return;
   }
   try {
     obCam.stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" } });
     $("#ob-camera").srcObject = obCam.stream;
   } catch {
-    $("#ob-face-hint").textContent = "Camera unavailable or permission denied — you can skip.";
+    $("#ob-face-hint").textContent = "Camera unavailable or permission denied - you can skip.";
   }
 }
 
@@ -1392,7 +1583,7 @@ async function obRecordVoice() {
   btn.disabled = true;
   const status = $("#ob-voice-status");
   status.className = "ob-status";
-  status.textContent = "Recording three samples. Speak naturally each time…";
+  status.textContent = "Recording three samples. Speak naturally each time...";
   try {
     const samples = await recordClips(3, 4000, "voice sample");
     const form = new FormData();
@@ -1420,7 +1611,7 @@ async function obRecordVoice() {
 async function obImportVoice() {
   const status = $("#ob-voice-status");
   status.className = "ob-status";
-  status.textContent = "Scanning the Voice profile folder…";
+  status.textContent = "Scanning the Voice profile folder...";
   try {
     const res = await apiForm("/api/voice/import", new FormData());
     if (res.ok && res.voices?.length) {
@@ -1448,7 +1639,7 @@ async function obNext() {
   if (step === 3 && S.ob.faceShots.length && !S.ob.faceUploaded) {
     S.ob.busy = true;
     $("#ob-next").disabled = true;
-    obHint("Saving face photos…");
+    obHint("Saving face photos...");
     const ok = await obUploadFace();
     S.ob.busy = false;
     $("#ob-next").disabled = false;
@@ -1473,8 +1664,8 @@ async function obFinish() {
   }
   S.ob.busy = true;
   $("#ob-next").disabled = true;
-  $("#ob-next").textContent = "Saving…";
-  obHint("Saving your setup…");
+  $("#ob-next").textContent = "Saving...";
+  obHint("Saving your setup...");
   const body = {
     user_name: $("#ob-name").value.trim(),
     language: $("#ob-lang").value,
@@ -1484,6 +1675,8 @@ async function obFinish() {
     persona_prompt: $("#ob-prompt").value.trim(),
     persona_color: $("#ob-color").value,
     persona_avatar: $("#ob-avatar").value.trim(),
+    persona_avatar_img: S.selectedAvatar || "/static/avatars/pixi.webp",
+    persona_voice_id: $("#ob-voice")?.value || "pixi",
     app_lock: appLock,
     pin,
   };
@@ -1570,6 +1763,9 @@ function bind() {
   });
   $("#ob-app-lock").addEventListener("change", obRenderSummary);
   $("#rerun-onboarding").onclick = rerunOnboarding;
+  $("#p-avatar-photo") && ($("#p-avatar-photo").onclick = captureAvatarPhoto);
+  $("#p-avatar-upload") && ($("#p-avatar-upload").onclick = () => $("#p-avatar-file").click());
+  $("#p-avatar-file") && ($("#p-avatar-file").onchange = (e) => { const f=e.target.files?.[0]; if(f) stylizeAvatarFile(f); e.target.value=""; });
 
   /* setup */
   $("#setup-record").addEventListener("pointerdown", (e) => { e.preventDefault(); setupRecord($("#setup-record")); });
@@ -1637,7 +1833,7 @@ function bind() {
   $("#open-characters").onclick = openCharacters;
   $("#lock-now").onclick = () => {
     if (!S.appLock) {
-      toast("App lock is off. Turn on “Require PIN or voice to open PIXI” in Settings to use it.", "");
+      toast('App lock is off. Turn on "Require PIN or voice to open PIXI" in Settings to use it.', '');
       return;
     }
     lockOut("Locked. Use your voice or PIN.");
@@ -1676,8 +1872,8 @@ function bind() {
     $$(".mini-tab[data-htab]").forEach(t => t.classList.toggle("active", t === tab));
     $("#hub-canvas").dataset.tab = tab.dataset.htab;
     $("#hub-hint").textContent = tab.dataset.htab === "gesture"
-      ? "Drag to rotate · scroll to zoom · release to settle"
-      : "Drag to rotate the sketch · scroll to zoom";
+      ? "Drag to rotate  /  scroll to zoom  /  release to settle"
+      : "Drag to rotate the sketch  /  scroll to zoom";
   });
   $$("#hub-suggestions li").forEach(li => li.onclick = () => {
     $("#hub-input").value = li.dataset.prompt;
@@ -1714,8 +1910,8 @@ function bind() {
     try {
       const r = await api("/api/settings/test", { method: "POST" });
       if (r.ok) {
-        const src = r.source === "env" ? " · from aura/.env" : r.source === "settings" ? " · from Settings" : "";
-        toast(`Key works · ${r.model || "grok"}${src}`, "ok");
+        const src = r.source === "env" ? "  /  from aura/.env" : r.source === "settings" ? "  /  from Settings" : "";
+        toast(`Key works  /  ${r.model || "grok"}${src}`, "ok");
       } else {
         toast(`Key check failed: ${r.error || "unknown error"}`, "bad");
       }
@@ -1737,7 +1933,7 @@ function bind() {
   };
   $("#voice-calibrate").onclick = async () => {
     try {
-      toast("Recording a calibration sentence…", "");
+      toast("Recording a calibration sentence...", "");
       const blob = await recordFixed(4000);
       const form = new FormData();
       form.append("audio", blob, "calibrate.wav");
@@ -1754,7 +1950,7 @@ function bind() {
   $("#voice-thresh").oninput = () => { $("#voice-thresh-label").textContent = Number($("#voice-thresh").value).toFixed(2); };
   $("#face-thresh").oninput = () => { $("#face-thresh-label").textContent = Number($("#face-thresh").value).toFixed(3); };
   $("#face-models").onclick = async () => {
-    toast("Downloading OpenCV face models…", "");
+    toast("Downloading OpenCV face models...", "");
     try {
       const r = await api("/api/face/models", { method: "POST" });
       toast(r.ready ? "Face models ready." : (r.error || "Download failed"), r.ready ? "ok" : "bad");
