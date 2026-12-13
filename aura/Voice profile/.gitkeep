@@ -1,0 +1,15 @@
+# Put your voice package here (contents are git-ignored).
+
+Expected layout (the zip from https://ai-speaker-identification.vercel.app/):
+
+```
+Voice profile/
+  model_meta.json
+  predict.py
+  models/
+    muhammad.gmm
+    ubm.gmm
+```
+
+PIXI scans this folder — and its own `aura/Voice profile/` — automatically on
+start. You can also use **Import “Voice profile” folder** on the lock screen.
