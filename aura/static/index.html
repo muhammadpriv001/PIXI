@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>PIXI — your companion inside the PC</title>
+<title>PIXI " your companion inside the PC</title>
 <link rel="stylesheet" href="/static/style.css?v=2.0" />
 </head>
 <body>
@@ -24,14 +24,14 @@
     <div class="onboard-body">
       <!-- STEP 1 -->
       <section class="ob-step active" data-step="1">
-        <p class="ob-kicker">01 · You</p>
+        <p class="ob-kicker">01  /  You</p>
         <h1>Let's set up your companion</h1>
         <p class="ob-lede">A few quick questions, then PIXI is yours. Everything stays on this PC.</p>
         <div class="ob-grid two">
           <label class="field"><span>What should I call you?</span><input id="ob-name" placeholder="e.g. Muhammad" autocomplete="given-name" /></label>
           <label class="field"><span>Language</span>
             <select id="ob-lang">
-              <option value="auto">Auto — mirror me</option>
+              <option value="auto">Auto " mirror me</option>
               <option value="en">English</option>
               <option value="hi">Hindi</option>
               <option value="ur">Urdu</option>
@@ -44,21 +44,21 @@
 
       <!-- STEP 2 -->
       <section class="ob-step" data-step="2">
-        <p class="ob-kicker">02 · Character</p>
+        <p class="ob-kicker">02  /  Character</p>
         <h1>Who should I be?</h1>
         <p class="ob-lede">Pick a starting personality, then tune the details. You can make more characters later.</p>
         <div class="ob-presets" id="ob-presets">
           <button class="ob-preset active" data-preset="pixi" type="button">
-            <span class="ob-avatar" style="--c:#22d3ee">P</span>
-            <b>Pixi</b><small>Warm, concise companion</small>
+            <span class="ob-avatar has-img" style="--c:#22d3ee"><img class="avatar-img" src="/static/avatars/pixi-face.webp" alt="Pixi" /></span>
+            <b>Pixi</b><small>Warm, sharp, Friday-like spark</small>
           </button>
           <button class="ob-preset" data-preset="atlas" type="button">
-            <span class="ob-avatar" style="--c:#34d399">A</span>
-            <b>Atlas</b><small>Mission control, direct</small>
+            <span class="ob-avatar has-img" style="--c:#34d399"><img class="avatar-img" src="/static/avatars/atlas-face.webp" alt="Atlas" /></span>
+            <b>Atlas</b><small>Calm, British, JARVIS-like control</small>
           </button>
           <button class="ob-preset" data-preset="nova" type="button">
-            <span class="ob-avatar" style="--c:#f472b6">N</span>
-            <b>Nova</b><small>Curious, playful friend</small>
+            <span class="ob-avatar has-img" style="--c:#fbbf24"><img class="avatar-img" src="/static/avatars/nova-face.webp" alt="Nova" /></span>
+            <b>Nova</b><small>Bright, fast, creative energy</small>
           </button>
         </div>
         <div class="ob-grid two">
@@ -67,13 +67,20 @@
         </div>
         <label class="field"><span>Role</span><input id="ob-role" value="Personal companion" maxlength="80" /></label>
         <label class="field"><span>One-line vibe</span><input id="ob-tagline" value="A companion that lives inside your PC." maxlength="120" /></label>
-        <label class="field"><span>Personality prompt <em class="muted">(optional — leave blank to use a good default)</em></span><textarea id="ob-prompt" rows="4" placeholder="How they speak, what they care about, what they avoid…"></textarea></label>
-        <label class="field color-field"><span>Accent</span><input id="ob-color" type="color" value="#22d3ee" /></label>
+        <label class="field"><span>Personality prompt <em class="muted">(optional " leave blank to use a good default)</em></span><textarea id="ob-prompt" rows="4" placeholder="How they speak, what they care about, what they avoid"></textarea></label>
+        <div class="row">
+          <label class="field color-field"><span>Accent</span><input id="ob-color" type="color" value="#22d3ee" /></label>
+          <label class="field grow"><span>Voice</span><select id="ob-voice"></select></label>
+        </div>
+        <div class="avatar-picker">
+          <div class="avatar-picker-head"><span>Avatar</span><span class="muted small">Same 2D game style for every character</span></div>
+          <div class="avatar-gallery" id="ob-avatar-gallery"></div>
+        </div>
       </section>
 
       <!-- STEP 3 -->
       <section class="ob-step" data-step="3">
-        <p class="ob-kicker">03 · Face</p>
+        <p class="ob-kicker">03  /  Face</p>
         <h1>A face to remember</h1>
         <p class="ob-lede">Optional. Capture three angles now and PIXI can enroll face recognition later. Photos stay in <code>aura/data/uploads/face</code>.</p>
         <div class="ob-camera">
@@ -90,7 +97,7 @@
 
       <!-- STEP 4 -->
       <section class="ob-step" data-step="4">
-        <p class="ob-kicker">04 · Voice</p>
+        <p class="ob-kicker">04  /  Voice</p>
         <h1>Let PIXI recognise your voice</h1>
         <p class="ob-lede">This is a filter, not a lock: only your voice can give spoken commands, while typing works for anyone at the keyboard.</p>
         <div class="ob-choice-grid">
@@ -110,7 +117,7 @@
           <ol>
             <li>Open <a href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">ai-speaker-identification.vercel.app</a> and enroll your voice.</li>
             <li>Download / export the speaker package (ZIP) and extract it.</li>
-            <li>Inside the extracted folder, open <code>models</code> — it must contain <code>your-name.gmm</code>, <code>ubm.gmm</code> and <code>model_meta.json</code>.</li>
+            <li>Inside the extracted folder, open <code>models</code> " it must contain <code>your-name.gmm</code>, <code>ubm.gmm</code> and <code>model_meta.json</code>.</li>
             <li>Paste that whole <code>models</code> folder into the path below, so the files sit at <code id="ob-voice-path">aura\Voice profile\models\</code>.</li>
             <li>Click <b>Import package</b>.</li>
           </ol>
@@ -119,17 +126,17 @@
             <button class="btn ghost tiny" id="ob-voice-import" type="button">Import package</button>
           </div>
         </div>
-        <p class="ob-status" id="ob-voice-status">No voiceprint yet — you can also skip and add one in Settings.</p>
+        <p class="ob-status" id="ob-voice-status">No voiceprint yet " you can also skip and add one in Settings.</p>
       </section>
 
       <!-- STEP 5 -->
       <section class="ob-step" data-step="5">
-        <p class="ob-kicker">05 · Ready</p>
+        <p class="ob-kicker">05  /  Ready</p>
         <h1>You're all set</h1>
-        <p class="ob-lede">Review the summary. PIXI opens straight away — no lock screen unless you ask for one.</p>
+        <p class="ob-lede">Review the summary. PIXI opens straight away " no lock screen unless you ask for one.</p>
         <div class="ob-summary" id="ob-summary"></div>
         <label class="check ob-lock-check"><input id="ob-app-lock" type="checkbox" /> Require PIN or voice to open PIXI (optional privacy lock)</label>
-        <label class="field"><span>Fallback PIN <em class="muted">(optional, 4–12 digits or letters)</em></span><input id="ob-pin" type="password" inputmode="numeric" placeholder="Leave blank for no PIN" autocomplete="new-password" /></label>
+        <label class="field"><span>Fallback PIN <em class="muted">(optional, 4"12 digits or letters)</em></span><input id="ob-pin" type="password" inputmode="numeric" placeholder="Leave blank for no PIN" autocomplete="new-password" /></label>
         <p class="muted small">Without the privacy lock, voice identification still filters spoken commands, and typed commands are always allowed.</p>
       </section>
     </div>
@@ -152,7 +159,7 @@
 
     <div id="setup-panel" class="hidden">
       <h2>Set up your voice</h2>
-      <p class="steps">Only a verified voice can wake PIXI. Create your voice profile once, then the app unlocks to you — and ignores everyone else.</p>
+      <p class="steps">Only a verified voice can wake PIXI. Create your voice profile once, then the app unlocks to you " and ignores everyone else.</p>
       <ol class="setup-steps">
         <li>Record 3 short samples of your voice (or import your existing package).</li>
         <li>PIXI builds a private voiceprint stored on this PC only.</li>
@@ -160,7 +167,7 @@
       </ol>
       <div class="row">
         <a class="btn ghost" href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">Open the voice site</a>
-        <button class="btn ghost" id="setup-import">Import “Voice profile” folder</button>
+        <button class="btn ghost" id="setup-import">Import Voice profile folder</button>
       </div>
       <div class="enroll-box">
         <label class="field"><span>Your name</span><input id="setup-name" placeholder="e.g. Muhammad" /></label>
@@ -193,7 +200,7 @@
       <p class="muted small" id="unlock-voices"></p>
     </div>
   </div>
-  <div class="lock-foot">100% local voiceprint · no cloud identity · <a href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">voice setup</a></div>
+  <div class="lock-foot">100% local voiceprint  /  no cloud identity  /  <a href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">voice setup</a></div>
 </div>
 
 <!-- ============================= APP ============================= -->
@@ -201,7 +208,7 @@
 
   <header class="topbar">
     <div class="brand">
-      <div class="brand-mark" id="brand">P</div>
+      <div class="brand-mark has-img-wrap" id="brand-avatar"><span id="brand">P</span></div>
       <div class="brand-text"><b>PIXI</b><span>Personal AI bridge</span></div>
     </div>
 
@@ -276,14 +283,14 @@
         <button class="seg active" id="seg-new">New</button>
         <button class="seg" id="seg-classic">Classic</button>
         <span class="stage-spacer"></span>
-        <span class="muted small" id="stage-hint">Hold the orb or the mic — or double-press Space — to speak</span>
+        <span class="muted small" id="stage-hint">Hold the orb or the mic " or double-press Space " to speak</span>
       </div>
 
       <div class="orb-scene" id="orb-scene">
         <div class="node-col" id="node-col">
           <button class="node" data-node="memory"><i class="node-icon"></i><span>Memory</span><b id="node-memory-count">0</b></button>
           <button class="node" data-node="skills"><i class="node-icon"></i><span>Skills</span><b id="node-skills-count">0</b></button>
-          <button class="node" data-node="character"><i class="node-icon"></i><span>Character</span><b id="node-character-name">—</b></button>
+          <button class="node" data-node="character"><i class="node-icon"></i><span>Character</span><b id="node-character-name">"</b></button>
           <button class="node" data-node="settings"><i class="node-icon"></i><span>Setting</span><b>Open</b></button>
         </div>
 
@@ -305,7 +312,7 @@
 
       <div class="stage-actions">
         <button class="voice-channel" id="voice-channel">
-          <span class="vc-dot"></span><span id="vc-label">Opening the voice channel…</span>
+          <span class="vc-dot"></span><span id="vc-label">Opening the voice channel</span>
         </button>
         <button class="icon-btn" id="tts-toggle" title="Speak replies" aria-pressed="true">
           <svg viewBox="0 0 24 24"><path d="M4 9v6h4l5 4V5L8 9H4Zm11.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4Zm-2.5-8v2.1A6.5 6.5 0 0 1 17 12a6.5 6.5 0 0 1-4 6V20a8.5 8.5 0 0 0 6-8 8.5 8.5 0 0 0-6-8Z"/></svg>
@@ -330,12 +337,12 @@
       <div class="voice-pane" id="voice-pane">
         <div class="voice-hero">
           <div class="voice-title" id="voice-title">SYSTEM READY</div>
-          <p id="voice-sub">PIXI is awake. Speak or type — I can open apps, run PowerShell, read files, take screenshots and delegate bigger jobs to opencode.</p>
+          <p id="voice-sub">PIXI is awake. Speak or type " I can open apps, run PowerShell, read files, take screenshots and delegate bigger jobs to opencode.</p>
         </div>
         <div class="messages" id="messages">
           <div class="welcome">
             <div class="hello" id="welcome-hello">Hey.</div>
-            <p class="muted" id="welcome-sub">I'm here. Ask me anything, or just say “open Chrome”.</p>
+            <p class="muted" id="welcome-sub">I'm here. Ask me anything, or just say open Chrome.</p>
           </div>
         </div>
         <div class="ticker" id="ticker"></div>
@@ -354,11 +361,11 @@
         <button class="mic-btn" id="mic" title="Hold to talk (voiceprint checked)">
           <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12Z"/></svg>
         </button>
-        <textarea id="text" rows="1" placeholder="Type to PIXI…" title="Enter to send · Shift+Enter for a new line"></textarea>
+        <textarea id="text" rows="1" placeholder="Type to PIXI" title="Enter to send  /  Shift+Enter for a new line"></textarea>
         <select id="lang" title="Language">
           <option value="auto">Auto</option>
           <option value="en">EN</option>
-          <option value="hi">हि</option>
+          <option value="hi"></option>
           <option value="ur">UR</option>
           <option value="roman">Ro</option>
         </select>
@@ -387,7 +394,7 @@
             <div class="iso-layer" style="--i:3"><span>Next</span></div>
             <div class="iso-glow"></div>
           </div>
-          <div class="hub-hint" id="hub-hint">Drag to rotate the sketch · scroll to zoom</div>
+          <div class="hub-hint" id="hub-hint">Drag to rotate the sketch  /  scroll to zoom</div>
         </div>
 
         <div class="hub-copy">
@@ -400,7 +407,7 @@
             <li data-prompt="Plan a crewed mission to Mars">Plan a crewed mission to Mars</li>
           </ol>
           <div class="hub-ask">
-            <input id="hub-input" placeholder="Describe a scene, system or idea…" />
+            <input id="hub-input" placeholder="Describe a scene, system or idea" />
             <button class="btn primary tiny" id="hub-go">Draw</button>
           </div>
           <div class="hub-result" id="hub-result"></div>
@@ -413,13 +420,13 @@
 <!-- ============================ MODALS ============================ -->
 <div class="modal hidden" id="settings-modal">
   <div class="modal-card">
-    <header><h2>Settings</h2><button class="icon-btn close" data-close>✕</button></header>
+    <header><h2>Settings</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
     <div class="modal-body">
       <section>
         <h3>You</h3>
         <label class="field"><span>Preferred name</span><input id="set-name" placeholder="What should PIXI call you?" /></label>
         <div class="row">
-          <label class="field grow"><span>xAI API key (Grok)</span><input id="set-key" type="password" placeholder="xai-…  (leave blank to keep)" autocomplete="off" /></label>
+          <label class="field grow"><span>xAI API key (Grok)</span><input id="set-key" type="password" placeholder="xai-  (leave blank to keep)" autocomplete="off" /></label>
           <button class="btn" id="set-key-test">Test</button>
         </div>
         <label class="field"><span>Model</span><input id="set-model" placeholder="grok-3-mini" /></label>
@@ -434,11 +441,11 @@
           <button class="btn" id="voice-new-record">Record 3 samples</button>
         </div>
         <div class="row">
-          <button class="btn ghost" id="voice-import">Scan / import “Voice profile” folder</button>
+          <button class="btn ghost" id="voice-import">Scan / import Voice profile folder</button>
           <button class="btn ghost" id="voice-calibrate">Calibrate threshold</button>
         </div>
         <label class="field"><span>Voice threshold <b id="voice-thresh-label">2.5</b></span><input id="voice-thresh" type="range" min="-5" max="25" step="0.1" /></label>
-        <p class="muted small">Higher = stricter. Genuine speech usually scores 3–8, other voices below 2.</p>
+        <p class="muted small">Higher = stricter. Genuine speech usually scores 3"8, other voices below 2.</p>
       </section>
 
       <section>
@@ -455,7 +462,7 @@
       <section>
         <h3>Privacy lock</h3>
         <label class="check"><input id="set-app-lock" type="checkbox" /> Require PIN or voice to open PIXI</label>
-        <label class="field"><span>Set or replace fallback PIN</span><input id="set-pin" type="password" inputmode="numeric" placeholder="4–12 digits or letters" autocomplete="new-password" /></label>
+        <label class="field"><span>Set or replace fallback PIN</span><input id="set-pin" type="password" inputmode="numeric" placeholder="4"12 digits or letters" autocomplete="new-password" /></label>
         <p class="muted small">Off by default: PIXI opens straight to the bridge and typed commands always work. Voice identification still filters spoken commands. The PIN is stored as a hash locally.</p>
       </section>
 
@@ -486,12 +493,12 @@
 
 <div class="modal hidden" id="memory-modal">
   <div class="modal-card wide">
-    <header><h2>Memory</h2><button class="icon-btn close" data-close>✕</button></header>
+    <header><h2>Memory</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
     <div class="modal-body">
       <div class="memory-stats" id="memory-stats"></div>
       <div class="search-row">
-        <input id="memory-search" placeholder="Search memories…" />
-        <button class="icon-btn" id="memory-add" title="Add a memory">＋</button>
+        <input id="memory-search" placeholder="Search memories" />
+        <button class="icon-btn" id="memory-add" title="Add a memory"></button>
       </div>
       <div id="memory-list" class="memory-list"></div>
       <div class="row end"><button class="btn ghost" id="memory-chunk">Compress old history</button></div>
@@ -502,7 +509,7 @@
 
 <div class="modal hidden" id="skills-modal">
   <div class="modal-card wide">
-    <header><h2>Skills</h2><button class="icon-btn close" data-close>✕</button></header>
+    <header><h2>Skills</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
     <div class="modal-body">
       <p class="muted small">Read live from <code>skillset.md</code>. Edit that file to teach PIXI new tricks.</p>
       <div id="skills-list" class="skills-list"></div>
@@ -512,14 +519,14 @@
 
 <div class="modal hidden" id="activity-modal">
   <div class="modal-card wide">
-    <header><h2>Activity</h2><button class="icon-btn close" data-close>✕</button></header>
+    <header><h2>Activity</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
     <div class="modal-body"><div id="tool-list" class="tool-list"></div></div>
   </div>
 </div>
 
 <div class="modal hidden" id="characters-modal">
   <div class="modal-card wide">
-    <header><h2>Characters</h2><button class="icon-btn close" data-close>✕</button></header>
+    <header><h2>Characters</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
     <div class="modal-body">
       <div id="characters-list" class="characters-list"></div>
       <button class="btn primary" id="character-new">New character</button>
@@ -529,25 +536,44 @@
 
 <div class="modal hidden" id="persona-modal">
   <div class="modal-card">
-    <header><h2 id="persona-modal-title">New character</h2><button class="icon-btn close" data-close>✕</button></header>
+    <header><h2 id="persona-modal-title">New character</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
     <div class="modal-body">
+      <input type="hidden" id="p-id" />
       <div class="row">
-        <label class="field grow"><span>Name</span><input id="p-name" placeholder="e.g. Kai" /></label>
-        <label class="field" style="width:92px"><span>Badge</span><input id="p-avatar" maxlength="2" placeholder="K" /></label>
-        <label class="field" style="width:92px"><span>Color</span><input id="p-color" type="color" value="#22d3ee" /></label>
+        <label class="field grow"><span>Name</span><input id="p-name" placeholder="Nova" /></label>
+        <label class="field" style="width:92px"><span>Badge</span><input id="p-avatar" maxlength="2" placeholder="N" /></label>
+        <label class="field" style="width:92px"><span>Color</span><input id="p-color" type="color" value="#7dd3fc" /></label>
       </div>
-      <label class="field"><span>Role</span><input id="p-role" placeholder="e.g. Dry-witted technical partner" /></label>
+      <label class="field"><span>Role</span><input id="p-role" placeholder="e.g. Creative spark" /></label>
       <label class="field"><span>Tagline</span><input id="p-tagline" placeholder="One line that captures them." /></label>
-      <label class="field"><span>Personality prompt</span><textarea id="p-prompt" rows="7" placeholder="Who they are, how they speak, what they care about…"></textarea></label>
-      <label class="field"><span>Language</span>
-        <select id="p-language">
-          <option value="auto">Auto (mirror the user)</option>
-          <option value="en">English</option>
-          <option value="hi">Hindi</option>
-          <option value="ur">Urdu</option>
-          <option value="roman">Roman Hindi / Urdu</option>
-        </select>
-      </label>
+      <label class="field"><span>Looks (for AI creation)</span><input id="p-looks" placeholder="e.g. teal hair, hoodie, antenna, cute cyber friend" /></label>
+      <label class="field"><span>Personality / type</span><textarea id="p-prompt" rows="4" placeholder="Basic persona or type. AI will build the full character."></textarea></label>
+      <div class="row">
+        <label class="field grow"><span>Language</span>
+          <select id="p-language">
+            <option value="auto">Auto (mirror the user)</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi</option>
+            <option value="ur">Urdu</option>
+            <option value="roman">Roman Hindi / Urdu</option>
+          </select>
+        </label>
+        <label class="field grow"><span>Voice</span>
+          <select id="p-voice"></select>
+        </label>
+      </div>
+      <div class="avatar-picker">
+        <div class="avatar-picker-head">
+          <span>Avatar</span>
+          <div class="row">
+            <button class="btn ghost tiny" id="p-avatar-photo" type="button">Use my photo</button>
+            <button class="btn ghost tiny" id="p-avatar-upload" type="button">Upload photo</button>
+            <input type="file" id="p-avatar-file" accept="image/*" class="hidden" />
+          </div>
+        </div>
+        <div class="avatar-gallery" id="p-avatar-gallery"></div>
+        <p class="muted small" id="p-avatar-status">Pick a game-style avatar, or upload/capture a photo to stylize it into the same 2D style.</p>
+      </div>
       <div class="row end">
         <button class="btn danger hidden" id="p-delete">Delete</button>
         <div class="grow"></div>
@@ -557,10 +583,11 @@
     </div>
   </div>
 </div>
+</div>
 
 <div class="modal hidden" id="camera-modal">
   <div class="modal-card camera">
-    <header><h2 id="camera-title">Face check</h2><button class="icon-btn close" data-close>✕</button></header>
+    <header><h2 id="camera-title">Face check</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
     <div class="modal-body">
       <div class="video-wrap"><video id="camera" autoplay playsinline muted></video><div class="scan"></div></div>
       <p class="muted small" id="camera-hint">Look straight at the camera in good light.</p>
@@ -577,3 +604,4 @@
 <script src="/static/app.js?v=2.0"></script>
 </body>
 </html>
+

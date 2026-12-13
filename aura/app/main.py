@@ -11,6 +11,7 @@ import hmac
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import time
@@ -18,13 +19,13 @@ from pathlib import Path
 from typing import Any, Dict
 
 import httpx
-from fastapi import FastAPI, File, Form, Header, UploadFile, Request, Response
+from fastapi import FastAPI, File, Form, Header, UploadFile, Request, Response, WebSocket
 from fastapi.exceptions import HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -179,6 +180,8 @@ class OnboardingIn(BaseModel):
     persona_prompt: str = ""
     persona_color: str = "#22d3ee"
     persona_avatar: str = ""
+    persona_avatar_img: str = ""
+    persona_voice_id: str = "pixi"
     app_lock: bool = False
     pin: str = ""
 
@@ -207,22 +210,23 @@ def complete_onboarding(body: OnboardingIn, token: str = Header("", alias="X-Pix
             persona_id = row["id"]
             conn.execute(
                 "update personas set name=?, role=?, tagline=?, system_prompt=?, language=?, "
-                "avatar=?, color=?, updated_at=? where id=?",
+                "avatar=?, avatar_img=?, voice_id=?, color=?, updated_at=? where id=?",
                 (name, body.persona_role.strip() or "Personal companion",
                  body.persona_tagline.strip() or "A companion that lives inside your PC.",
                  prompt, body.language or "auto", (body.persona_avatar or name[:1]).upper()[:2],
+                 body.persona_avatar_img, body.persona_voice_id or "pixi",
                  body.persona_color or "#22d3ee", now, persona_id),
             )
         else:
             persona_id = db.uid()
             conn.execute(
-                "insert into personas(id,name,role,tagline,system_prompt,voice,language,"
-                "avatar,color,is_active,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,1,?,?)",
+                "insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,"
+                "avatar,avatar_img,color,is_active,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
                 (persona_id, name, body.persona_role.strip() or "Personal companion",
                  body.persona_tagline.strip() or "A companion that lives inside your PC.",
-                 prompt, "", body.language or "auto",
-                 (body.persona_avatar or name[:1]).upper()[:2], body.persona_color or "#22d3ee",
-                 now, now),
+                 prompt, "", body.persona_voice_id or "pixi", body.language or "auto",
+                 (body.persona_avatar or name[:1]).upper()[:2], body.persona_avatar_img,
+                 body.persona_color or "#22d3ee", now, now),
             )
         db.set_setting(conn, "user_name", body.user_name.strip())
         db.set_setting(conn, "user_language", body.language or "auto")
@@ -578,6 +582,92 @@ async def face_verify(image: UploadFile = File(...), token: str = Header("", ali
     return result
 
 
+@app.get("/api/avatars")
+def list_avatars() -> dict[str, Any]:
+    """Avatar gallery from all characters (no default/custom distinction)."""
+    items = []
+    seen = set()
+    if config.AVATARS.exists():
+        for d in sorted(config.AVATARS.iterdir()):
+            if not d.is_dir(): continue
+            face = d / "images" / "face.webp"
+            avatar = d / "images" / "avatar.webp"
+            img = face if face.exists() else avatar
+            if img.exists():
+                items.append({"id": d.name, "name": d.name.replace('-', ' ').title(), "url": f"/api/characters/{d.name}/images/{img.name}"})
+                seen.add(d.name)
+    root = Path(config.ROOT) / "static" / "avatars"
+    if root.exists():
+        for p in sorted(root.glob("*.webp")):
+            if p.stem in seen or p.stem.endswith("-face"): continue
+            items.append({"id": p.stem, "name": p.stem.title(), "url": f"/static/avatars/{p.name}"})
+    return {"ok": True, "avatars": items}
+
+
+@app.post("/api/avatar/stylize")
+async def stylize_avatar(image: UploadFile = File(...), token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Turn an uploaded photo into a cute 2D game-style avatar (WEBP)."""
+    gated(token)
+    raw = await image.read()
+    if not raw:
+        raise HTTPException(400, "No image received.")
+    try:
+        out_name = await __import__("asyncio").to_thread(_stylize_avatar_bytes, raw)
+    except Exception as exc:
+        raise HTTPException(400, f"Could not stylize image: {exc}")
+    return {"ok": True, "url": f"/static/avatars/custom/{out_name}", "avatar_img": f"/static/avatars/custom/{out_name}"}
+
+
+def _stylize_avatar_bytes(raw: bytes) -> str:
+    from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+    import io
+
+    img = Image.open(io.BytesIO(raw)).convert("RGBA")
+    # center crop square
+    w, h = img.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 4
+    img = img.crop((left, top, left + side, top + side)).resize((256, 256), Image.Resampling.LANCZOS)
+
+    # soft face-friendly preprocessing
+    img = ImageEnhance.Color(img).enhance(1.15)
+    img = ImageEnhance.Contrast(img).enhance(1.1)
+    img = img.filter(ImageFilter.SMOOTH)
+
+    # pixelate
+    small = img.resize((32, 32), Image.Resampling.BILINEAR)
+    # posterize / limited palette feel
+    small = ImageEnhance.Contrast(small).enhance(1.25)
+    small = small.convert("P", palette=Image.Palette.ADAPTIVE, colors=32).convert("RGBA")
+
+    # upscale crisp
+    pix = small.resize((256, 256), Image.Resampling.NEAREST)
+
+    # circular mask + background
+    mask = Image.new("L", (256, 256), 0)
+    md = ImageDraw.Draw(mask)
+    md.ellipse((8, 8, 247, 247), fill=255)
+    bg = Image.new("RGBA", (256, 256), (10, 26, 38, 255))
+    gd = ImageDraw.Draw(bg)
+    gd.ellipse((8, 8, 247, 247), fill=(18, 52, 72, 255))
+    gd.ellipse((18, 18, 238, 210), fill=(30, 78, 102, 255))
+    bg.paste(pix, (0, 0), mask)
+
+    # outline
+    ring = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+    rd = ImageDraw.Draw(ring)
+    rd.ellipse((8, 8, 247, 247), outline=(90, 230, 255, 220), width=4)
+    rd.ellipse((14, 14, 241, 241), outline=(34, 211, 238, 90), width=2)
+    out = Image.alpha_composite(bg, ring)
+
+    out_dir = Path(config.ROOT) / "static" / "avatars" / "custom"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = f"avatar-{int(time.time() * 1000)}.webp"
+    out.save(out_dir / name, "WEBP", quality=90, method=6)
+    return name
+
+
 # --------------------------------------------------------------------------- #
 # personas
 # --------------------------------------------------------------------------- #
@@ -587,8 +677,10 @@ class PersonaIn(BaseModel):
     tagline: str = ""
     system_prompt: str = ""
     voice: str = ""
+    voice_id: str = ""
     language: str = "auto"
     avatar: str = ""
+    avatar_img: str = ""
     color: str = "#7dd3fc"
 
 
@@ -615,11 +707,11 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
     ts = db.now()
     with db.connect() as conn:
         conn.execute(
-            """insert into personas(id,name,role,tagline,system_prompt,voice,language,avatar,color,is_active,created_at,updated_at)
-               values(?,?,?,?,?,?,?,?,?,0,?,?)""",
+            """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,is_active,created_at,updated_at)
+               values(?,?,?,?,?,?,?,?,?,?,0,?,?)""",
             (pid, body.name or "New character", body.role, body.tagline, body.system_prompt,
-             body.voice, body.language, (body.avatar or (body.name or "A")[:1]).upper(),
-             body.color, ts, ts),
+             body.voice, body.voice_id, body.language, (body.avatar or (body.name or "A")[:1]).upper(),
+             body.avatar_img, body.color, ts, ts),
         )
     return get_persona(pid)
 
@@ -629,10 +721,10 @@ def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", ali
     gated(token)
     with db.connect() as conn:
         conn.execute(
-            """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?,
-               language=?, avatar=?, color=?, updated_at=? where id=?""",
-            (body.name, body.role, body.tagline, body.system_prompt, body.voice,
-             body.language, body.avatar, body.color, db.now(), persona_id),
+            """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?, voice_id=?,
+               language=?, avatar=?, avatar_img=?, color=?, updated_at=? where id=?""",
+            (body.name, body.role, body.tagline, body.system_prompt, body.voice, body.voice_id,
+             body.language, body.avatar, body.avatar_img, body.color, db.now(), persona_id),
         )
     return get_persona(persona_id)
 
@@ -879,6 +971,92 @@ async def websocket(ws: WebSocket) -> None:
         pass
     finally:
         await events.disconnect(ws)
+
+
+# --------------------------------------------------------------------------- #
+# characters / sprites
+# --------------------------------------------------------------------------- #
+class CharacterCreateIn(BaseModel):
+    name: str = ""
+    type: str = "companion"
+    looks: str = ""
+    persona: str = ""
+    role: str = ""
+    tagline: str = ""
+    voice_id: str = "pixi"
+    color: str = "#7dd3fc"
+    hair_style: str = ""
+    outfit: str = ""
+    accessory: str = ""
+
+
+@app.post("/api/characters/create")
+async def create_character(body: CharacterCreateIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    brief = body.model_dump()
+    manifest = await characters.create_from_brief(brief)
+    return {"ok": True, "character": manifest}
+
+
+@app.get("/api/characters/{char_id}/manifest")
+def character_manifest(char_id: str) -> dict[str, Any]:
+    m = characters.load_manifest(char_id)
+    if not m:
+        raise HTTPException(404, "Character not found")
+    return {"ok": True, "character": m}
+
+
+@app.get("/api/characters/{char_id}/greeting")
+def character_greeting(char_id: str) -> dict[str, Any]:
+    m = characters.load_manifest(char_id) or {}
+    pool = (m.get("greetings") or []) + (m.get("thoughts") or [])
+    line = random.choice(pool) if pool else "I'm here."
+    pose = random.choice(["idle","happy","side","surprised"])
+    return {"ok": True, "text": line, "pose": pose, "name": m.get("name", char_id)}
+
+
+@app.get("/api/characters/{char_id}/pose")
+def character_pose(char_id: str, mood: str = "idle") -> dict[str, Any]:
+    pose = characters.mood_pose(mood)
+    return {"ok": True, "pose": pose, "url": f"/api/characters/{char_id}/images/{pose}.webp"}
+
+
+@app.get("/api/characters/{char_id}/poses/{name}")
+def character_pose_file(char_id: str, name: str):
+    safe = re.sub(r"[^a-z0-9_-]","", name.lower().replace('.webp',''))
+    for base in (config.AVATARS / char_id / "images", config.CHARACTERS / char_id / "poses"):
+        p = base / f"{safe}.webp"
+        if p.exists():
+            return FileResponse(p)
+    raise HTTPException(404, "Not found")
+
+
+@app.get("/api/characters/{char_id}/images/{name}")
+def character_image_file(char_id: str, name: str):
+    safe = re.sub(r"[^a-z0-9_.-]","", name.lower())
+    if not safe.endswith('.webp'):
+        safe = safe + '.webp'
+    for base in (config.AVATARS / char_id / "images", config.CHARACTERS / char_id / "poses", config.CHARACTERS / char_id):
+        p = base / safe
+        if p.exists():
+            return FileResponse(p)
+    raise HTTPException(404, "Not found")
+
+
+@app.get("/api/characters/{char_id}/sheet.webp")
+def character_sheet(char_id: str):
+    for p in (config.AVATARS / char_id / "images" / "sheet.webp", config.CHARACTERS / char_id / "sheet.webp"):
+        if p.exists():
+            return FileResponse(p)
+    raise HTTPException(404, "Not found")
+
+
+@app.get("/api/characters/{char_id}/profile.webp")
+def character_profile(char_id: str):
+    for p in (config.AVATARS / char_id / "images" / "profile.webp", config.CHARACTERS / char_id / "profile.webp"):
+        if p.exists():
+            return FileResponse(p)
+    raise HTTPException(404, "Not found")
 
 
 # --------------------------------------------------------------------------- #
