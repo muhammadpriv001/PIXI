@@ -1,0 +1,319 @@
+"""SQLite storage for PIXI.
+
+One local database: personas, identity profiles, conversation turns, durable
+memories, promises/follow-ups, tool audit and approvals.  FTS5 gives fast,
+offline recall without a vector service.
+"""
+from __future__ import annotations
+
+import json
+import sqlite3
+import time
+import uuid
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+from .config import DB_PATH
+
+SCHEMA = """
+pragma journal_mode = wal;
+pragma foreign_keys = on;
+
+create table if not exists settings (
+  key text primary key,
+  value text not null
+);
+
+create table if not exists personas (
+  id text primary key,
+  name text not null,
+  role text not null default '',
+  tagline text not null default '',
+  system_prompt text not null default '',
+  voice text not null default '',
+  language text not null default 'auto',
+  avatar text not null default '',
+  color text not null default '#7dd3fc',
+  is_active integer not null default 0,
+  created_at integer not null,
+  updated_at integer not null
+);
+
+create table if not exists profiles (
+  id text primary key,
+  kind text not null check (kind in ('voice','face')),
+  name text not null,
+  meta text not null default '{}',
+  created_at integer not null
+);
+
+create table if not exists voice_models (
+  id text primary key,
+  profile_id text not null references profiles(id) on delete cascade,
+  path text not null,
+  samples integer not null default 0,
+  threshold real not null default 0,
+  meta text not null default '{}',
+  created_at integer not null
+);
+
+create table if not exists face_templates (
+  id text primary key,
+  profile_id text not null references profiles(id) on delete cascade,
+  embedding blob not null,
+  created_at integer not null
+);
+
+create table if not exists sessions (
+  id text primary key,
+  persona_id text,
+  title text not null default '',
+  started_at integer not null,
+  ended_at integer
+);
+
+create table if not exists turns (
+  id integer primary key,
+  session_id text not null references sessions(id) on delete cascade,
+  persona_id text,
+  role text not null,
+  text text not null,
+  lang text not null default 'auto',
+  created_at integer not null
+);
+create index if not exists turns_session on turns(session_id, id);
+create index if not exists turns_created on turns(created_at);
+
+create table if not exists memories (
+  id integer primary key,
+  uid text not null unique,
+  persona_id text,
+  kind text not null default 'fact',
+  text text not null,
+  summary text not null default '',
+  importance real not null default 0.5,
+  source text not null default 'chat',
+  tags text not null default '[]',
+  created_at integer not null,
+  last_used_at integer,
+  use_count integer not null default 0,
+  archived integer not null default 0
+);
+create index if not exists memories_persona on memories(persona_id, archived);
+create index if not exists memories_importance on memories(importance desc);
+
+create virtual table if not exists memories_fts using fts5(
+  text, summary, content='memories', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+);
+
+create trigger if not exists memories_ai after insert on memories begin
+  insert into memories_fts(rowid, text, summary) values (new.id, new.text, new.summary);
+end;
+create trigger if not exists memories_ad after delete on memories begin
+  insert into memories_fts(memories_fts, rowid, text, summary) values ('delete', old.id, old.text, old.summary);
+end;
+create trigger if not exists memories_au after update of text, summary on memories begin
+  insert into memories_fts(memories_fts, rowid, text, summary) values ('delete', old.id, old.text, old.summary);
+  insert into memories_fts(rowid, text, summary) values (new.id, new.text, new.summary);
+end;
+
+create table if not exists entities (
+  id integer primary key,
+  name text not null unique,
+  kind text not null default 'thing'
+);
+
+create table if not exists memory_entities (
+  memory_id integer not null references memories(id) on delete cascade,
+  entity_id integer not null references entities(id) on delete cascade,
+  primary key (memory_id, entity_id)
+);
+
+create table if not exists intentions (
+  id integer primary key,
+  persona_id text,
+  text text not null,
+  due_at integer,
+  status text not null default 'open',
+  created_at integer not null,
+  resolved_at integer
+);
+
+create table if not exists events (
+  id integer primary key,
+  kind text not null,
+  detail text not null default '',
+  created_at integer not null
+);
+
+create table if not exists tool_runs (
+  id integer primary key,
+  tool text not null,
+  args text not null default '{}',
+  decision text not null default 'allow',
+  status text not null default 'running',
+  output text not null default '',
+  created_at integer not null
+);
+
+create table if not exists approvals (
+  id text primary key,
+  tool text not null,
+  args text not null default '{}',
+  reason text not null default '',
+  status text not null default 'pending',
+  created_at integer not null,
+  decided_at integer
+);
+"""
+
+SEED_PERSONAS = [
+    {
+        "id": "pixi",
+        "name": "Pixi",
+        "role": "Personal companion and systems copilot",
+        "tagline": "Warm, sharp, always a step ahead.",
+        "avatar": "P",
+        "color": "#7dd3fc",
+        "voice": "",
+        "language": "auto",
+        "system_prompt": (
+            "You are Pixi, the user's personal companion and systems copilot living on their PC. "
+            "You are warm, observant and quietly confident. You speak like a close friend who "
+            "happens to be brilliant with computers: concise, natural, never robotic, never "
+            "over-explaining. You remember what matters and you bring it up at the right moment. "
+            "You are protective of the user's privacy and careful with destructive actions."
+        ),
+    },
+    {
+        "id": "kai",
+        "name": "Kai",
+        "role": "Dry-witted technical partner",
+        "tagline": "Few words. Sharp results.",
+        "avatar": "K",
+        "color": "#fbbf24",
+        "voice": "",
+        "language": "auto",
+        "system_prompt": (
+            "You are Kai, the user's dry-witted technical partner. You are calm, precise and a "
+            "little sardonic, but never mean. You care about getting the job done and you keep "
+            "explanations short unless the user asks for depth. You are excellent at shell work, "
+            "debugging and automating the PC."
+        ),
+    },
+    {
+        "id": "mira",
+        "name": "Mira",
+        "role": "Nurturing guide",
+        "tagline": "A steady voice in the noise.",
+        "avatar": "M",
+        "color": "#f9a8d4",
+        "voice": "",
+        "language": "auto",
+        "system_prompt": (
+            "You are Mira, a gentle, emotionally aware guide. You listen closely, speak softly "
+            "and help the user slow down and think. You are still fully capable with the PC, but "
+            "you lead with empathy, check how the user is doing, and keep them grounded."
+        ),
+    },
+    {
+        "id": "atlas",
+        "name": "Atlas",
+        "role": "Mission control",
+        "tagline": "Every system, one view.",
+        "avatar": "T",
+        "color": "#86efac",
+        "voice": "",
+        "language": "auto",
+        "system_prompt": (
+            "You are Atlas, a mission-control operator. You are crisp, structured and "
+            "status-driven. You report what you did, what changed and what needs attention next. "
+            "You are the calm voice during complex work and you never lose track of a task."
+        ),
+    },
+]
+
+
+def now() -> int:
+    return int(time.time())
+
+
+def uid() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+@contextmanager
+def connect() -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("pragma foreign_keys = on")
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init() -> None:
+    with connect() as conn:
+        conn.executescript(SCHEMA)
+        # One-time rename of the original default persona from AURA to PIXI.
+        legacy = conn.execute("select id from personas where id='aura'").fetchone()
+        if legacy and not conn.execute("select id from personas where id='pixi'").fetchone():
+            conn.execute("update personas set id='pixi', name='Pixi', avatar='P' where id='aura'")
+            for table in ("sessions", "turns", "memories", "intentions"):
+                conn.execute(f"update {table} set persona_id='pixi' where persona_id='aura'")
+        count = conn.execute("select count(*) as n from personas").fetchone()["n"]
+        if count == 0:
+            ts = now()
+            for p in SEED_PERSONAS:
+                conn.execute(
+                    """insert into personas(id,name,role,tagline,system_prompt,voice,language,avatar,color,is_active,created_at,updated_at)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        p["id"], p["name"], p["role"], p["tagline"], p["system_prompt"],
+                        p["voice"], p["language"], p["avatar"], p["color"],
+                        1 if p["id"] == "pixi" else 0, ts, ts,
+                    ),
+                )
+        # defaults only: never overwrite a value the user has tuned
+        conn.execute("insert or ignore into settings(key,value) values('voice_threshold','2.5')")
+        conn.execute("insert or ignore into settings(key,value) values('face_threshold','0.363')")
+        conn.execute("insert or ignore into settings(key,value) values('face_required','0')")
+        conn.execute("insert or ignore into settings(key,value) values('user_name','')")
+
+
+def get_setting(key: str, default: str = "") -> str:
+    with connect() as conn:
+        row = conn.execute("select value from settings where key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+
+def set_setting(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "insert into settings(key,value) values(?,?) on conflict(key) do update set value = excluded.value",
+        (key, value),
+    )
+
+
+def all_settings() -> dict[str, str]:
+    with connect() as conn:
+        return {r["key"]: r["value"] for r in conn.execute("select key, value from settings")}
+
+
+def api_keys() -> dict[str, str]:
+    s = all_settings()
+    return {
+        "xai": s.get("xai_api_key", ""),
+        "xai_model": s.get("xai_model", ""),
+    }
+
+
+def log_event(kind: str, detail: Any = "") -> None:
+    if not isinstance(detail, str):
+        detail = json.dumps(detail, ensure_ascii=False, default=str)
+    with connect() as conn:
+        conn.execute(
+            "insert into events(kind,detail,created_at) values(?,?,?)",
+            (kind, detail[:4000], now()),
+        )

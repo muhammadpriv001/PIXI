@@ -1,0 +1,4 @@
+@echo off
+rem Compatibility shim: ".shell" cannot be run by PowerShell directly.
+rem This file is a batch script so `run.shell` still works from cmd.
+call "%~dp0run.cmd" %*

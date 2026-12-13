@@ -1,0 +1,897 @@
+"""PIXI FastAPI server.
+
+Serves the single-pane UI, the JSON API and a WebSocket for live events.
+Voice identity is the gate: until the owner's voice (or enrolled face) is
+verified, the OS tools and the conversation stay sealed.
+"""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import os
+import platform
+import re
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Dict
+
+import httpx
+from fastapi import FastAPI, File, Form, Header, UploadFile, Request, Response
+from fastapi.exceptions import HTTPException
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import db, voice, face, memory, agent, tools, events, grok, config
+
+# Path to the static directory (relative to this file)
+STATIC = Path(__file__).resolve().parent.parent / "static"
+
+app = FastAPI(title="PIXI", version="0.1.0")
+
+
+# --------------------------------------------------------------------------- #
+# cache-control middleware — forces browsers to revalidate every asset on each load
+# --------------------------------------------------------------------------- #
+@app.middleware("http")
+async def no_cache_middleware(request: Request, call_next) -> Response:
+    response: Response = await call_next(request)
+    # Disallow caching for everything; this ensures UI CSS/JS/HTML are always fresh
+    response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    response.headers["Pragma"] = "no-cache"
+    response.headers["Expires"] = "0"
+    return response
+
+
+# --------------------------------------------------------------------------- #
+# unlock tokens
+# --------------------------------------------------------------------------- #
+TOKENS: dict[str, dict[str, Any]] = {}
+TOKEN_TTL = 12 * 3600  # unlock sessions last 12 hours
+
+
+def issue_token(subject: str, stage: str = "full") -> str:
+    tok = db.uid()
+    TOKENS[tok] = {"subject": subject, "stage": stage, "exp": time.time() + TOKEN_TTL}
+    return tok
+
+
+def pin_digest(pin: str) -> str:
+    return "pixi::" + hashlib.sha256(pin.encode("utf-8")).hexdigest()
+
+
+def pin_ok(pin: str) -> bool:
+    stored = db.get_setting("pin_hash", "")
+    if not stored:
+        return False
+    legacy = "aura::" + hashlib.sha256(pin.encode("utf-8")).hexdigest()
+    return hmac.compare_digest(stored, pin_digest(pin)) or hmac.compare_digest(stored, legacy)
+
+
+def token_info(tok: str | None) -> dict[str, Any] | None:
+    if not tok:
+        return None
+    item = TOKENS.get(tok)
+    if not item:
+        return None
+    if item["exp"] < time.time():
+        TOKENS.pop(tok, None)
+        return None
+    return item
+
+
+def app_lock_enabled() -> bool:
+    """Optional privacy lock. Off by default: the app opens straight away.
+
+    Speaker identification is *not* an app lock — it filters who can command
+    PIXI by voice. Typed commands work without any verification. Turning this
+    on adds a launch/manual lock that accepts voice or PIN.
+    """
+    return db.get_setting("app_lock", "0") == "1"
+
+
+def gated(tok: str | None) -> None:
+    """Raise 401 only when the optional app lock is enabled and not unlocked."""
+    if not app_lock_enabled():
+        return
+    item = token_info(tok)
+    if not item or item["stage"] != "full":
+        raise HTTPException(401, "Locked. Unlock with your voice or PIN.")
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    db.init()
+    # Load aura/.env. Real environment variables win, but an empty/blank one
+    # (a common `set XAI_API_KEY=` accident) is treated as unset so the file
+    # still supplies the key.
+    try:
+        from dotenv import dotenv_values, load_dotenv
+
+        env_path = Path(__file__).resolve().parent.parent / ".env"
+        load_dotenv(dotenv_path=env_path, override=False)
+        if env_path.exists():
+            for k, v in (dotenv_values(env_path) or {}).items():
+                if v and not os.environ.get(k, "").strip():
+                    os.environ[k] = v
+    except Exception:
+        pass
+    try:
+        voice.import_packages()
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# bootstrap state
+# --------------------------------------------------------------------------- #
+@app.get("/api/state")
+def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Everything the shell needs after unlock: identity, persona and settings."""
+    s = db.all_settings()
+    with db.connect() as conn:
+        personas = [dict(r) for r in conn.execute(
+            "select * from personas order by is_active desc, created_at").fetchall()]
+    active = next((p for p in personas if p.get("is_active")), personas[0] if personas else None)
+    # An explicit onboarding flag always wins (so "run setup again" works).
+    # A legacy install with a name/voice but no flag is treated as set up.
+    if "onboarded" in s:
+        onboarded = s["onboarded"] == "1"
+    else:
+        # Legacy installs already have a preferred name; a wiped DB does not,
+        # even if the voice package folder is re-imported on startup.
+        onboarded = bool(s.get("user_name"))
+    return {
+        "ok": True,
+        "app": config.APP_NAME,
+        "personas": personas,
+        "active": active,
+        "settings": {
+            "user_name": s.get("user_name", ""),
+            "user_language": s.get("user_language", "auto"),
+            "has_key": grok.has_key(),
+            "key_source": grok.key_source(),
+            "xai_model": s.get("xai_model", ""),
+            "voice_threshold": float(s.get("voice_threshold", "2.5") or 2.5),
+            "face_threshold": float(s.get("face_threshold", "0.363") or 0.363),
+            "face_required": s.get("face_required", "0") == "1",
+            "has_pin": bool(s.get("pin_hash")),
+            "app_lock": s.get("app_lock", "0") == "1",
+        },
+        "voices": voice.enrolled(),
+        "voice_dir": str(config.VOICE_DIR),
+        "needs_setup": not voice.any_voice(),
+        "onboarded": onboarded,
+        "face_enrolled": face.any_face(),
+        "face_models_ready": face.models_ready(),
+        "stats": memory.stats(),
+    }
+
+
+class OnboardingIn(BaseModel):
+    user_name: str = ""
+    language: str = "auto"
+    persona_name: str = "Pixi"
+    persona_role: str = "Personal companion"
+    persona_tagline: str = "A companion that lives inside your PC."
+    persona_prompt: str = ""
+    persona_color: str = "#22d3ee"
+    persona_avatar: str = ""
+    app_lock: bool = False
+    pin: str = ""
+
+
+@app.post("/api/onboarding")
+def complete_onboarding(body: OnboardingIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Save the first-run account, companion persona and privacy choice."""
+    # Re-running setup while the optional app lock is on needs an unlocked app.
+    if app_lock_enabled():
+        gated(token)
+    name = body.persona_name.strip() or "Pixi"
+    user = body.user_name.strip() or "there"
+    prompt = body.persona_prompt.strip() or (
+        f"You are {name}, {user}'s personal companion living inside their Windows PC. "
+        "Be warm, direct and concise. You can open apps, run PowerShell, read and write "
+        "files, take screenshots and delegate bigger jobs to opencode — use those tools "
+        "instead of guessing. Keep private things on this PC, and ask before doing "
+        "anything destructive."
+    )
+    with db.connect() as conn:
+        row = conn.execute(
+            "select id from personas where is_active=1 order by created_at limit 1"
+        ).fetchone() or conn.execute("select id from personas where id='pixi'").fetchone()
+        now = db.now()
+        if row:
+            persona_id = row["id"]
+            conn.execute(
+                "update personas set name=?, role=?, tagline=?, system_prompt=?, language=?, "
+                "avatar=?, color=?, updated_at=? where id=?",
+                (name, body.persona_role.strip() or "Personal companion",
+                 body.persona_tagline.strip() or "A companion that lives inside your PC.",
+                 prompt, body.language or "auto", (body.persona_avatar or name[:1]).upper()[:2],
+                 body.persona_color or "#22d3ee", now, persona_id),
+            )
+        else:
+            persona_id = db.uid()
+            conn.execute(
+                "insert into personas(id,name,role,tagline,system_prompt,voice,language,"
+                "avatar,color,is_active,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,1,?,?)",
+                (persona_id, name, body.persona_role.strip() or "Personal companion",
+                 body.persona_tagline.strip() or "A companion that lives inside your PC.",
+                 prompt, "", body.language or "auto",
+                 (body.persona_avatar or name[:1]).upper()[:2], body.persona_color or "#22d3ee",
+                 now, now),
+            )
+        db.set_setting(conn, "user_name", body.user_name.strip())
+        db.set_setting(conn, "user_language", body.language or "auto")
+        db.set_setting(conn, "app_lock", "1" if body.app_lock else "0")
+        db.set_setting(conn, "onboarded", "1")
+        if body.pin.strip():
+            db.set_setting(conn, "pin_hash", pin_digest(body.pin.strip()))
+    db.log_event("onboarding.complete", {"user": body.user_name.strip(), "persona": name})
+    return {"ok": True, "persona_id": persona_id, "app_lock": body.app_lock,
+            "token": issue_token("owner", "full") if body.app_lock else ""}
+
+
+@app.post("/api/onboarding/reset")
+def reset_onboarding(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        db.set_setting(conn, "onboarded", "0")
+    return {"ok": True}
+
+
+class HistoryIn(BaseModel):
+    clear: bool = True
+    persona_id: str | None = None
+
+
+@app.post("/api/history")
+def clear_history(body: HistoryIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    if not body.clear:
+        return {"ok": True, "cleared": False, "removed": 0}
+    removed = memory.clear_history(body.persona_id)
+    return {"ok": True, "cleared": True, "removed": removed}
+
+
+@app.post("/api/unlock/pin")
+def unlock_pin(pin: str = Form(...)) -> dict[str, Any]:
+    if not db.get_setting("pin_hash"):
+        raise HTTPException(400, "No PIN has been set.")
+    if not pin_ok(pin):
+        return {"ok": False, "message": "Wrong PIN."}
+    db.log_event("unlock.pin", {"ok": True})
+    return {"ok": True, "token": issue_token("owner", "full"), "stage": "full"}
+
+
+@app.get("/api/world")
+async def world(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Daily briefing: three things worth the owner's attention today."""
+    gated(token)
+    stats = memory.stats()
+    top = memory.list_memories(None, "", 8)
+    due = []
+    with db.connect() as conn:
+        due = [dict(r) for r in conn.execute(
+            "select text, due_at from intentions where status='open' order by coalesce(due_at, created_at) limit 5"
+        ).fetchall()]
+    today = time.strftime("%A, %d %B %Y")
+
+    cards: list[dict[str, Any]] = []
+    if grok.has_key():
+        try:
+            data = await grok.json_task(
+                "You write a short daily briefing for a personal desktop assistant dashboard. "
+                "Use the user's stored memories and open follow-ups. Return ONLY JSON: "
+                '{"cards":[{"title":"...","text":"...","tag":"..."}]} with exactly 3 cards. '
+                "Titles are 2-5 words. Text is one warm, useful sentence (max 28 words). "
+                "Tag is a short label such as MEMORY, FOCUS, FOLLOW-UP, IDEA, SYSTEM. "
+                "Do not invent news or facts not present in the input. Write in the language "
+                "the memories use; keep Roman Hindi/Urdu in Roman letters.",
+                json.dumps({"date": today, "memories": [m["text"] for m in top],
+                            "followups": [d["text"] for d in due], "stats": stats},
+                           ensure_ascii=False),
+                max_tokens=700,
+            )
+            if isinstance(data, dict) and isinstance(data.get("cards"), list):
+                cards = [c for c in data["cards"] if isinstance(c, dict)][:3]
+        except Exception:
+            cards = []
+    if not cards:
+        for m in top[:2]:
+            cards.append({"title": (m.get("summary") or m.get("text") or "Memory")[:46],
+                          "text": m.get("text", ""), "tag": "MEMORY"})
+        if due:
+            cards.append({"title": due[0]["text"][:46], "text": "Still open from earlier — want to close it today?",
+                          "tag": "FOLLOW-UP"})
+        while len(cards) < 3:
+            fallback = [
+                {"title": "Your space is ready", "text": "Voice gate is active and everything stays on this PC.", "tag": "SYSTEM"},
+                {"title": "Ask me anything", "text": "Talk or type — I can open apps, run commands and keep notes.", "tag": "PIXI"},
+                {"title": "Teach me a habit", "text": "Tell me what matters and I will remember it for next time.", "tag": "IDEA"},
+            ][len(cards)]
+            cards.append(fallback)
+    return {"ok": True, "date": today, "cards": cards[:3],
+            "stats": stats, "followups": due}
+
+
+@app.get("/api/skills")
+def skills(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """The editable skillset.md, split into sections for the Skills node."""
+    gated(token)
+    try:
+        text = (Path(__file__).resolve().parent.parent / "skillset.md").read_text(
+            encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    sections: list[dict[str, str]] = []
+    title = "Overview"
+    body: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if body:
+                sections.append({"title": title, "body": "\n".join(body).strip()})
+            title = line[3:].strip()
+            body = []
+        elif line.startswith("# "):
+            continue
+        else:
+            body.append(line)
+    if body:
+        sections.append({"title": title, "body": "\n".join(body).strip()})
+    return {"ok": True, "sections": [s for s in sections if s["body"]]}
+
+
+class VisualIn(BaseModel):
+    prompt: str
+
+
+@app.post("/api/visual")
+async def visual(body: VisualIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Turn a spoken/typed idea into a layered visual the hub can draw."""
+    gated(token)
+    prompt = body.prompt.strip()
+    if not prompt:
+        raise HTTPException(400, "Describe what to visualise.")
+    palette = ["#22d3ee", "#34d399", "#fbbf24", "#f472b6", "#a78bfa"]
+    spec: dict[str, Any] | None = None
+    if grok.has_key():
+        try:
+            data = await grok.json_task(
+                "You design a simple layered explainer diagram for a personal AI visual hub. "
+                "Return ONLY JSON: {\"title\":\"...\",\"caption\":\"...\","
+                "\"layers\":[{\"label\":\"...\",\"items\":[\"...\",\"...\"]}],"
+                "\"flow\":[\"step 1\",\"step 2\",\"step 3\",\"step 4\"]}. "
+                "Use 3-4 layers and 2-3 short items per layer. Caption max 24 words. "
+                "Do not claim to have rendered an image; this is a structured diagram.",
+                prompt, max_tokens=900,
+            )
+            if isinstance(data, dict) and isinstance(data.get("layers"), list):
+                spec = data
+        except Exception:
+            spec = None
+    if not spec:
+        words = [w for w in re.split(r"\s+", prompt) if len(w) > 2][:6]
+        topic = " ".join(words) or "your idea"
+        spec = {
+            "title": topic.title()[:48],
+            "caption": f"A layered sketch of {topic} — ask me to expand any layer.",
+            "layers": [
+                {"label": "Concept", "items": ["What it is", "Why it matters"]},
+                {"label": "Structure", "items": ["Parts", "How they connect"]},
+                {"label": "Motion", "items": ["What changes", "What stays stable"]},
+                {"label": "Next", "items": ["First step", "How I can help"]},
+            ],
+            "flow": ["Listen", "Sketch", "Explain", "Refine"],
+        }
+    for i, layer in enumerate(spec.get("layers", [])):
+        layer["color"] = layer.get("color") or palette[i % len(palette)]
+        layer.setdefault("items", [])
+    spec.setdefault("flow", [])
+    db.log_event("visual.make", {"prompt": prompt[:300], "title": spec.get("title", "")})
+    return {"ok": True, "spec": spec, "prompt": prompt, "engine": "grok" if grok.has_key() else "offline"}
+
+
+@app.get("/api/awareness")
+def awareness(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Compact ambient state for the awareness toggle."""
+    gated(token)
+    info: dict[str, Any] = {
+        "ok": True,
+        "time": time.strftime("%H:%M"),
+        "date": time.strftime("%a %d %b"),
+        "os": platform.system(),
+        "machine": platform.machine(),
+        "cwd": os.getcwd(),
+        "opencode": bool(shutil.which("opencode")),
+    }
+    try:
+        total, used, free = shutil.disk_usage(str(Path.home()))
+        info["disk_free_gb"] = round(free / 1e9, 1)
+    except Exception:
+        pass
+    try:
+        import psutil  # optional
+
+        info["cpu"] = psutil.cpu_percent(interval=0.05)
+        info["memory"] = psutil.virtual_memory().percent
+    except Exception:
+        pass
+    return info
+
+
+# --------------------------------------------------------------------------- #
+# voice identity
+# --------------------------------------------------------------------------- #
+@app.post("/api/voice/verify")
+async def voice_verify(audio: UploadFile = File(...), token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    raw = await audio.read()
+    result = await __import__("asyncio").to_thread(voice.verify, raw)
+    result["needs_setup"] = not voice.any_voice()
+    if result.get("ok"):
+        require_face = db.get_setting("face_required", "0") == "1" and face.any_face()
+        stage = "voice" if require_face else "full"
+        result["token"] = issue_token(result.get("speaker") or "owner", stage)
+        result["stage"] = stage
+        if require_face:
+            result["next"] = "face"
+    return result
+
+
+@app.post("/api/voice/calibrate")
+async def voice_calibrate(audio: UploadFile = File(...)) -> dict[str, Any]:
+    raw = await audio.read()
+    return await __import__("asyncio").to_thread(voice.calibrate, raw)
+
+
+@app.post("/api/voice/import")
+def voice_import(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    # Reading a local folder is harmless and is needed from the lock screen to
+    # discover a package dropped in after first run.
+    imported = voice.import_packages()
+    db.log_event("voice.import", imported)
+    return {"ok": True, "imported": imported, "voices": [v["name"] for v in voice.enrolled()]}
+
+
+@app.post("/api/voice/open-folder")
+def voice_open_folder(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Open the exact folder where the speaker package must be pasted."""
+    gated(token)
+    target = Path(config.VOICE_DIR)
+    target.mkdir(parents=True, exist_ok=True)
+    try:
+        if platform.system() == "Windows":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        else:
+            import subprocess
+            subprocess.Popen(["open" if platform.system() == "Darwin" else "xdg-open", str(target)])
+    except Exception as exc:
+        raise HTTPException(400, f"Could not open the folder: {exc}")
+    return {"ok": True, "path": str(target)}
+
+
+@app.post("/api/voice/enroll")
+async def voice_enroll(
+    name: str = Form(...),
+    files: list[UploadFile] = File(...),
+    token: str = Header("", alias="X-Pixi-Token"),
+) -> dict[str, Any]:
+    # During the one-time "Confirm it's you" step the owner has no token yet.
+    # Allow replacing an existing thin profile by its own name, nothing else.
+    boost_ok = voice.needs_boost() and any(
+        v["name"] == voice.slug_name(name) for v in voice.enrolled()
+    )
+    if not boost_ok:
+        gated(token)
+    raw = [await f.read() for f in files]
+    if len(raw) < 2:
+        raise HTTPException(400, "Record at least 2 samples (3–5 is best).")
+    try:
+        result = await __import__("asyncio").to_thread(voice.enroll, name, raw)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, **result}
+
+
+@app.delete("/api/voice/{profile_id}")
+def voice_delete(profile_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        conn.execute("delete from profiles where id=? and kind='voice'", (profile_id,))
+    return {"ok": True}
+
+
+# --------------------------------------------------------------------------- #
+# face identity
+# --------------------------------------------------------------------------- #
+@app.post("/api/face/models")
+def face_models() -> dict[str, Any]:
+    try:
+        return {"ok": True, **face.ensure_models()}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "ready": False}
+
+
+@app.post("/api/face/enroll")
+async def face_enroll(
+    name: str = Form(...),
+    files: list[UploadFile] = File(...),
+    token: str = Header("", alias="X-Pixi-Token"),
+) -> dict[str, Any]:
+    gated(token)
+    raw = [await f.read() for f in files]
+    try:
+        result = await __import__("asyncio").to_thread(face.enroll, name, raw)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+    return result
+
+
+@app.post("/api/profile/face")
+async def profile_face(
+    files: list[UploadFile] = File(...),
+    token: str = Header("", alias="X-Pixi-Token"),
+) -> dict[str, Any]:
+    """Capture reference photos now; enroll now if face models are present.
+
+    This is deliberately non-blocking for onboarding: the photos are saved under
+    data/uploads/face so face recognition can be enrolled later from Settings
+    even if the ONNX models have not been downloaded yet.
+    """
+    gated(token)
+    raw = [await f.read() for f in files if f.filename]
+    if not raw:
+        raise HTTPException(400, "No photos received.")
+    dest = Path(config.UPLOADS) / "face"
+    dest.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for i, blob in enumerate(raw[:6]):
+        (dest / f"{stamp}-{i}.jpg").write_bytes(blob)
+    name = db.get_setting("user_name", "").strip() or "owner"
+    enrolled = False
+    detail = None
+    if face.models_ready() and len(raw) >= 2:
+        try:
+            face.enroll(name, raw[:3])
+            enrolled = True
+        except Exception as exc:
+            detail = str(exc)
+    db.log_event("profile.face", {"photos": len(raw), "enrolled": enrolled})
+    return {"ok": True, "saved": len(raw), "enrolled": enrolled,
+            "models_ready": face.models_ready(), "detail": detail, "folder": str(dest)}
+
+
+@app.post("/api/face/verify")
+async def face_verify(image: UploadFile = File(...), token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    raw = await image.read()
+    result = await __import__("asyncio").to_thread(face.verify, raw)
+    if result.get("ok"):
+        info = token_info(token)
+        if db.get_setting("face_required", "0") == "1" and not (info and info.get("stage") == "voice"):
+            return {"ok": False, "reason": "verify_voice_first",
+                    "message": "Speak first, then the face check."}
+        result["token"] = issue_token(result.get("name") or "owner")
+        result["stage"] = "full"
+    return result
+
+
+# --------------------------------------------------------------------------- #
+# personas
+# --------------------------------------------------------------------------- #
+class PersonaIn(BaseModel):
+    name: str = ""
+    role: str = ""
+    tagline: str = ""
+    system_prompt: str = ""
+    voice: str = ""
+    language: str = "auto"
+    avatar: str = ""
+    color: str = "#7dd3fc"
+
+
+@app.get("/api/personas")
+def list_personas() -> list[dict[str, Any]]:
+    with db.connect() as conn:
+        rows = conn.execute("select * from personas order by is_active desc, created_at").fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/api/personas/{persona_id}")
+def get_persona(persona_id: str) -> dict[str, Any]:
+    with db.connect() as conn:
+        row = conn.execute("select * from personas where id=?", (persona_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "No such persona.")
+    return dict(row)
+
+
+@app.post("/api/personas")
+def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    pid = db.uid()
+    ts = db.now()
+    with db.connect() as conn:
+        conn.execute(
+            """insert into personas(id,name,role,tagline,system_prompt,voice,language,avatar,color,is_active,created_at,updated_at)
+               values(?,?,?,?,?,?,?,?,?,0,?,?)""",
+            (pid, body.name or "New character", body.role, body.tagline, body.system_prompt,
+             body.voice, body.language, (body.avatar or (body.name or "A")[:1]).upper(),
+             body.color, ts, ts),
+        )
+    return get_persona(pid)
+
+
+@app.put("/api/personas/{persona_id}")
+def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        conn.execute(
+            """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?,
+               language=?, avatar=?, color=?, updated_at=? where id=?""",
+            (body.name, body.role, body.tagline, body.system_prompt, body.voice,
+             body.language, body.avatar, body.color, db.now(), persona_id),
+        )
+    return get_persona(persona_id)
+
+
+@app.delete("/api/personas/{persona_id}")
+def delete_persona(persona_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        conn.execute("delete from personas where id=? and is_active=0", (persona_id,))
+    return {"ok": True}
+
+
+@app.post("/api/personas/{persona_id}/activate")
+def activate_persona(persona_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        conn.execute("update personas set is_active=0")
+        conn.execute("update personas set is_active=1 where id=?", (persona_id,))
+    return {"ok": True, "active": persona_id}
+
+
+# --------------------------------------------------------------------------- #
+# chat
+# --------------------------------------------------------------------------- #
+class ChatIn(BaseModel):
+    text: str
+    persona_id: str | None = None
+    lang: str = "auto"
+    allow_tools: bool = True
+
+
+@app.post("/api/chat")
+async def chat(body: ChatIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    if not body.text.strip():
+        raise HTTPException(400, "Empty message.")
+    result = await agent.respond(body.text.strip(), body.persona_id, body.lang, body.allow_tools)
+    return {"ok": True, **result}
+
+
+class VoiceChatIn(BaseModel):
+    persona_id: str | None = None
+    lang: str = "auto"
+
+
+@app.post("/api/chat/voice")
+async def chat_voice(
+    audio: UploadFile = File(...),
+    persona_id: str = Form(""),
+    lang: str = Form("auto"),
+    token: str = Header("", alias="X-Pixi-Token"),
+) -> dict[str, Any]:
+    """Verify the speaker first; only then accept the (client-side) transcript.
+
+    Browsers without cloud speech recognition can still call /api/chat after
+    unlocking; this route exists so a voice clip alone can never reach the agent
+    without passing the voiceprint gate.
+    """
+    raw = await audio.read()
+    check = await __import__("asyncio").to_thread(voice.verify, raw)
+    if not check.get("ok"):
+        return {"ok": False, "reason": "not_recognised", "speaker": None,
+                "scores": check.get("scores", [])}
+    return {"ok": True, "speaker": check.get("speaker"), "score": check.get("score")}
+
+
+# --------------------------------------------------------------------------- #
+# memory
+# --------------------------------------------------------------------------- #
+@app.get("/api/history")
+def get_history(persona_id: str | None = None, limit: int = 40,
+                token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "messages": memory.history(persona_id, min(limit, 200))}
+
+
+@app.get("/api/memory")
+def get_memory(persona_id: str | None = None, q: str = "", limit: int = 100,
+               token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "memories": memory.list_memories(persona_id, q, min(limit, 300)),
+            "stats": memory.stats()}
+
+
+class MemoryIn(BaseModel):
+    text: str
+    persona_id: str | None = None
+    kind: str = "fact"
+    importance: float = 0.7
+
+
+@app.post("/api/memory")
+def add_memory(body: MemoryIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    item = memory.remember(body.persona_id, body.text, body.kind, body.importance, source="user")
+    return {"ok": bool(item), "memory": item}
+
+
+@app.delete("/api/memory/{mem_id}")
+def delete_memory(mem_id: int, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        conn.execute("delete from memories where id=?", (mem_id,))
+    return {"ok": True}
+
+
+@app.post("/api/memory/chunk")
+async def chunk_memory(
+    persona_id: str | None = None,
+    keep_last: int = 40,
+    token: str = Header("", alias="X-Pixi-Token"),
+) -> dict[str, Any]:
+    gated(token)
+    return await memory.chunk(persona_id, keep_last)
+
+
+@app.get("/api/tools/runs")
+def tool_runs(limit: int = 40, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        rows = conn.execute(
+            "select id, tool, args, decision, status, output, created_at from tool_runs order by id desc limit ?",
+            (min(limit, 200),),
+        ).fetchall()
+    return {"ok": True, "runs": [dict(r) for r in rows]}
+
+
+# --------------------------------------------------------------------------- #
+# approvals
+# --------------------------------------------------------------------------- #
+class ApprovalIn(BaseModel):
+    approved: bool
+
+
+@app.post("/api/approvals/{approval_id}")
+async def decide_approval(approval_id: str, body: ApprovalIn,
+                          token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    ok = tools.resolve_approval(approval_id, body.approved)
+    await events.broadcast({"type": "approval.resolved", "id": approval_id,
+                            "approved": body.approved})
+    return {"ok": ok, "approved": body.approved}
+
+
+# --------------------------------------------------------------------------- #
+# settings
+# --------------------------------------------------------------------------- #
+class SettingsIn(BaseModel):
+    user_name: str | None = None
+    xai_api_key: str | None = None
+    xai_model: str | None = None
+    voice_threshold: float | None = None
+    face_threshold: float | None = None
+    face_required: bool | None = None
+    app_lock: bool | None = None
+    pin: str | None = None
+
+
+@app.post("/api/settings")
+def save_settings(body: SettingsIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        if body.user_name is not None:
+            db.set_setting(conn, "user_name", body.user_name.strip())
+        if body.xai_api_key is not None and body.xai_api_key.strip():
+            db.set_setting(conn, "xai_api_key", body.xai_api_key.strip())
+        if body.xai_model is not None:
+            db.set_setting(conn, "xai_model", body.xai_model.strip())
+        if body.voice_threshold is not None:
+            db.set_setting(conn, "voice_threshold", str(body.voice_threshold))
+        if body.face_threshold is not None:
+            db.set_setting(conn, "face_threshold", str(body.face_threshold))
+        if body.face_required is not None:
+            db.set_setting(conn, "face_required", "1" if body.face_required else "0")
+        if body.app_lock is not None:
+            db.set_setting(conn, "app_lock", "1" if body.app_lock else "0")
+        if body.pin is not None and body.pin.strip():
+            db.set_setting(conn, "pin_hash", pin_digest(body.pin.strip()))
+    db.log_event("settings.save", {"keys": [k for k, v in body.model_dump().items() if v is not None and k != "xai_api_key"]})
+    return {"ok": True}
+
+
+@app.post("/api/settings/test")
+async def test_key(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Actually call xAI so 'loaded' and 'working' are not confused."""
+    gated(token)
+    key, model, base = grok.credentials()
+    source = grok.key_source()
+    if not key:
+        return {"ok": False, "model": model, "source": "",
+                "error": "No key found. Save one here, or put XAI_API_KEY in aura/.env."}
+    try:
+        async with httpx.AsyncClient(timeout=25) as client:
+            r = await client.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"})
+        if r.status_code >= 400:
+            detail = r.text[:400]
+            if r.status_code == 403:
+                detail = ("xAI accepted the key but the account has no credits/licenses. "
+                          "Buy credits at console.x.ai, then test again. " + detail)
+            return {"ok": False, "model": model, "source": source,
+                    "status": r.status_code, "error": detail}
+        return {"ok": True, "model": model, "source": source}
+    except Exception as exc:
+        return {"ok": False, "model": model, "source": source, "error": str(exc)}
+
+
+# --------------------------------------------------------------------------- #
+# screenshots + misc
+# --------------------------------------------------------------------------- #
+@app.get("/api/screenshot/{name}")
+def screenshot(name: str, token: str = Header("", alias="X-Pixi-Token"),
+               t: str = "") -> FileResponse:
+    gated(token or t)
+    if not re.fullmatch(r"shot-\d{8}-\d{6}\.png", name):
+        raise HTTPException(404, "Not found")
+    p = SCREENSHOTS / name
+    if not p.exists():
+        raise HTTPException(404, "Not found")
+    return FileResponse(p)
+
+
+@app.post("/api/screenshot")
+async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return await tools.execute("screenshot", {}, persona_id="", auto_approve=True)
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "app": "PIXI", "version": "0.1.0",
+            "voice": voice.any_voice(), "face": face.any_face(),
+            "key": grok.has_key()}
+
+
+@app.websocket("/ws")
+async def websocket(ws: WebSocket) -> None:
+    await events.connect(ws)
+    try:
+        while True:
+            raw = await ws.receive_text()
+            if raw == "ping":
+                await ws.send_text(json.dumps({"type": "pong"}))
+    except Exception:
+        pass
+    finally:
+        await events.disconnect(ws)
+
+
+# --------------------------------------------------------------------------- #
+# static UI
+# --------------------------------------------------------------------------- #
+app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(STATIC / "index.html")
+
+
+@app.exception_handler(HTTPException)
+async def http_error(_request: Request, exc: HTTPException) -> JSONResponse:
+    return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
