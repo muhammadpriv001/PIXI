@@ -1,0 +1,21 @@
+# AURA local runtime
+aura/.venv/
+aura/venv/
+aura/data/
+aura/models/
+aura/backups/
+aura/.env
+aura/__pycache__/
+aura/**/__pycache__/
+aura/**/*.pyc
+aura/data/screenshots/
+aura/*.log
+
+# Voice packages are private: keep the folder, never the contents
+aura/Voice profile/*
+!aura/Voice profile/.gitkeep
+
+# OS noise
+Thumbs.db
+desktop.ini
+.DS_Store
