@@ -61,6 +61,20 @@ if (-not (Test-Path $Py)) {
   }
 }
 
+# First boot: trigger Google auto-setup helper once (separate window, waits for PIXI server).
+$googleMarker = Join-Path $PSScriptRoot "data\.google_setup_prompted"
+$googleHelper = Join-Path $PSScriptRoot "scripts\google_auto_setup.py"
+if ((Test-Path $googleHelper) -and -not (Test-Path $googleMarker)) {
+  try { New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "data") | Out-Null } catch {}
+  try { Set-Content -LiteralPath $googleMarker -Value (Get-Date).ToString("s") -Encoding UTF8 } catch {}
+  Write-Host ""
+  Write-Host "  Launching guided Google setup helper (first boot) ..." -ForegroundColor Cyan
+  Start-Process powershell -ArgumentList @(
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command",
+    "Set-Location -LiteralPath '$PSScriptRoot'; for (`$i=0; `$i -lt 60; `$i++) { try { Invoke-WebRequest -UseBasicParsing '$Url/api/health' -TimeoutSec 1 | Out-Null; break } catch { Start-Sleep -Milliseconds 800 } }; & '$Py' 'scripts\google_auto_setup.py'"
+  ) | Out-Null
+}
+
 Write-Host ""
 Write-Host "  PIXI is starting ..." -ForegroundColor Cyan
 Write-Host "  Local address: $Url"

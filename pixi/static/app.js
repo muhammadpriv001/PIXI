@@ -139,7 +139,7 @@ function fillVoiceSelect(selectId, selectedId) {
 }
 
 
-const LANG_LOCALE = { auto: "en-US", en: "en-US", hi: "hi-IN", ur: "ur-PK", roman: "en-IN" };
+const LANG_LOCALE = { auto: "en-US", en: "en-US", roman: "en-IN" };
 
 /* ------------------------------------------------------------------ */
 /* plumbing */
@@ -791,9 +791,9 @@ async function loadState() {
   const active = st.active || S.personas.find(p => p.is_active) || S.personas[0];
   if (active) S.personaId = active.id;
 
-  $("#engine-pill").textContent = st.settings?.has_key ? (st.settings.xai_model || "grok") : "offline";
-  $("#engine-pill").classList.toggle("live", !!st.settings?.has_key);
-  $("#engine-pill").classList.toggle("off", !st.settings?.has_key);
+  $("#engine-pill").textContent = "opencode";
+  $("#engine-pill").classList.toggle("live", true);
+  $("#engine-pill").classList.toggle("off", false);
   $("#voice-pill").textContent = st.voices?.length ? `${st.voices.length} voice filter${st.voices.length > 1 ? "s" : ""}` : "voice filter off";
   $("#unlock-voices").textContent = st.voices?.length
     ? "Enrolled: " + st.voices.map(v => v.name).join(", ")
@@ -937,6 +937,7 @@ async function enterApp(message = "") {
   try {
     await loadState();
   } catch { /* state is best-effort */ }
+  if (!S.token && !S.appLock) S.token = sessionStorage.getItem("pixi_token") || "local";
   applyPersona(S.personas.find(p => p.id === S.personaId));
   await Promise.allSettled([loadHistory(), loadWorld(), loadSkills(), loadNotes(), loadTools()]);
   connectWs();
@@ -1004,6 +1005,16 @@ async function sendText(text, voiceMood = null) {
   const typing = addTyping();
   $("#orb").classList.add("listening");
   try {
+    // Decider: route visual-like requests from upper chat to visual session.
+    try {
+      const routeRes = await api("/api/route", { method: "POST", body: JSON.stringify({ text }) });
+      if (routeRes.route === "visual") {
+        typing.remove();
+        addMessage("assistant", "Sending this to the Visual session...");
+        await loadVisual(text);
+        return;
+      }
+    } catch (_) { /* fall back to normal chat */ }
     const res = await api("/api/chat", {
       method: "POST",
       body: JSON.stringify({ text, persona_id: S.personaId, lang: S.lang, voice_mood: voiceMood || undefined }),
@@ -1224,8 +1235,42 @@ async function loadWorld() {
         <p>${escapeHtml(c.text || "")}</p>`;
       box.appendChild(el);
     }
+    const cal = Array.isArray(res.calendar) ? res.calendar : [];
+    if (cal.length) {
+      const head = document.createElement("div");
+      head.className = "muted small";
+      head.style.margin = "10px 0 6px";
+      head.textContent = "Upcoming schedule";
+      box.appendChild(head);
+      cal.slice(0,5).forEach(ev => {
+        const el = document.createElement("article");
+        el.className = "world-card";
+        const when = ev.start ? new Date(ev.start).toLocaleString([], {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}) : '';
+        el.innerHTML = `<span class="tag">CALENDAR</span>
+          <h4>${escapeHtml(ev.summary || '(no title)')}</h4>
+          <p>${escapeHtml(when)}${ev.location ? ' ? ' + escapeHtml(ev.location) : ''}</p>`;
+        box.appendChild(el);
+      });
+    }
+    const emails = Array.isArray(res.emails) ? res.emails : [];
+    if (emails.length) {
+      const head = document.createElement("div");
+      head.className = "muted small";
+      head.style.margin = "10px 0 6px";
+      head.textContent = "Recent Gmail";
+      box.appendChild(head);
+      emails.slice(0,3).forEach(em => {
+        const el = document.createElement("article");
+        el.className = "world-card";
+        el.innerHTML = `<span class="tag">GMAIL</span>
+          <h4>${escapeHtml(em.subject || '(no subject)')}</h4>
+          <p>${escapeHtml(em.from || '')}</p>`;
+        box.appendChild(el);
+      });
+    }
     const st = res.stats || {};
-    $("#world-stats").textContent = `${st.memories ?? 0} memories  /  ${st.intentions ?? 0} open loops`;
+    const g = res.google || {};
+    $("#world-stats").textContent = `${st.memories ?? 0} memories  /  ${st.intentions ?? 0} open loops${g.connected ? '  /  Google connected' : ''}`;
   } catch {
     box.innerHTML = `<div class="world-card"><span class="tag">LOCAL</span><h4>Your bridge is ready</h4><p>Speak from the lock screen to load today's briefing.</p></div>`;
   }
@@ -1270,83 +1315,81 @@ async function loadTools() {
 }
 
 /* ------------------------------------------------------------------ */
-/* visual hub */
+/* visual hub (Three.js via OpenCode secondary session) */
 /* ------------------------------------------------------------------ */
-function applyHubTransform() {
-  const scene = $("#iso-scene");
-  if (!scene) return;
-  const r = S.hubRot;
-  scene.style.transform = `rotateX(${r.x}deg) rotateZ(${r.z}deg) scale(${r.zoom})`;
-}
-
-function renderVisual(spec) {
-  const scene = $("#iso-scene");
-  if (!scene) return;
-  scene.innerHTML = `<div class="iso-glow"></div>`;
-  (spec.layers || []).slice(0, 5).forEach((layer, i) => {
-    const el = document.createElement("div");
-    el.className = "iso-layer";
-    el.style.setProperty("--i", i);
-    if (layer.color) {
-      el.style.borderColor = layer.color;
-      el.style.background = `linear-gradient(135deg, ${layer.color}22, rgba(5, 16, 24, 0.55))`;
-    }
-    const items = (layer.items || []).slice(0, 3).map(x => `<em> /  ${escapeHtml(x)}</em>`).join("");
-    el.innerHTML = `<div class="iso-items">${items}</div><span>${escapeHtml(layer.label || "Layer")}</span>`;
-    scene.appendChild(el);
-  });
-  $("#hub-title").textContent = spec.title || "Visual sketch";
-  $("#hub-caption").textContent = spec.caption || "";
-  const flow = (spec.flow || []).join("  ->  ");
-  $("#hub-result").textContent = flow ? `Flow: ${flow}` : "";
-  S.hubRot = { x: 56, z: -42, zoom: 1 };
-  applyHubTransform();
+function renderVisualHtml(html) {
+  const frame = $("#visual-frame");
+  const empty = $("#hub-empty");
+  if (!frame) return;
+  if (html) {
+    frame.srcdoc = html;
+    frame.classList.add("show");
+    empty?.classList.add("hidden");
+  } else {
+    frame.removeAttribute("srcdoc");
+    frame.classList.remove("show");
+    empty?.classList.remove("hidden");
+  }
 }
 
 async function loadVisual(prompt) {
   prompt = (prompt || "").trim();
   if (!prompt) return;
-  $("#hub-engine").textContent = "drawing...";
-  $("#hub-title").textContent = "Sketching...";
+  $("#hub-engine").textContent = "generating...";
   $("#hub-caption").textContent = prompt;
+  $("#hub-result").textContent = "Generating 3D visual with OpenCode...";
   try {
-    const res = await api("/api/visual", { method: "POST", body: JSON.stringify({ prompt }) });
-    renderVisual(res.spec || {});
-    $("#hub-engine").textContent = res.engine === "grok" ? "grok visual" : "offline visual";
-    setTicker(`visual  /  ${res.spec?.title || prompt}`);
-    logEvent(`visual  /  ${prompt.slice(0, 48)}`);
+    const start = await api("/api/visual", { method: "POST", body: JSON.stringify({ prompt }) });
+    if (start.html) { // backward compat
+      renderVisualHtml(start.html || "");
+      $("#hub-title").textContent = "Visual ready";
+      $("#hub-caption").textContent = "Same session: send another prompt to edit this visual.";
+      $("#hub-engine").textContent = "opencode / three.js";
+      return;
+    }
+    const jobId = start.job_id;
+    if (!jobId) throw new Error("No visual job started.");
+    const deadline = Date.now() + 180000;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 1500));
+      const st = await api(`/api/visual/status?job_id=${encodeURIComponent(jobId)}`);
+      if (st.status === "done") {
+        renderVisualHtml(st.html || "");
+        $("#hub-title").textContent = "Visual ready";
+        $("#hub-caption").textContent = "Send another prompt to edit this visual, or Discard to start fresh.";
+        $("#hub-engine").textContent = "opencode / three.js";
+        $("#hub-result").textContent = "";
+        setTicker(`visual  /  ${prompt.slice(0, 48)}`);
+        logEvent(`visual  /  ${prompt.slice(0, 48)}`);
+        return;
+      }
+      if (st.status === "error") {
+        throw new Error(st.error || "Visual generation failed.");
+      }
+      $("#hub-result").textContent = "Generating 3D visual with OpenCode...";
+    }
+    throw new Error("Visual generation timed out.");
   } catch (err) {
     $("#hub-engine").textContent = "error";
+    $("#hub-result").textContent = err.message || "Visual generation failed.";
     toast(err.message, "bad");
   }
 }
 
-function bindHubGestures() {
-  const canvas = $("#hub-canvas");
-  if (!canvas) return;
-  canvas.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button, input, li")) return;
-    S.hubDragging = { x: e.clientX, y: e.clientY, rx: S.hubRot.x, rz: S.hubRot.z };
-    canvas.classList.add("dragging");
-    canvas.setPointerCapture?.(e.pointerId);
-  });
-  canvas.addEventListener("pointermove", (e) => {
-    if (!S.hubDragging) return;
-    const dx = e.clientX - S.hubDragging.x;
-    const dy = e.clientY - S.hubDragging.y;
-    S.hubRot.z = S.hubDragging.rz + dx * 0.35;
-    S.hubRot.x = Math.max(18, Math.min(82, S.hubDragging.rx - dy * 0.3));
-    applyHubTransform();
-  });
-  const end = () => { S.hubDragging = null; canvas.classList.remove("dragging"); };
-  canvas.addEventListener("pointerup", end);
-  canvas.addEventListener("pointercancel", end);
-  canvas.addEventListener("wheel", (e) => {
-    e.preventDefault();
-    S.hubRot.zoom = Math.max(0.55, Math.min(1.7, S.hubRot.zoom - e.deltaY * 0.0012));
-    applyHubTransform();
-  }, { passive: false });
+async function discardVisual() {
+  try {
+    await api("/api/visual", { method: "POST", body: JSON.stringify({ reset: true, prompt: "" }) });
+  } catch (e) { /* ignore */ }
+  renderVisualHtml("");
+  $("#hub-title").textContent = "Visual sandbox";
+  $("#hub-caption").textContent = "Prompt below uses a dedicated OpenCode session to generate/edit a Three.js graphic.";
+  $("#hub-result").textContent = "";
+  $("#hub-engine").textContent = "ready";
+  $("#hub-input").value = "";
+  setTicker("visual  /  cleared");
 }
+
+function bindHubGestures() { /* no-op: Three.js iframe handles interaction */ }
 
 /* ------------------------------------------------------------------ */
 /* settings + personas editors */
@@ -1356,37 +1399,32 @@ async function openSettings() {
     const st = await api("/api/state");
     const s = st.settings || {};
     $("#set-name").value = s.user_name || "";
-  $("#set-gender").value = s.user_gender || "prefer_not_to_say";
-    $("#set-key").value = "";
-    $("#set-key").placeholder = s.has_key
-      ? (s.key_source === "env"
-        ? "using XAI_API_KEY from pixi/.env - leave blank to keep"
-        : "key saved - leave blank to keep")
-      : "xai-... (stored locally in pixi.db)";
-    $("#set-model").value = s.xai_model || "";
-    $("#set-pin").value = "";
-    $("#voice-thresh").value = Number(s.voice_threshold || 2.5);
-    $("#voice-thresh-label").textContent = Number(s.voice_threshold || 2.5).toFixed(2);
-    $("#face-thresh").value = Number(s.face_threshold || 0.363);
-    $("#face-thresh-label").textContent = Number(s.face_threshold || 0.363).toFixed(3);
-    $("#set-face-required").checked = !!s.face_required;
-    $("#set-app-lock").checked = !!s.app_lock;
-    const nt = $("#set-neural-tts");
-    if (nt) nt.checked = !!S.neuralTts;
+    $("#set-gender").value = s.user_gender || "prefer_not_to_say";
+    const pin = $("#set-pin"); if (pin) pin.value = "";
+    const vt = $("#voice-thresh"); if (vt) vt.value = Number(s.voice_threshold || 2.5);
+    const vtl = $("#voice-thresh-label"); if (vtl) vtl.textContent = Number(s.voice_threshold || 2.5).toFixed(2);
+    const ft = $("#face-thresh"); if (ft) ft.value = Number(s.face_threshold || 0.363);
+    const ftl = $("#face-thresh-label"); if (ftl) ftl.textContent = Number(s.face_threshold || 0.363).toFixed(3);
+    const fr = $("#set-face-required"); if (fr) fr.checked = !!s.face_required;
+    const al = $("#set-app-lock"); if (al) al.checked = !!s.app_lock;
+    const nt = $("#set-neural-tts"); if (nt) nt.checked = !!S.neuralTts;
     if (S.mood) setMood(S.mood, { pose: false });
-    $("#face-state").textContent = st.face_models_ready
+    const fs = $("#face-state");
+    if (fs) fs.textContent = st.face_models_ready
       ? (st.face_enrolled ? "Face models ready  /  face enrolled." : "Face models ready  /  not enrolled yet.")
       : "Face models not downloaded yet.";
     const box = $("#voice-profiles");
-    box.innerHTML = "";
-    for (const v of st.voices || []) {
-      const el = document.createElement("div");
-      el.className = "profile-row";
-      el.innerHTML = `<b>${escapeHtml(v.name)}</b><span class="muted small">${v.samples || 0} samples</span><span class="pill">enrolled</span>`;
-      box.appendChild(el);
+    if (box) {
+      box.innerHTML = "";
+      for (const v of st.voices || []) {
+        const el = document.createElement("div");
+        el.className = "profile-row";
+        el.innerHTML = `<b>${escapeHtml(v.name)}</b><span class="muted small">${v.samples || 0} samples</span><span class="pill">enrolled</span>`;
+        box.appendChild(el);
+      }
+      if (!st.voices?.length) box.innerHTML = `<p class="muted small">No voice profiles yet.</p>`;
     }
-    if (!st.voices?.length) box.innerHTML = `<p class="muted small">No voice profiles yet.</p>`;
-    $("#memory-db-info").textContent = `${st.stats?.memories ?? 0} memories  /  ${st.stats?.turns ?? 0} turns  /  local SQLite`;
+    const mem = $("#memory-db-info"); if (mem) mem.textContent = `${st.stats?.memories ?? 0} memories  /  ${st.stats?.turns ?? 0} turns  /  local SQLite`;
     $("#settings-modal").classList.remove("hidden");
   } catch (err) { toast(err.message, "bad"); }
 }
@@ -1394,15 +1432,16 @@ async function openSettings() {
 async function saveSettings() {
   const body = {
     user_name: $("#set-name").value.trim(),
-    user_gender: $("#set-gender").value || "prefer_not_to_say",
-    xai_model: $("#set-model").value.trim(),
-    voice_threshold: Number($("#voice-thresh").value),
-    face_threshold: Number($("#face-thresh").value),
-    face_required: $("#set-face-required").checked,
-    app_lock: $("#set-app-lock").checked,
+    user_gender: $("#set-gender")?.value || "prefer_not_to_say",
+    language: $("#set-lang")?.value || "auto",
+    voice_threshold: Number($("#voice-thresh")?.value || 2.5),
+    face_threshold: Number($("#face-thresh")?.value || 0.363),
+    face_required: !!$("#set-face-required")?.checked,
+    app_lock: !!$("#set-app-lock")?.checked,
+    google_client_id: $("#set-google-client-id")?.value.trim() || "",
+    google_client_secret: $("#set-google-client-secret")?.value.trim() || "",
+    fish_api_key: $("#set-fish-key")?.value.trim() || "",
   };
-  const key = $("#set-key").value.trim();
-  if (key) body.xai_api_key = key;
   const pin = $("#set-pin").value.trim();
   if (pin) body.pin = pin;
   if (body.app_lock && !S.voiceCount && !S.hasPin && !pin) {
@@ -1588,6 +1627,13 @@ function connectWs() {
       showApproval(data);
     } else if (data.type === "approval.resolved") {
       $(`[data-approval="${data.id}"]`)?.remove();
+    } else if (data.type === "opencode.done") {
+      const ok = data.ok !== false;
+      const secs = data.seconds != null ? ` (${data.seconds}s)` : "";
+      toast(ok ? `OpenCode task finished${secs}.` : `OpenCode task failed${secs}.`, ok ? "ok" : "bad");
+      addMsg("assistant", `**OpenCode task ${ok ? "finished" : "failed"}${secs}**\n\n${data.output || ""}`);
+      logEvent(`opencode ${ok ? "done" : "failed"}`);
+      loadTools();
     }
   };
   S.ws.onclose = () => {
@@ -1732,10 +1778,8 @@ const OB_LINES = {
 };
 
 const LANG_OPTIONS = [
-  ["auto", "Auto - mirror me"],
+  ["auto", "Auto (mirror me)"],
   ["en", "English"],
-  ["hi", "Hindi (à¤¹à¤¿à¤¨à¥à¤¦à¥€)"],
-  ["ur", "Urdu (Ø§Ø±Ø¯Ùˆ)"],
   ["roman", "Roman Hindi / Urdu"],
 ];
 
@@ -2230,12 +2274,14 @@ function obStopPets() {
   petState.sayTimers = [];
   petState.raf = 0;
   petState.director = 0;
-  $("#ob-pets")?.classList.remove("on");
-  petState.items.forEach((it) => {
-    clearTimeout(it.sayTimer);
-    it.busy = false;
-    it.el.classList.remove("talking", "thinking", "resting", "walking", "hurrying");
-  });
+  const wrap = $("#ob-pets");
+  if (wrap) {
+    wrap.classList.remove("on");
+    wrap.innerHTML = "";
+    delete wrap.dataset.ready;
+  }
+  petState.items.forEach((it) => { clearTimeout(it.sayTimer); it.busy = false; });
+  petState.items = [];
 }
 
 function obPetGreet(id, it) {
@@ -2741,7 +2787,7 @@ function setMode(classic) {
   $("#mode-toggle").textContent = classic ? "Classic mode" : "New mode";
   $("#seg-new").classList.toggle("active", !classic);
   $("#seg-classic").classList.toggle("active", classic);
-  setTimeout(applyHubTransform, 30);
+  /* visual is iframe now */
 }
 
 async function clearConversation() {
@@ -2790,6 +2836,22 @@ function bind() {
   });
   $("#ob-app-lock").addEventListener("change", obRenderSummary);
   $("#rerun-onboarding").onclick = rerunOnboarding;
+  const obg = $("#ob-google-connect"); if (obg) obg.onclick = async () => {
+    try {
+      const client_id = ($("#ob-google-client-id")?.value || "").trim();
+      const client_secret = ($("#ob-google-client-secret")?.value || "").trim();
+      if (client_id || client_secret) {
+        const body = {};
+        if (client_id) body.client_id = client_id;
+        if (client_secret) body.client_secret = client_secret;
+        await api('/api/google/config', { method: 'POST', body: JSON.stringify(body) });
+      }
+      const res = await api('/api/google/connect');
+      if (res.url) window.open(res.url,'_blank');
+      toast('Google sign-in opened in browser. Complete consent there.','ok');
+    } catch(e){ toast(e.message,'bad'); }
+  };
+  const obga = $("#ob-google-auto"); if (obga) obga.onclick = () => openGoogleSetupModal();
   $("#p-avatar-photo") && ($("#p-avatar-photo").onclick = captureAvatarPhoto);
   $("#p-avatar-upload") && ($("#p-avatar-upload").onclick = () => $("#p-avatar-file").click());
   $("#p-avatar-file") && ($("#p-avatar-file").onchange = (e) => { const f=e.target.files?.[0]; if(f) stylizeAvatarFile(f); e.target.value=""; });
@@ -2882,7 +2944,7 @@ function bind() {
     const on = !document.body.classList.contains("floating");
     document.body.classList.toggle("floating", on);
     $("#float-toggle").textContent = on ? "Docked" : "Floating";
-    setTimeout(applyHubTransform, 30);
+    /* visual is iframe now */
   };
   $("#awareness-toggle").onclick = toggleAwareness;
 
@@ -2906,15 +2968,13 @@ function bind() {
   $$(".mini-tab[data-htab]").forEach(tab => tab.onclick = () => {
     $$(".mini-tab[data-htab]").forEach(t => t.classList.toggle("active", t === tab));
     $("#hub-canvas").dataset.tab = tab.dataset.htab;
-    $("#hub-hint").textContent = tab.dataset.htab === "gesture"
-      ? "Drag to rotate  /  scroll to zoom  /  release to settle"
-      : "Drag to rotate the sketch  /  scroll to zoom";
   });
   $$("#hub-suggestions li").forEach(li => li.onclick = () => {
     $("#hub-input").value = li.dataset.prompt;
     loadVisual(li.dataset.prompt);
   });
   $("#hub-go").onclick = () => loadVisual($("#hub-input").value);
+  $("#hub-discard").onclick = () => discardVisual();
   $("#hub-input").addEventListener("keydown", (e) => { if (e.key === "Enter") loadVisual($("#hub-input").value); });
 
   /* world */
@@ -2939,20 +2999,131 @@ function bind() {
   saveBtn.textContent = "Save settings";
   saveBtn.onclick = saveSettings;
   $("#settings-modal .modal-body").appendChild(saveBtn);
-  $("#set-key-test").onclick = async () => {
-    const btn = $("#set-key-test");
-    btn.disabled = true;
-    try {
-      const r = await api("/api/settings/test", { method: "POST" });
-      if (r.ok) {
-        const src = r.source === "env" ? "  /  from pixi/.env" : r.source === "settings" ? "  /  from Settings" : "";
-        toast(`Key works  /  ${r.model || "grok"}${src}`, "ok");
-      } else {
-        toast(`Key check failed: ${r.error || "unknown error"}`, "bad");
-      }
-    } catch (e) { toast(e.message, "bad"); }
-    finally { btn.disabled = false; }
-  };
+  async function refreshGoogleStatus() {
+  try {
+    const g = await api("/api/google/status");
+    $("#google-status").textContent = g.connected ? `Connected${g.email ? " as " + g.email : ""}` : (g.configured ? "Configured, not connected." : "Not connected.");
+    if (g.has_client) $("#set-google-client-id").placeholder = "Client ID saved (leave blank to keep)";
+  } catch {
+    $("#google-status").textContent = "Could not load Google status.";
+  }
+}
+let _googleSetupPoll = null;
+async function pollGoogleSetupStatus() {
+  try {
+    const s = await api('/api/google/setup/status');
+    const msg = [s.stage, s.message].filter(Boolean).join(': ');
+    const el = $('#google-setup-progress'); if (el) el.textContent = msg || '';
+    const ob = $('#ob-google-progress'); if (ob) ob.textContent = msg || '';
+    if (s.status === 'done' || s.status === 'error') { clearInterval(_googleSetupPoll); _googleSetupPoll = null; refreshGoogleStatus().catch(()=>{}); }
+  } catch {}
+}
+function startGoogleSetupPolling() {
+  clearInterval(_googleSetupPoll);
+  pollGoogleSetupStatus();
+  _googleSetupPoll = setInterval(pollGoogleSetupStatus, 3000);
+}
+const GOOGLE_SETUP_STEPS = [
+  { id:'project', title:'Create / select Google Cloud project', url:'https://console.cloud.google.com/projectcreate', lines:[
+    'Sign in with the Google account you want PIXI to use (if asked).',
+    'Project name: PIXI Assistant',
+    'Click Create, then wait until the project is selected.'
+  ], fields:[['Project name','PIXI Assistant']] },
+  { id:'cal', title:'Enable Google Calendar API', url:'https://console.cloud.google.com/apis/library/calendar-json.googleapis.com', lines:[
+    'Make sure the PIXI Assistant project is selected at the top.',
+    'Click ENABLE (or skip if it already says API enabled).'
+  ], fields:[] },
+  { id:'gmail', title:'Enable Gmail API', url:'https://console.cloud.google.com/apis/library/gmail.googleapis.com', lines:[
+    'Make sure the same project is selected.',
+    'Click ENABLE (or skip if it already says API enabled).'
+  ], fields:[] },
+  { id:'consent', title:'Configure OAuth consent screen', url:'https://console.cloud.google.com/apis/credentials/consent', lines:[
+    'For a normal personal Gmail account: choose External (Internal is only for Google Workspace organizations).',
+    'Fill App name, User support email, Developer contact email. Save/continue.',
+    'On Audience/Test users: keep Publishing status = Testing and add your own Gmail address as a Test user.',
+    'Important: when connecting later, sign in with the same Google account you added as Test user (otherwise Google shows access denied / waiting for developer).'
+  ], fields:[['App name','PIXI Assistant'],['User support email','(your Google email)'],['Developer contact email','(your Google email)'],['Audience/User type','External (personal Gmail)'],['Publishing status','Testing'],['Test users','Add your own Gmail address']] },
+  { id:'client', title:'Create OAuth client', url:'https://console.cloud.google.com/apis/credentials/oauthclient', lines:[
+    'Application type: Web application.',
+    'Name: PIXI Local OAuth.',
+    'Add Authorized redirect URI exactly as shown below.',
+    'Click Create, then copy the Client ID and Client Secret.'
+  ], fields:[['Application type','Web application'],['Name','PIXI Local OAuth'],['Authorized redirect URI','http://127.0.0.1:8765/api/google/callback']] },
+];
+let _gsetupIndex = 0;
+const _gsetupDone = new Set();
+function renderGoogleSetup() {
+  const step = GOOGLE_SETUP_STEPS[_gsetupIndex];
+  const box = $('#gsetup-steps');
+  box.innerHTML = `
+    <div class="gsetup-step">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+        <h3 style="margin:0">${_gsetupIndex+1}. ${step.title}</h3>
+        <button class="btn" id="gsetup-open-tab">Open this tab</button>
+      </div>
+      <ul style="margin:0 0 10px 18px">${step.lines.map(l=>`<li>${escapeHtml(l)}</li>`).join('')}</ul>
+      ${step.fields.length ? `<div class="gsetup-fields">${step.fields.map(([k,v])=>`<div class="row" style="justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line,#333)"><span class="muted small">${escapeHtml(k)}</span><code style="user-select:all">${escapeHtml(v)}</code></div>`).join('')}</div>` : ''}
+      <p class="muted small" style="margin-top:10px">After you complete this in Google, click <b>Mark step done</b>.</p>
+    </div>`;
+  $('#gsetup-counter').textContent = `Step ${_gsetupIndex+1} / ${GOOGLE_SETUP_STEPS.length}`;
+  $('#gsetup-prev').disabled = _gsetupIndex === 0;
+  $('#gsetup-next').textContent = _gsetupIndex === GOOGLE_SETUP_STEPS.length - 1 ? 'Finish setup' : 'Mark step done';
+  $('#gsetup-final').classList.toggle('hidden', _gsetupIndex !== GOOGLE_SETUP_STEPS.length - 1);
+  $('#gsetup-open-tab').onclick = () => window.open(step.url, '_blank');
+}
+function openGoogleSetupModal() {
+  _gsetupIndex = 0;
+  renderGoogleSetup();
+  $('#google-setup-modal').classList.remove('hidden');
+}
+$('#gsetup-prev').onclick = () => { if (_gsetupIndex > 0) { _gsetupIndex--; renderGoogleSetup(); } };
+$('#gsetup-next').onclick = () => {
+  _gsetupDone.add(GOOGLE_SETUP_STEPS[_gsetupIndex].id);
+  if (_gsetupIndex < GOOGLE_SETUP_STEPS.length - 1) { _gsetupIndex++; renderGoogleSetup(); }
+  else { $('#gsetup-final').classList.remove('hidden'); toast('Setup steps completed. Save credentials and connect.', 'ok'); }
+};
+$('#gsetup-save').onclick = async () => {
+  const client_id = $('#gsetup-client-id').value.trim();
+  const client_secret = $('#gsetup-client-secret').value.trim();
+  if (!client_id || !client_secret) return toast('Paste Client ID and Client Secret first.', 'bad');
+  try {
+    await api('/api/google/config', { method:'POST', body: JSON.stringify({client_id, client_secret}) });
+    $('#gsetup-final-status').textContent = 'Credentials saved locally.';
+    toast('Credentials saved.', 'ok');
+  } catch(e){ toast(e.message, 'bad'); }
+};
+$('#gsetup-connect').onclick = async () => {
+  try {
+    const res = await api('/api/google/connect');
+    if (res.url) window.open(res.url, '_blank');
+    $('#gsetup-final-status').textContent = 'Google consent opened. Approve access in the browser.';
+  } catch(e){ toast(e.message, 'bad'); }
+};
+
+const gas = $("#google-auto-setup"); if (gas) gas.onclick = () => openGoogleSetupModal();
+$("#google-connect").onclick = async () => {
+  const client_id = $("#set-google-client-id").value.trim();
+  const client_secret = $("#set-google-client-secret").value.trim();
+  try {
+    if (client_id || client_secret) {
+      const body = {};
+      if (client_id) body.client_id = client_id;
+      if (client_secret) body.client_secret = client_secret;
+      await api("/api/google/config", { method: "POST", body: JSON.stringify(body) });
+    }
+    const res = await api("/api/google/connect");
+    if (res.url) window.open(res.url, "_blank");
+    toast("Google sign-in opened in browser. Finish consent, then reopen Settings to see status.", "ok");
+  } catch (e) { toast(e.message, "bad"); }
+};
+$("#google-disconnect").onclick = async () => {
+  try { await api("/api/google/disconnect", { method: "POST" }); toast("Google disconnected.", "ok"); await refreshGoogleStatus(); }
+  catch (e) { toast(e.message, "bad"); }
+};
+const _openSettingsOrig = openSettings;
+openSettings = async function() { await _openSettingsOrig(); await refreshGoogleStatus().catch(()=>{}); };
+const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
+
   $("#voice-import").onclick = importPackages;
   $("#voice-new-record").onclick = async () => {
     const name = $("#voice-new-name").value.trim();
@@ -3007,12 +3178,121 @@ function bind() {
   $("#camera-modal").addEventListener("click", (e) => { if (e.target.id === "camera-modal") closeCamera(); });
 
   bindHubGestures();
-  applyHubTransform();
   window.addEventListener("beforeunload", () => { if (S.ws) S.ws.close(); });
+}
+
+/* ------------------------------------------------------------------ */
+/* orb: dotted mesh sphere that reacts to voice/listening */
+/* ------------------------------------------------------------------ */
+let _orbRAF = 0;
+function initOrb() {
+  const c = document.getElementById("orb-canvas");
+  if (!c) return;
+  const ctx = c.getContext("2d");
+  const N = 220;
+  const pts = [];
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  for (let i = 0; i < N; i++) {
+    const y = 1 - (i / (N - 1)) * 2;
+    const r = Math.sqrt(Math.max(0, 1 - y * y));
+    const t = golden * i;
+    pts.push({ x: Math.cos(t) * r, y: y, z: Math.sin(t) * r });
+  }
+  // precompute a few neighbor links for mesh feel
+  const links = [];
+  for (let i = 0; i < N; i++) {
+    let b1 = -1, b2 = -1, d1 = 9, d2 = 9;
+    for (let j = i + 1; j < N; j++) {
+      const dx = pts[i].x - pts[j].x, dy = pts[i].y - pts[j].y, dz = pts[i].z - pts[j].z;
+      const d = dx*dx + dy*dy + dz*dz;
+      if (d < d1) { d2 = d1; b2 = b1; d1 = d; b1 = j; }
+      else if (d < d2) { d2 = d; b2 = j; }
+    }
+    if (b1 >= 0 && d1 < 0.12) links.push([i, b1]);
+    if (b2 >= 0 && d2 < 0.16) links.push([i, b2]);
+  }
+  let t0 = performance.now();
+  function frame(now) {
+    _orbRAF = requestAnimationFrame(frame);
+    const dt = Math.min(0.05, (now - t0) / 1000);
+    t0 = now;
+    const w = c.width, h = c.height;
+    ctx.clearRect(0, 0, w, h);
+    const orb = document.getElementById("orb");
+    const listening = orb?.classList.contains("listening") || orb?.classList.contains("rec");
+    const speaking = !!(S.ttsAudio && !S.ttsAudio.paused) || (window.speechSynthesis && window.speechSynthesis.speaking);
+    const busy = !!S.busy;
+    const target = speaking ? 1.0 : listening ? 0.75 : busy ? 0.35 : 0.12;
+    S._orbEnergy = (S._orbEnergy || 0) + (target - (S._orbEnergy || 0)) * Math.min(1, dt * 6);
+    const e = S._orbEnergy;
+    const time = now * 0.001;
+    const rotY = time * (0.35 + e * 0.8);
+    const rotX = 0.35 + Math.sin(time * 0.7) * 0.08 + e * 0.12;
+    const baseR = Math.min(w, h) * (0.30 + e * 0.03);
+    const cx = w / 2, cy = h / 2;
+    // glow
+    const g = ctx.createRadialGradient(cx, cy, baseR * 0.2, cx, cy, baseR * 1.7);
+    g.addColorStop(0, `rgba(34,211,238,${0.10 + e*0.10})`);
+    g.addColorStop(0.5, `rgba(52,211,153,${0.04 + e*0.06})`);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0,0,w,h);
+
+    const proj = [];
+    for (let i = 0; i < N; i++) {
+      const p0 = pts[i];
+      // voice distortion: radial wobble based on angle + time
+      const wobble = 1 + (Math.sin(time * (2.2 + e*4.0) + p0.y * 6.0 + p0.x * 3.0) * 0.06 * e)
+                        + (Math.sin(time * (4.5 + e*6.0) + p0.z * 8.0) * 0.04 * e);
+      let x = p0.x * wobble, y = p0.y * wobble, z = p0.z * wobble;
+      // rotate Y
+      const cosY = Math.cos(rotY), sinY = Math.sin(rotY);
+      let x1 = x * cosY + z * sinY; let z1 = -x * sinY + z * cosY;
+      // rotate X
+      const cosX = Math.cos(rotX), sinX = Math.sin(rotX);
+      let y1 = y * cosX - z1 * sinX; let z2 = y * sinX + z1 * cosX;
+      const persp = 1.8 / (1.8 - z2 * 0.6);
+      proj.push({ x: cx + x1 * baseR * persp, y: cy + y1 * baseR * persp, z: z2, p: persp });
+    }
+
+    // mesh lines
+    ctx.lineWidth = 0.6;
+    for (let k = 0; k < links.length; k++) {
+      const a = proj[links[k][0]], b = proj[links[k][1]];
+      const az = (a.z + b.z) / 2;
+      const alpha = (0.03 + Math.max(0, az) * 0.07) * (0.7 + e * 0.8);
+      if (alpha <= 0.005) continue;
+      ctx.strokeStyle = `rgba(120, 240, 255, ${alpha.toFixed(3)})`;
+      ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+    }
+
+    // dots
+    for (let i = 0; i < N; i++) {
+      const p = proj[i];
+      const depth = (p.z + 1) / 2; // 0..1
+      const alpha = 0.15 + depth * 0.75;
+      const size = (0.9 + depth * 1.8) * (1 + e * 0.25);
+      const rC = Math.round(40 + depth * 40);
+      const gC = Math.round(210 + depth * 30);
+      const bC = Math.round(230 + depth * 25);
+      ctx.fillStyle = `rgba(${rC},${gC},${bC},${alpha.toFixed(3)})`;
+      ctx.beginPath(); ctx.arc(p.x, p.y, size, 0, Math.PI * 2); ctx.fill();
+    }
+    // core pulse
+    const coreR = baseR * (0.18 + e * 0.12);
+    const cg = ctx.createRadialGradient(cx, cy, 0, cx, cy, coreR);
+    cg.addColorStop(0, `rgba(180,255,255,${0.12 + e*0.18})`);
+    cg.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = cg;
+    ctx.beginPath(); ctx.arc(cx, cy, coreR, 0, Math.PI*2); ctx.fill();
+  }
+  _orbRAF = requestAnimationFrame(frame);
 }
 
 async function boot() {
   bind();
+  initOrb();
+  S.token = sessionStorage.getItem("pixi_token") || "";
   try {
     const st = await loadState();
     // First run: account + character + face + voice questions.
@@ -3044,4 +3324,5 @@ async function boot() {
 }
 
 window.addEventListener("load", boot);
+
 

@@ -91,6 +91,7 @@ def _allowed_path(raw: str, must_exist: bool = False) -> Path:
 # approvals
 # --------------------------------------------------------------------------- #
 _PENDING: dict[str, dict[str, Any]] = {}
+_JOBS: dict[str, dict[str, Any]] = {}
 
 
 async def request_approval(tool: str, args: dict[str, Any], reason: str,
@@ -295,7 +296,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_opencode",
-            "description": "Delegate a larger coding/PC task to the local opencode coding agent. Use for multi-step work in a project folder. It runs non-interactively and returns its report.",
+            "description": "Delegate a larger coding/PC/app task to the local opencode coding agent. Use for multi-step work, coding, or controlling apps on the PC (including mail/WhatsApp/browser tasks) when direct tools are not enough. It runs in the background and the user is notified when it finishes.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -489,33 +490,62 @@ async def _run_opencode(args: dict[str, Any]) -> dict[str, Any]:
         cmd += ["--model", model]
     cmd.append(prompt)
 
-    def run() -> dict[str, Any]:
+    job_id = db.uid()
+
+    async def run_job() -> None:
+        started = time.time()
         try:
-            proc = subprocess.run(
-                cmd, cwd=str(workdir), capture_output=True,
-                timeout=max(TOOL_TIMEOUT, 600),
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                cmd,
+                cwd=str(workdir),
+                capture_output=True,
+                timeout=max(TOOL_TIMEOUT, 1200),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+            out = proc.stdout.decode("utf-8", errors="replace").strip()
+            err = proc.stderr.decode("utf-8", errors="replace").strip()
+            text = out
+            try:
+                texts = []
+                for line in out.splitlines():
+                    if not line.strip().startswith("{"):
+                        continue
+                    evt = json.loads(line)
+                    part = evt.get("part") or {}
+                    if part.get("type") == "text" and part.get("text"):
+                        texts.append(part["text"])
+                if texts:
+                    text = "\n".join(texts)
+            except Exception:
+                pass
+            result = {"ok": proc.returncode == 0, "output": text[-20000:], "stderr": err[-4000:], "code": proc.returncode}
         except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "opencode timed out."}
-        out = proc.stdout.decode("utf-8", errors="replace").strip()
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        # JSON event stream: keep the final assistant text if we can find it
-        text = out
+            result = {"ok": False, "error": "opencode timed out."}
+        except Exception as exc:
+            result = {"ok": False, "error": str(exc)}
+        result["job_id"] = job_id
+        result["seconds"] = round(time.time() - started, 2)
+        _JOBS[job_id] = result
         try:
-            texts = []
-            for line in out.splitlines():
-                if not line.strip().startswith("{"):
-                    continue
-                evt = json.loads(line)
-                part = evt.get("part") or {}
-                if part.get("type") == "text" and part.get("text"):
-                    texts.append(part["text"])
-            if texts:
-                text = "\n".join(texts)
+            from .events import broadcast
+            msg = (result.get("output") or result.get("error") or "Done.").strip()
+            short = msg[:1500] + ("..." if len(msg) > 1500 else "")
+            await broadcast({
+                "type": "opencode.done",
+                "job_id": job_id,
+                "ok": bool(result.get("ok")),
+                "seconds": result.get("seconds"),
+                "output": short,
+            })
         except Exception:
             pass
-        return {"ok": proc.returncode == 0, "output": text[-20000:],
-                "stderr": err[-4000:], "code": proc.returncode}
 
-    return await asyncio.to_thread(run)
+    asyncio.create_task(run_job())
+    return {
+        "ok": True,
+        "started": True,
+        "background": True,
+        "job_id": job_id,
+        "message": "OpenCode task started in background. The user will be notified when it finishes.",
+    }

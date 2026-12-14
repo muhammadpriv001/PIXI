@@ -327,6 +327,9 @@ def all_settings() -> dict[str, str]:
 def api_keys() -> dict[str, str]:
     s = all_settings()
     return {
+        "groq": s.get("groq_api_key", "") or s.get("xai_api_key", ""),
+        "groq_model": s.get("groq_model", "") or s.get("xai_model", ""),
+        # backward compat
         "xai": s.get("xai_api_key", ""),
         "xai_model": s.get("xai_model", ""),
     }

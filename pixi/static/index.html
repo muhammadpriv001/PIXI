@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
-<link rel="stylesheet" href="/static/style.css?v=3.4" />
+<link rel="stylesheet" href="/static/style.css?v=3.14" />
 </head>
 <body>
 
@@ -47,10 +47,8 @@
         </div>
         <label class="field"><span>Language</span>
           <select id="ob-lang" class="lang-select">
-            <option value="auto">Auto " mirror me</option>
+            <option value="auto">Auto (mirror me)</option>
             <option value="en">English</option>
-            <option value="hi">Hindi</option>
-            <option value="ur">Urdu</option>
             <option value="roman">Roman Hindi / Urdu</option>
           </select>
         </label>
@@ -169,6 +167,21 @@
         <h1>You're all set</h1>
         <p class="ob-lede">Review the summary. PIXI opens straight away " no lock screen unless you ask for one.</p>
         <div class="ob-summary" id="ob-summary"></div>
+        <div class="field" style="margin-top:10px">
+          <span>Connect your Google Account</span>
+          <p class="muted small" id="ob-google-status">Connect PIXI with your Google account so it can understand your schedule and help with Calendar and Gmail.</p>
+          <div class="row">
+            <button class="btn primary tiny" id="ob-google-auto" type="button">Open Guided Google Setup</button>
+            <button class="btn ghost tiny" id="ob-google-connect" type="button">Connect (if already configured)</button>
+          </div>
+          <p class="muted small" id="ob-google-progress"></p>
+          <details style="margin-top:8px">
+            <summary class="muted small">Advanced/manual setup</summary>
+            <p class="muted small" style="margin-top:8px">For manual setup, create a Google OAuth Web app client and add redirect URI <code>http://127.0.0.1:8765/api/google/callback</code>.</p>
+            <label class="field"><span>Google OAuth Client ID</span><input id="ob-google-client-id" placeholder="...apps.googleusercontent.com" /></label>
+            <label class="field"><span>Google OAuth Client Secret</span><input id="ob-google-client-secret" type="password" placeholder="Client secret" /></label>
+          </details>
+        </div>
         <label class="check ob-lock-check"><input id="ob-app-lock" type="checkbox" /> Require PIN or voice to open PIXI (optional privacy lock)</label>
         <label class="field"><span>Fallback PIN <em class="muted">(optional, 4"12 digits or letters)</em></span><input id="ob-pin" type="password" inputmode="numeric" placeholder="Leave blank for no PIN" autocomplete="new-password" /></label>
         <p class="muted small">Without the privacy lock, voice identification still filters spoken commands, and typed commands are always allowed.</p>
@@ -339,9 +352,7 @@
 
         <div class="orb-stage">
           <button class="orb" id="orb" title="Hold to talk">
-            <span class="orb-ring r1"></span>
-            <span class="orb-ring r2"></span>
-            <span class="orb-core"><b id="orb-letter">P</b></span>
+            <canvas id="orb-canvas" class="orb-canvas" width="320" height="320" aria-hidden="true"></canvas>
           </button>
           <div class="orb-status" id="orb-status">SYSTEM READY</div>
           <div class="orb-sub" id="orb-sub">Your voice opens the channel.</div>
@@ -408,9 +419,7 @@
         <select id="lang" class="lang-select" title="Language">
           <option value="auto">Auto</option>
           <option value="en">EN</option>
-          <option value="hi"></option>
-          <option value="ur">UR</option>
-          <option value="roman">Ro</option>
+          <option value="roman">Roman</option>
         </select>
         <button class="send-btn" id="send" title="Send">
           <svg viewBox="0 0 24 24"><path d="m3 20 18-8L3 4v6l12 2-12 2Z"/></svg>
@@ -430,28 +439,23 @@
 
       <div class="hub-body">
         <div class="hub-canvas" id="hub-canvas" data-tab="visual">
-          <div class="iso-scene" id="iso-scene">
-            <div class="iso-layer" style="--i:0"><span>Concept</span></div>
-            <div class="iso-layer" style="--i:1"><span>Structure</span></div>
-            <div class="iso-layer" style="--i:2"><span>Motion</span></div>
-            <div class="iso-layer" style="--i:3"><span>Next</span></div>
-            <div class="iso-glow"></div>
-          </div>
-          <div class="hub-hint" id="hub-hint">Drag to rotate the sketch  /  scroll to zoom</div>
+          <iframe id="visual-frame" class="visual-frame" title="Visual" sandbox="allow-scripts allow-same-origin"></iframe>
+          <div class="hub-empty" id="hub-empty">Describe something below and PIXI will generate a Three.js visual here.</div>
         </div>
 
         <div class="hub-copy">
-          <h2 id="hub-title">What do you want to see?</h2>
-          <p class="muted" id="hub-caption">Ask out loud. PIXI draws it here as it explains.</p>
+          <h2 id="hub-title">Visual sandbox</h2>
+          <p class="muted" id="hub-caption">Prompt below uses a dedicated OpenCode session to generate/edit a Three.js graphic.</p>
           <ol class="hub-suggestions" id="hub-suggestions">
-            <li data-prompt="Draw a SpaceX Starship blueprint">Draw a SpaceX Starship blueprint</li>
-            <li data-prompt="Show how a black hole bends light">Show how a black hole bends light</li>
-            <li data-prompt="Look inside a fusion reactor">Look inside a fusion reactor</li>
-            <li data-prompt="Plan a crewed mission to Mars">Plan a crewed mission to Mars</li>
+            <li data-prompt="Create a 3D solar system with orbiting planets">Create a 3D solar system with orbiting planets</li>
+            <li data-prompt="Create a 3D rotating DNA helix">Create a 3D rotating DNA helix</li>
+            <li data-prompt="Create a 3D black hole with an accretion disk">Create a 3D black hole with an accretion disk</li>
+            <li data-prompt="Create a 3D rocket launch scene">Create a 3D rocket launch scene</li>
           </ol>
           <div class="hub-ask">
-            <input id="hub-input" placeholder="Describe a scene, system or idea" />
-            <button class="btn primary tiny" id="hub-go">Draw</button>
+            <input id="hub-input" placeholder="Describe a 3D visual to generate or edit..." />
+            <button class="btn primary tiny" id="hub-go">Generate</button>
+            <button class="btn ghost tiny" id="hub-discard" title="Discard visual and start a new session">Discard</button>
           </div>
           <div class="hub-result" id="hub-result"></div>
         </div>
@@ -461,6 +465,31 @@
 </div>
 
 <!-- ============================ MODALS ============================ -->
+<div class="modal hidden" id="google-setup-modal" style="z-index:90">
+  <div class="modal-card" style="max-width:860px">
+    <header><h2>Google Setup (Guided)</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
+    <div class="modal-body">
+      <p class="muted small">Open each Google tab, follow the steps, then mark it done. Nothing is auto-submitted to Google.</p>
+      <div id="gsetup-steps"></div>
+      <div class="row" style="margin-top:14px;justify-content:space-between">
+        <button class="btn ghost" id="gsetup-prev">Back</button>
+        <span class="muted small" id="gsetup-counter">Step 1 / 5</span>
+        <button class="btn primary" id="gsetup-next">Mark step done</button>
+      </div>
+      <div id="gsetup-final" class="hidden" style="margin-top:16px">
+        <h3>Save credentials & connect</h3>
+        <label class="field"><span>Client ID</span><input id="gsetup-client-id" placeholder="...apps.googleusercontent.com" /></label>
+        <label class="field"><span>Client Secret</span><input id="gsetup-client-secret" type="password" placeholder="GOCSPX-..." /></label>
+        <div class="row">
+          <button class="btn" id="gsetup-save">Save credentials</button>
+          <button class="btn primary" id="gsetup-connect">Connect Google</button>
+        </div>
+        <p class="muted small" id="gsetup-final-status"></p>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal hidden" id="settings-modal">
   <div class="modal-card">
     <header><h2>Settings</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
@@ -475,12 +504,7 @@
             <option value="female">Female (she/her)</option>
           </select>
         </label>
-        <div class="row">
-          <label class="field grow"><span>xAI API key (Grok)</span><input id="set-key" type="password" placeholder="xai-  (leave blank to keep)" autocomplete="off" /></label>
-          <button class="btn" id="set-key-test">Test</button>
-        </div>
-        <label class="field"><span>Model</span><input id="set-model" placeholder="grok-3-mini" /></label>
-        <p class="muted small">Without a key PIXI still handles simple PC commands offline. Add a key for real reasoning. Saved keys live in the local database; <code>XAI_API_KEY</code> in <code>pixi/.env</code> is used as a fallback.</p>
+        <p class="muted small">Chat brain uses the local OpenCode CLI session. No Groq setup needed.</p>
       </section>
 
       <section>
@@ -541,8 +565,26 @@
       </section>
 
       <section>
+        <h3>Google account</h3>
+        <p class="muted small" id="google-status">Not connected.</p>
+        <p class="muted small">Connect PIXI with your Google account to show Calendar and Gmail updates.</p>
+        <div class="row">
+          <button class="btn primary" id="google-auto-setup">Open Guided Google Setup</button>
+          <button class="btn" id="google-connect">Connect</button>
+          <button class="btn ghost" id="google-disconnect">Disconnect</button>
+        </div>
+        <p class="muted small" id="google-setup-progress"></p>
+        <details style="margin-top:8px">
+          <summary class="muted small">Advanced/manual setup</summary>
+          <label class="field" style="margin-top:8px"><span>Google OAuth Client ID</span><input id="set-google-client-id" placeholder="...apps.googleusercontent.com" /></label>
+          <label class="field"><span>Google OAuth Client Secret</span><input id="set-google-client-secret" type="password" placeholder="Client secret (leave blank to keep)" /></label>
+          <p class="muted small">Manual redirect URI: <code>http://127.0.0.1:8765/api/google/callback</code></p>
+        </details>
+      </section>
+
+      <section>
         <h3>Local coding agent</h3>
-        <p class="muted small">PIXI hands multi-step coding work to <code>opencode</code> on this PC when you approve it. Grok plans; opencode executes through the shell.</p>
+        <p class="muted small">PIXI hands multi-step coding/app work to <code>opencode</code> on this PC (background, with approval when needed). The AI plans; opencode executes.</p>
       </section>
     </div>
   </div>
@@ -610,8 +652,6 @@
           <select id="p-language">
             <option value="auto">Auto (mirror the user)</option>
             <option value="en">English</option>
-            <option value="hi">Hindi</option>
-            <option value="ur">Urdu</option>
             <option value="roman">Roman Hindi / Urdu</option>
           </select>
         </label>
@@ -676,7 +716,7 @@
 
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
-<script src="/static/app.js?v=3.4"></script>
+<script src="/static/app.js?v=3.14"></script>
 </body>
 </html>
 

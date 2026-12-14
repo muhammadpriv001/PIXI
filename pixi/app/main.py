@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import html
+import asyncio
 import json
 import logging
 import os
@@ -15,6 +17,7 @@ import platform
 import random
 import re
 import shutil
+import subprocess
 import time
 
 log = logging.getLogger("pixi.main")
@@ -24,11 +27,11 @@ from typing import Any, Dict
 import httpx
 from fastapi import FastAPI, File, Form, Header, UploadFile, Request, Response, WebSocket
 from fastapi.exceptions import HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -156,14 +159,20 @@ def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
             "user_name": s.get("user_name", ""),
             "user_gender": s.get("user_gender", ""),
             "user_language": s.get("user_language", "auto"),
-            "has_key": grok.has_key(),
-            "key_source": grok.key_source(),
+            "has_key": bool(__import__('shutil').which('opencode')),
+            "key_source": "opencode" if __import__('shutil').which('opencode') else "none",
+            "groq_model": s.get("groq_model", "") or s.get("xai_model", ""),
             "xai_model": s.get("xai_model", ""),
+            "opencode_model": s.get("opencode_model", ""),
+            "brain": "opencode",
             "voice_threshold": float(s.get("voice_threshold", "2.5") or 2.5),
             "face_threshold": float(s.get("face_threshold", "0.363") or 0.363),
             "face_required": s.get("face_required", "0") == "1",
             "has_pin": bool(s.get("pin_hash")),
             "app_lock": s.get("app_lock", "0") == "1",
+            "google_connected": google.connected(),
+            "google_email": s.get("google_email", ""),
+            "google_configured": google.configured(),
         },
         "voices": voice.enrolled(),
         "voice_dir": str(config.VOICE_DIR),
@@ -289,6 +298,17 @@ async def world(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]
             "select text, due_at from intentions where status='open' order by coalesce(due_at, created_at) limit 5"
         ).fetchall()]
     today = time.strftime("%A, %d %B %Y")
+    cal_events = []
+    emails = []
+    if google.connected():
+        try:
+            cal_events = await google.list_upcoming_events(5)
+        except Exception:
+            cal_events = []
+        try:
+            emails = await google.list_recent_emails(5)
+        except Exception:
+            emails = []
 
     cards: list[dict[str, Any]] = []
     if grok.has_key():
@@ -311,10 +331,17 @@ async def world(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]
         except Exception:
             cards = []
     if not cards:
+        if cal_events:
+            ev = cal_events[0]
+            cards.append({"title": ev.get("summary", "Upcoming event")[:46], "text": f"Starts {ev.get('start','')}{(' @ ' + ev.get('location')) if ev.get('location') else ''}", "tag": "CALENDAR"})
+        if emails:
+            em = emails[0]
+            cards.append({"title": (em.get("subject") or "New email")[:46], "text": f"From {em.get('from','')[:60]}", "tag": "GMAIL"})
         for m in top[:2]:
+            if len(cards) >= 3: break
             cards.append({"title": (m.get("summary") or m.get("text") or "Memory")[:46],
                           "text": m.get("text", ""), "tag": "MEMORY"})
-        if due:
+        if due and len(cards) < 3:
             cards.append({"title": due[0]["text"][:46], "text": "Still open from earlier — want to close it today?",
                           "tag": "FOLLOW-UP"})
         while len(cards) < 3:
@@ -325,7 +352,8 @@ async def world(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]
             ][len(cards)]
             cards.append(fallback)
     return {"ok": True, "date": today, "cards": cards[:3],
-            "stats": stats, "followups": due}
+            "stats": stats, "followups": due, "calendar": cal_events, "emails": emails,
+            "google": google.status()}
 
 
 @app.get("/api/skills")
@@ -355,54 +383,59 @@ def skills(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     return {"ok": True, "sections": [s for s in sections if s["body"]]}
 
 
+import uuid
+_VISUAL_JOBS: dict[str, dict[str, Any]] = {}
+
 class VisualIn(BaseModel):
-    prompt: str
+    prompt: str = ""
+    reset: bool = False
+    job_id: str = ""
+
+
+def _cleanup_visual_jobs() -> None:
+    now = time.time()
+    stale = [k for k, v in _VISUAL_JOBS.items() if now - float(v.get("ts", now)) > 1800]
+    for k in stale:
+        _VISUAL_JOBS.pop(k, None)
+
+
+async def _run_visual_job(job_id: str, prompt: str) -> None:
+    try:
+        result = await agent.visual_generate(prompt, reset=False)
+        if not result.get("ok"):
+            _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": result.get("error") or "Visual generation failed.", "ts": time.time()}
+            return
+        db.log_event("visual.make", {"prompt": prompt[:300], "session_id": result.get("session_id", "")})
+        _VISUAL_JOBS[job_id] = {"ok": True, "status": "done", "html": result.get("html", ""), "prompt": prompt, "session_id": result.get("session_id", ""), "engine": "opencode", "ts": time.time()}
+    except Exception as exc:
+        _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": str(exc), "ts": time.time()}
 
 
 @app.post("/api/visual")
 async def visual(body: VisualIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
-    """Turn a spoken/typed idea into a layered visual the hub can draw."""
+    """Generate/update a Three.js visual via OpenCode (async job)."""
     gated(token)
-    prompt = body.prompt.strip()
+    prompt = (body.prompt or "").strip()
+    if body.reset:
+        sid = agent.reset_visual_session()
+        db.log_event("visual.reset", {"session_id": sid})
+        return {"ok": True, "reset": True, "session_id": sid, "html": "", "prompt": prompt}
     if not prompt:
         raise HTTPException(400, "Describe what to visualise.")
-    palette = ["#22d3ee", "#34d399", "#fbbf24", "#f472b6", "#a78bfa"]
-    spec: dict[str, Any] | None = None
-    if grok.has_key():
-        try:
-            data = await grok.json_task(
-                "You design a simple layered explainer diagram for a personal AI visual hub. "
-                "Return ONLY JSON: {\"title\":\"...\",\"caption\":\"...\","
-                "\"layers\":[{\"label\":\"...\",\"items\":[\"...\",\"...\"]}],"
-                "\"flow\":[\"step 1\",\"step 2\",\"step 3\",\"step 4\"]}. "
-                "Use 3-4 layers and 2-3 short items per layer. Caption max 24 words. "
-                "Do not claim to have rendered an image; this is a structured diagram.",
-                prompt, max_tokens=900,
-            )
-            if isinstance(data, dict) and isinstance(data.get("layers"), list):
-                spec = data
-        except Exception:
-            spec = None
-    if not spec:
-        words = [w for w in re.split(r"\s+", prompt) if len(w) > 2][:6]
-        topic = " ".join(words) or "your idea"
-        spec = {
-            "title": topic.title()[:48],
-            "caption": f"A layered sketch of {topic} — ask me to expand any layer.",
-            "layers": [
-                {"label": "Concept", "items": ["What it is", "Why it matters"]},
-                {"label": "Structure", "items": ["Parts", "How they connect"]},
-                {"label": "Motion", "items": ["What changes", "What stays stable"]},
-                {"label": "Next", "items": ["First step", "How I can help"]},
-            ],
-            "flow": ["Listen", "Sketch", "Explain", "Refine"],
-        }
-    for i, layer in enumerate(spec.get("layers", [])):
-        layer["color"] = layer.get("color") or palette[i % len(palette)]
-        layer.setdefault("items", [])
-    spec.setdefault("flow", [])
-    db.log_event("visual.make", {"prompt": prompt[:300], "title": spec.get("title", "")})
-    return {"ok": True, "spec": spec, "prompt": prompt, "engine": "grok" if grok.has_key() else "offline"}
+    _cleanup_visual_jobs()
+    job_id = (body.job_id or "").strip() or uuid.uuid4().hex[:12]
+    _VISUAL_JOBS[job_id] = {"ok": True, "status": "running", "prompt": prompt, "ts": time.time()}
+    asyncio.create_task(_run_visual_job(job_id, prompt))
+    return {"ok": True, "status": "running", "job_id": job_id, "prompt": prompt}
+
+
+@app.get("/api/visual/status")
+async def visual_status(job_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    job = _VISUAL_JOBS.get((job_id or "").strip())
+    if not job:
+        raise HTTPException(404, "Visual job not found.")
+    return job
 
 
 @app.get("/api/awareness")
@@ -759,8 +792,21 @@ class ChatIn(BaseModel):
     text: str
     persona_id: str | None = None
     lang: str = "auto"
+
+class RouteIn(BaseModel):
+    text: str
     allow_tools: bool = True
     voice_mood: dict[str, Any] | None = None
+
+
+@app.post("/api/route")
+async def route_message(body: RouteIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    text = (body.text or "").strip()
+    if not text:
+        return {"ok": True, "route": "chat"}
+    route = await agent.decide_route(text)
+    return {"ok": True, "route": route}
 
 
 @app.post("/api/chat")
@@ -1018,6 +1064,8 @@ class SettingsIn(BaseModel):
     user_name: str | None = None
     user_gender: str | None = None
     user_language: str | None = None
+    groq_api_key: str | None = None
+    groq_model: str | None = None
     xai_api_key: str | None = None
     xai_model: str | None = None
     voice_threshold: float | None = None
@@ -1037,6 +1085,11 @@ def save_settings(body: SettingsIn, token: str = Header("", alias="X-Pixi-Token"
             db.set_setting(conn, "user_gender", body.user_gender.strip() or "prefer_not_to_say")
         if body.user_language is not None:
             db.set_setting(conn, "user_language", body.user_language.strip() or "auto")
+        if body.groq_api_key is not None and body.groq_api_key.strip():
+            db.set_setting(conn, "groq_api_key", body.groq_api_key.strip())
+        if body.groq_model is not None:
+            db.set_setting(conn, "groq_model", body.groq_model.strip())
+        # backward compat
         if body.xai_api_key is not None and body.xai_api_key.strip():
             db.set_setting(conn, "xai_api_key", body.xai_api_key.strip())
         if body.xai_model is not None:
@@ -1051,32 +1104,133 @@ def save_settings(body: SettingsIn, token: str = Header("", alias="X-Pixi-Token"
             db.set_setting(conn, "app_lock", "1" if body.app_lock else "0")
         if body.pin is not None and body.pin.strip():
             db.set_setting(conn, "pin_hash", pin_digest(body.pin.strip()))
-    db.log_event("settings.save", {"keys": [k for k, v in body.model_dump().items() if v is not None and k != "xai_api_key"]})
+    db.log_event("settings.save", {"keys": [k for k, v in body.model_dump().items() if v is not None and k not in ("xai_api_key", "groq_api_key")]})
     return {"ok": True}
 
 
 @app.post("/api/settings/test")
 async def test_key(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
-    """Actually call xAI so 'loaded' and 'working' are not confused."""
+    """Check opencode CLI availability (Groq is not used)."""
     gated(token)
-    key, model, base = grok.credentials()
-    source = grok.key_source()
-    if not key:
-        return {"ok": False, "model": model, "source": "",
-                "error": "No key found. Save one here, or put XAI_API_KEY in pixi/.env."}
+    exe = shutil.which("opencode")
+    model = (db.get_setting("opencode_model", "") or getattr(config, "OPENCODE_MODEL", "") or "opencode default").strip()
+    if not exe:
+        return {"ok": False, "model": model, "source": "opencode", "error": "opencode CLI not found on PATH."}
     try:
-        async with httpx.AsyncClient(timeout=25) as client:
-            r = await client.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"})
-        if r.status_code >= 400:
-            detail = r.text[:400]
-            if r.status_code == 403:
-                detail = ("xAI accepted the key but the account has no credits/licenses. "
-                          "Buy credits at console.x.ai, then test again. " + detail)
-            return {"ok": False, "model": model, "source": source,
-                    "status": r.status_code, "error": detail}
-        return {"ok": True, "model": model, "source": source}
+        proc = await asyncio.to_thread(subprocess.run, [exe, "--version"], capture_output=True, timeout=15,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        out = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+        if proc.returncode == 0:
+            return {"ok": True, "model": model, "source": "opencode", "version": out or err}
+        return {"ok": False, "model": model, "source": "opencode", "error": err or out or f"exit {proc.returncode}"}
     except Exception as exc:
-        return {"ok": False, "model": model, "source": source, "error": str(exc)}
+        return {"ok": False, "model": model, "source": "opencode", "error": str(exc)}
+
+
+# --------------------------------------------------------------------------- #
+# google account (calendar / gmail)
+# --------------------------------------------------------------------------- #
+class GoogleConfigIn(BaseModel):
+    client_id: str | None = None
+    client_secret: str | None = None
+
+
+@app.get("/api/google/status")
+def google_status(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, **google.status()}
+
+
+@app.get("/api/google/setup/status")
+def google_setup_status(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    state_path = Path(config.ROOT) / "data" / "google_setup_state.json"
+    if not state_path.exists():
+        return {"ok": True, "status": "idle", "stage": "start", "message": "Not started.", "needs_user_action": False}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        return {"ok": True, **(data if isinstance(data, dict) else {})}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+@app.post("/api/google/setup/start")
+def google_setup_start(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    script = Path(config.ROOT) / "scripts" / "google_auto_setup.py"
+    if not script.exists():
+        raise HTTPException(404, "Setup script not found.")
+    py = Path(config.ROOT) / ".venv" / "Scripts" / "python.exe"
+    py = str(py if py.exists() else sys.executable)
+    # Launch in a visible terminal so user can confirm Google steps.
+    cmd = f"Set-Location -LiteralPath '{config.ROOT}'; & '{py}' 'scripts\\google_auto_setup.py'"
+    subprocess.Popen(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-NoExit", "-Command", cmd], cwd=str(config.ROOT))
+    return {"ok": True, "started": True}
+
+
+@app.post("/api/google/config")
+def google_config(body: GoogleConfigIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        if body.client_id is not None:
+            db.set_setting(conn, "google_client_id", body.client_id.strip())
+        if body.client_secret is not None:
+            db.set_setting(conn, "google_client_secret", body.client_secret.strip())
+    return {"ok": True, **google.status()}
+
+
+@app.get("/api/google/connect")
+def google_connect(token: str = Header("", alias="X-Pixi-Token")):
+    gated(token)
+    redirect_uri = f"http://{config.HOST}:{config.PORT}/api/google/callback"
+    try:
+        url = google.auth_url(redirect_uri)
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "url": url}
+
+
+@app.get("/api/google/callback")
+async def google_callback(code: str = "", error: str = ""):
+    redirect_uri = f"http://{config.HOST}:{config.PORT}/api/google/callback"
+    if error:
+        return HTMLResponse(f"<html><body style='font-family:sans-serif;padding:40px'><h2>Google connection failed</h2><p>{html.escape(error)}</p><p>You can close this window.</p></body></html>")
+    if not code:
+        return HTMLResponse("<html><body style='font-family:sans-serif;padding:40px'><h2>Missing code</h2><p>You can close this window.</p></body></html>")
+    try:
+        res = await google.exchange_code(code, redirect_uri)
+        email = html.escape(res.get('email') or 'Google account')
+        return HTMLResponse(f"<html><body style='font-family:sans-serif;padding:40px'><h2>Google connected</h2><p>{email} is now connected to PIXI.</p><p>You can close this window and return to PIXI.</p></body></html>")
+    except Exception as exc:
+        return HTMLResponse(f"<html><body style='font-family:sans-serif;padding:40px'><h2>Google connection failed</h2><pre>{html.escape(str(exc))}</pre><p>You can close this window.</p></body></html>")
+
+
+@app.post("/api/google/disconnect")
+def google_disconnect(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    google.disconnect()
+    return {"ok": True, **google.status()}
+
+
+@app.get("/api/google/events")
+async def google_events(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    try:
+        items = await google.list_upcoming_events(8)
+        return {"ok": True, "items": items}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "items": []}
+
+
+@app.get("/api/google/emails")
+async def google_emails(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    try:
+        items = await google.list_recent_emails(8)
+        return {"ok": True, "items": items}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "items": []}
 
 
 # --------------------------------------------------------------------------- #
