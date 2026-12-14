@@ -57,8 +57,18 @@ def crew_context(active_id: str) -> str:
     return "\n".join(lines)
 
 
+def _pronouns(gender: str) -> str:
+    g = (gender or "").strip().lower()
+    if g == "male":
+        return "he/him"
+    if g == "female":
+        return "she/her"
+    return "they/them"
+
+
 def system_prompt(p: dict[str, Any], user_name: str, mem: str,
-                  lang_override: str = "", mood_info: dict[str, Any] | None = None) -> str:
+                  lang_override: str = "", mood_info: dict[str, Any] | None = None,
+                  user_gender: str = "") -> str:
     now = time.strftime("%A, %d %B %Y, %H:%M")
     crew = crew_context(p.get("id") or "")
     chosen = (lang_override or p.get("language") or "auto").strip() or "auto"
@@ -79,11 +89,14 @@ def system_prompt(p: dict[str, Any], user_name: str, mem: str,
             "used: English to English, Roman Hindi/Urdu in Roman letters, native "
             "script only if they write native script. Keep spoken replies short and natural."
         )
+    pronouns = _pronouns(user_gender)
+    gender_note = (user_gender or "prefer_not_to_say").strip().lower()
     return f"""{p.get('system_prompt','')}
 
 You are running locally on the user's Windows PC as the PIXI desktop assistant.
 Current time: {now}.
-User's name: {user_name or 'unknown — ask once, naturally, if useful'}.
+User's name: {user_name or 'unknown - ask once, naturally, if useful'}.
+User's pronouns: {pronouns} (gender setting: {gender_note}). Use these pronouns when referring to the user.
 Preferred language setting: {lang}.
 
 ## Voice & language
@@ -130,8 +143,9 @@ async def respond(text: str, persona_id: str | None = None,
     p = persona(persona_id)
     persona_id = p["id"]
     user_name = db.get_setting("user_name", "")
+    user_gender = db.get_setting("user_gender", "")
     mem = memory.context(persona_id, text)
-    sys = system_prompt(p, user_name, mem, lang, mood_info)
+    sys = system_prompt(p, user_name, mem, lang, mood_info, user_gender)
 
     await _add("user", text, persona_id)
     hist = memory.history(persona_id, 14)
