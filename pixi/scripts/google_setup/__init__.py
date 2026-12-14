@@ -1,0 +1,1 @@
+# Google setup automation package.

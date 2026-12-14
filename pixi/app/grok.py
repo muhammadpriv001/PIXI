@@ -1,4 +1,4 @@
-"""Grok (xAI, OpenAI-compatible) client plus a small offline fallback."""
+"""LLM client (Groq by default, OpenAI-compatible) plus a small offline fallback."""
 from __future__ import annotations
 
 import os
@@ -6,7 +6,7 @@ from typing import Any
 
 import httpx
 
-from .config import XAI_BASE_URL, XAI_MODEL
+from .config import GROQ_BASE_URL, GROQ_MODEL
 from . import db
 
 
@@ -16,9 +16,24 @@ class NoKey(RuntimeError):
 
 def credentials() -> tuple[str, str, str]:
     keys = db.api_keys()
-    key = keys.get("xai") or os.environ.get("XAI_API_KEY", "").strip()
-    model = keys.get("xai_model") or os.environ.get("XAI_MODEL", XAI_MODEL)
-    base = os.environ.get("XAI_BASE_URL", XAI_BASE_URL).rstrip("/")
+    key = (
+        (keys.get("groq") or "").strip()
+        or (keys.get("xai") or "").strip()
+        or os.environ.get("GROQ_API_KEY", "").strip()
+        or os.environ.get("XAI_API_KEY", "").strip()
+    )
+    model = (
+        (keys.get("groq_model") or "").strip()
+        or (keys.get("xai_model") or "").strip()
+        or os.environ.get("GROQ_MODEL", "").strip()
+        or os.environ.get("XAI_MODEL", "").strip()
+        or GROQ_MODEL
+    )
+    base = (
+        os.environ.get("GROQ_BASE_URL", "").strip()
+        or os.environ.get("XAI_BASE_URL", "").strip()
+        or GROQ_BASE_URL
+    ).rstrip("/")
     return key, model, base
 
 
@@ -29,9 +44,9 @@ def has_key() -> bool:
 def key_source() -> str:
     """Where the active key comes from: 'settings', 'env', or ''."""
     keys = db.api_keys()
-    if (keys.get("xai") or "").strip():
+    if (keys.get("groq") or "").strip() or (keys.get("xai") or "").strip():
         return "settings"
-    if os.environ.get("XAI_API_KEY", "").strip():
+    if os.environ.get("GROQ_API_KEY", "").strip() or os.environ.get("XAI_API_KEY", "").strip():
         return "env"
     return ""
 
@@ -44,7 +59,7 @@ async def complete(
 ) -> dict[str, Any]:
     key, model, base = credentials()
     if not key:
-        raise NoKey("No xAI API key configured.")
+        raise NoKey("No API key configured.")
 
     payload: dict[str, Any] = {
         "model": model,
@@ -61,7 +76,7 @@ async def complete(
     async with httpx.AsyncClient(timeout=120) as client:
         r = await client.post(f"{base}/chat/completions", headers=headers, json=payload)
         if r.status_code >= 400:
-            raise RuntimeError(f"Grok API error {r.status_code}: {r.text[:500]}")
+            raise RuntimeError(f"LLM API error {r.status_code}: {r.text[:500]}")
         data = r.json()
 
     choice = (data.get("choices") or [{}])[0]
@@ -74,8 +89,12 @@ async def complete(
             "name": fn.get("name") or "",
             "arguments": fn.get("arguments") or "{}",
         })
+    content = msg.get("content") or ""
+    # Some models may place text in reasoning; prefer content, fallback to reasoning if empty.
+    if not content and msg.get("reasoning"):
+        content = msg.get("reasoning") or ""
     return {
-        "content": msg.get("content") or "",
+        "content": content,
         "tool_calls": calls,
         "finish_reason": choice.get("finish_reason"),
         "model": data.get("model") or model,

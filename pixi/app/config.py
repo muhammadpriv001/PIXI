@@ -61,9 +61,17 @@ VERSION = "0.1.0"
 PORT = int(os.environ.get("PIXI_PORT") or os.environ.get("AURA_PORT") or "8765")
 HOST = os.environ.get("PIXI_HOST") or os.environ.get("AURA_HOST") or "127.0.0.1"
 
-XAI_BASE_URL = os.environ.get("XAI_BASE_URL", "https://api.x.ai/v1").rstrip("/")
-XAI_MODEL = os.environ.get("XAI_MODEL", "grok-3-mini")
+# LLM provider (Groq by default; OpenAI-compatible). XAI_* env vars are accepted as fallbacks.
+GROQ_BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+
+XAI_BASE_URL = os.environ.get("XAI_BASE_URL", GROQ_BASE_URL).rstrip("/")
+XAI_MODEL = os.environ.get("XAI_MODEL", GROQ_MODEL)
 XAI_API_KEY = os.environ.get("XAI_API_KEY", "").strip()
+
+# Main brain: opencode CLI (Iceman/default model). Leave empty to use opencode's default.
+OPENCODE_MODEL = os.environ.get("OPENCODE_MODEL", "opencode/iceman-free").strip()
 
 TOKEN_TTL = int(os.environ.get("PIXI_TOKEN_TTL") or os.environ.get("AURA_TOKEN_TTL") or "3600")
 MAX_TOOL_STEPS = int(os.environ.get("PIXI_MAX_STEPS") or os.environ.get("AURA_MAX_STEPS") or "8")
