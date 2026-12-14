@@ -37,16 +37,23 @@
         <p class="ob-acronym">PIXI stands for <b>Personal Interactive eXpression Interpreter</b> - a companion that reads the moment, not just the command.</p>
         <div class="ob-grid two">
           <label class="field"><span>What should I call you?</span><input id="ob-name" placeholder="e.g. John Doe" autocomplete="given-name" /></label>
-          <label class="field"><span>Language</span>
-            <select id="ob-lang" class="lang-select">
-              <option value="auto">Auto " mirror me</option>
-              <option value="en">English</option>
-              <option value="hi">Hindi</option>
-              <option value="ur">Urdu</option>
-              <option value="roman">Roman Hindi / Urdu</option>
+          <label class="field"><span>Gender / pronouns</span>
+            <select id="ob-gender">
+              <option value="prefer_not_to_say">Prefer not to say (they/them)</option>
+              <option value="male">Male (he/him)</option>
+              <option value="female">Female (she/her)</option>
             </select>
           </label>
         </div>
+        <label class="field"><span>Language</span>
+          <select id="ob-lang" class="lang-select">
+            <option value="auto">Auto " mirror me</option>
+            <option value="en">English</option>
+            <option value="hi">Hindi</option>
+            <option value="ur">Urdu</option>
+            <option value="roman">Roman Hindi / Urdu</option>
+          </select>
+        </label>
         <p class="muted small">Voice identification is used only to ignore other people in the room. Typed commands always work.</p>
       </section>
 
@@ -461,6 +468,13 @@
       <section>
         <h3>You</h3>
         <label class="field"><span>Preferred name</span><input id="set-name" placeholder="What should PIXI call you?" /></label>
+        <label class="field"><span>Gender / pronouns</span>
+          <select id="set-gender">
+            <option value="prefer_not_to_say">Prefer not to say (they/them)</option>
+            <option value="male">Male (he/him)</option>
+            <option value="female">Female (she/her)</option>
+          </select>
+        </label>
         <div class="row">
           <label class="field grow"><span>xAI API key (Grok)</span><input id="set-key" type="password" placeholder="xai-  (leave blank to keep)" autocomplete="off" /></label>
           <button class="btn" id="set-key-test">Test</button>

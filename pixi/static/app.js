@@ -784,6 +784,7 @@ async function loadState() {
   S.voiceNames = (st.voices || []).map(v => v.name);
   S.voiceDir = st.voice_dir || S.voiceDir;
   S.userName = st.settings?.user_name || "";
+  S.userGender = st.settings?.user_gender || "prefer_not_to_say";
   S.userLanguage = st.settings?.user_language || "auto";
   if (!localStorage.getItem("pixi_lang") && st.settings?.user_language) S.lang = st.settings.user_language;
   syncLanguageSelects();
@@ -1355,6 +1356,7 @@ async function openSettings() {
     const st = await api("/api/state");
     const s = st.settings || {};
     $("#set-name").value = s.user_name || "";
+  $("#set-gender").value = s.user_gender || "prefer_not_to_say";
     $("#set-key").value = "";
     $("#set-key").placeholder = s.has_key
       ? (s.key_source === "env"
@@ -1392,6 +1394,7 @@ async function openSettings() {
 async function saveSettings() {
   const body = {
     user_name: $("#set-name").value.trim(),
+    user_gender: $("#set-gender").value || "prefer_not_to_say",
     xai_model: $("#set-model").value.trim(),
     voice_threshold: Number($("#voice-thresh").value),
     face_threshold: Number($("#face-thresh").value),
@@ -2259,6 +2262,7 @@ function showOnboarding() {
   S.obLastSpokenStep = 0;
   obClearFace();
   $("#ob-name").value = S.userName || "";
+  $("#ob-gender").value = S.userGender || "prefer_not_to_say";
   syncLanguageSelects();
   $("#ob-voice-path").textContent = `${S.voiceDir || "pixi\\Voice profile"}\\models\\`;
   $("#ob-app-lock").checked = !!S.appLock;
@@ -2326,8 +2330,11 @@ function obRenderStep() {
 function obRenderSummary() {
   const box = $("#ob-summary");
   if (!box) return;
+  const genderLabels = { male: "Male (he/him)", female: "Female (she/her)", prefer_not_to_say: "Prefer not to say (they/them)" };
+  const g = $("#ob-gender")?.value || "prefer_not_to_say";
   const rows = [
     ["You", $("#ob-name").value.trim() || "-"],
+    ["Pronouns", genderLabels[g] || genderLabels.prefer_not_to_say],
     ["Companion", $("#ob-persona-name").value.trim() || "Pixi"],
     ["Voice", S.ob.voiceReady ? "ready" : "not added"],
     ["Face photos", S.ob.faceShots.length ? `${S.ob.faceShots.length} captured` : (S.faceEnrolled ? "already enrolled" : "skipped")],
@@ -2676,6 +2683,7 @@ async function obFinish() {
   obHint("Saving your setup...");
   const body = {
     user_name: $("#ob-name").value.trim(),
+    user_gender: $("#ob-gender").value || "prefer_not_to_say",
     language: $("#ob-lang").value,
     persona_name: $("#ob-persona-name").value.trim(),
     persona_role: $("#ob-role").value.trim(),
@@ -2697,6 +2705,7 @@ async function obFinish() {
     localStorage.setItem("pixi_lang", body.language);
     S.lang = body.language;
     S.userName = body.user_name;
+    S.userGender = body.user_gender;
     S.userLanguage = body.language;
     S.appLock = !!res.app_lock;
     await enterApp(appLock ? "Setup saved. Privacy lock is on." : "Welcome to PIXI.");

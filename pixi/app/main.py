@@ -154,6 +154,7 @@ def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
         "active": active,
         "settings": {
             "user_name": s.get("user_name", ""),
+            "user_gender": s.get("user_gender", ""),
             "user_language": s.get("user_language", "auto"),
             "has_key": grok.has_key(),
             "key_source": grok.key_source(),
@@ -176,6 +177,7 @@ def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
 
 class OnboardingIn(BaseModel):
     user_name: str = ""
+    user_gender: str = ""
     language: str = "auto"
     persona_name: str = "Pixi"
     persona_role: str = "Personal companion"
@@ -232,6 +234,7 @@ def complete_onboarding(body: OnboardingIn, token: str = Header("", alias="X-Pix
                  body.persona_color or "#22d3ee", now, now),
             )
         db.set_setting(conn, "user_name", body.user_name.strip())
+        db.set_setting(conn, "user_gender", body.user_gender.strip() or "prefer_not_to_say")
         db.set_setting(conn, "user_language", body.language or "auto")
         db.set_setting(conn, "app_lock", "1" if body.app_lock else "0")
         db.set_setting(conn, "onboarded", "1")
@@ -1013,6 +1016,7 @@ async def decide_approval(approval_id: str, body: ApprovalIn,
 # --------------------------------------------------------------------------- #
 class SettingsIn(BaseModel):
     user_name: str | None = None
+    user_gender: str | None = None
     user_language: str | None = None
     xai_api_key: str | None = None
     xai_model: str | None = None
@@ -1029,6 +1033,8 @@ def save_settings(body: SettingsIn, token: str = Header("", alias="X-Pixi-Token"
     with db.connect() as conn:
         if body.user_name is not None:
             db.set_setting(conn, "user_name", body.user_name.strip())
+        if body.user_gender is not None:
+            db.set_setting(conn, "user_gender", body.user_gender.strip() or "prefer_not_to_say")
         if body.user_language is not None:
             db.set_setting(conn, "user_language", body.user_language.strip() or "auto")
         if body.xai_api_key is not None and body.xai_api_key.strip():
