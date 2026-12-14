@@ -6,7 +6,7 @@ import time
 from typing import Any
 
 from .config import MAX_TOOL_STEPS, SKILLSET
-from . import db, grok, memory, tools
+from . import db, grok, memory, mood, tools
 from .events import broadcast
 
 
@@ -32,9 +32,53 @@ def skillset_text() -> str:
         return ""
 
 
-def system_prompt(p: dict[str, Any], user_name: str, mem: str) -> str:
+REPLY_LANGUAGES = {
+    "en": "English",
+    "hi": "Hindi (Devanagari script)",
+    "ur": "Urdu (Urdu/Arabic script)",
+    "roman": "Roman Hindi/Urdu (Latin letters)",
+}
+
+
+def crew_context(active_id: str) -> str:
+    try:
+        with db.get_db() as conn:
+            rows = conn.execute("select id,name,role,tagline from personas order by rowid").fetchall()
+    except Exception:
+        return ""
+    if not rows:
+        return ""
+    lines = []
+    for r in rows:
+        mark = " (YOU / boss / active lead)" if r["id"] == active_id else ""
+        role = (r["role"] or "").strip()
+        tag = (r["tagline"] or "").strip()
+        lines.append(f"- {r['name']}{mark}: {role}{(' — ' + tag) if tag else ''}")
+    return "\n".join(lines)
+
+
+def system_prompt(p: dict[str, Any], user_name: str, mem: str,
+                  lang_override: str = "", mood_info: dict[str, Any] | None = None) -> str:
     now = time.strftime("%A, %d %B %Y, %H:%M")
-    lang = p.get("language") or "auto"
+    crew = crew_context(p.get("id") or "")
+    chosen = (lang_override or p.get("language") or "auto").strip() or "auto"
+    forced = REPLY_LANGUAGES.get(chosen)
+    if forced:
+        lang_rule = (
+            f"The user explicitly chose {forced} as the assistant's language. "
+            f"Always reply in {forced}, regardless of the language or script the user "
+            "writes in. Keep spoken replies short and natural."
+        )
+        lang = chosen
+    else:
+        lang = "auto (mirror the user's language)"
+        lang_rule = (
+            "The user may speak English, Hindi, Urdu, or Roman Hindi/Urdu (e.g. "
+            '"mujhe chrome kholo", "kya haal hai", "mera folder kahan hai"). '
+            "Understand all of them. Reply in the language and script the user just "
+            "used: English to English, Roman Hindi/Urdu in Roman letters, native "
+            "script only if they write native script. Keep spoken replies short and natural."
+        )
     return f"""{p.get('system_prompt','')}
 
 You are running locally on the user's Windows PC as the PIXI desktop assistant.
@@ -43,10 +87,15 @@ User's name: {user_name or 'unknown — ask once, naturally, if useful'}.
 Preferred language setting: {lang}.
 
 ## Voice & language
-The user may speak English, Hindi, Urdu, or Roman Hindi/Urdu (e.g. "mujhe chrome kholo",
-"kya haal hai", "mera folder kahan hai"). Understand all of them. Reply in the language
-and script the user just used: English to English, Roman Hindi/Urdu in Roman letters,
-native script only if they write native script. Keep spoken replies short and natural.
+{lang_rule}
+{mood.prompt_block(mood_info)}
+
+## Crew (you are the active lead)
+The user chose you as the first/active character. You are the boss/lead for this session.
+Crew members:
+{crew or "- (no other crew loaded)"}
+
+If the user asks for something that clearly belongs to another crew member's role, you should take charge: answer briefly, then direct/delegate by naming that crew member and telling them what to do (e.g. "Nova, take this design draft..." / "Kai, check the system..."). Do not pretend to be them. You can still handle anything yourself when appropriate.
 
 ## How you behave
 - You are a companion with continuity, not a command line. Use what you remember.
@@ -76,12 +125,13 @@ async def _add(role: str, text: str, persona_id: str) -> None:
 
 
 async def respond(text: str, persona_id: str | None = None,
-                  lang: str = "auto", allow_tools: bool = True) -> dict[str, Any]:
+                  lang: str = "auto", allow_tools: bool = True,
+                  mood_info: dict[str, Any] | None = None) -> dict[str, Any]:
     p = persona(persona_id)
     persona_id = p["id"]
     user_name = db.get_setting("user_name", "")
     mem = memory.context(persona_id, text)
-    sys = system_prompt(p, user_name, mem)
+    sys = system_prompt(p, user_name, mem, lang, mood_info)
 
     await _add("user", text, persona_id)
     hist = memory.history(persona_id, 14)
