@@ -9,12 +9,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import os
 import platform
 import random
 import re
 import shutil
 import time
+
+log = logging.getLogger("pixi.main")
 from pathlib import Path
 from typing import Any, Dict
 
@@ -25,7 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -105,7 +108,7 @@ def gated(tok: str | None) -> None:
 @app.on_event("startup")
 def _startup() -> None:
     db.init()
-    # Load aura/.env. Real environment variables win, but an empty/blank one
+    # Load pixi/.env. Real environment variables win, but an empty/blank one
     # (a common `set XAI_API_KEY=` accident) is treated as unset so the file
     # still supplies the key.
     try:
@@ -754,6 +757,7 @@ class ChatIn(BaseModel):
     persona_id: str | None = None
     lang: str = "auto"
     allow_tools: bool = True
+    voice_mood: dict[str, Any] | None = None
 
 
 @app.post("/api/chat")
@@ -761,8 +765,25 @@ async def chat(body: ChatIn, token: str = Header("", alias="X-Pixi-Token")) -> d
     gated(token)
     if not body.text.strip():
         raise HTTPException(400, "Empty message.")
-    result = await agent.respond(body.text.strip(), body.persona_id, body.lang, body.allow_tools)
-    return {"ok": True, **result}
+    text_mood = mood.analyze_text(body.text)
+    voice_mood = body.voice_mood or mood.get_last_voice()
+    current = mood.fuse(text_mood, voice_mood)
+    result = await agent.respond(body.text.strip(), body.persona_id, body.lang,
+                                 body.allow_tools, current)
+    mood.set_last(current)
+    return {"ok": True, "mood": current, **result}
+
+
+class MoodIn(BaseModel):
+    text: str = ""
+
+
+@app.post("/api/mood")
+async def analyze_mood(body: MoodIn) -> dict[str, Any]:
+    """Local text mood check - useful for UI and for debugging the detector."""
+    text_mood = mood.analyze_text(body.text)
+    current = mood.fuse(text_mood, mood.get_last_voice())
+    return {"ok": True, "mood": current}
 
 
 class VoiceChatIn(BaseModel):
@@ -784,11 +805,129 @@ async def chat_voice(
     without passing the voiceprint gate.
     """
     raw = await audio.read()
-    check = await __import__("asyncio").to_thread(voice.verify, raw)
+    import asyncio
+
+    check = await asyncio.to_thread(voice.verify, raw)
     if not check.get("ok"):
         return {"ok": False, "reason": "not_recognised", "speaker": None,
                 "scores": check.get("scores", [])}
-    return {"ok": True, "speaker": check.get("speaker"), "score": check.get("score")}
+    tone = await asyncio.to_thread(mood.analyze_audio, raw)
+    mood.set_last_voice(tone)
+    text_mood = mood.fuse({}, tone)
+    return {"ok": True, "speaker": check.get("speaker"), "score": check.get("score"),
+            "mood": text_mood, "voice_tone": tone}
+
+
+# --------------------------------------------------------------------------- #
+# neural character voices (Edge TTS; falls back to browser TTS in the UI)
+# --------------------------------------------------------------------------- #
+TTS_PROFILES: dict[str, dict[str, Any]] = {
+    "pixi": {"rate": "+2%", "pitch": "+3Hz", "voices": {
+        "en": "en-GB-SoniaNeural", "hi": "hi-IN-SwaraNeural",
+        "ur": "ur-PK-UzmaNeural", "roman": "en-IN-NeerjaNeural"}},
+    # Atlas: crisp, brisk British voice (not slow/lazy).
+    "atlas": {"rate": "+10%", "pitch": "-2Hz", "voices": {
+        "en": "en-GB-ThomasNeural", "hi": "hi-IN-MadhurNeural",
+        "ur": "ur-PK-AsadNeural", "roman": "en-IN-PrabhatNeural"}},
+    "nova": {"rate": "+11%", "pitch": "+9Hz", "voices": {
+        "en": "en-US-AvaNeural", "hi": "hi-IN-SwaraNeural",
+        "ur": "ur-PK-UzmaNeural", "roman": "en-IN-NeerjaNeural"}},
+    "kai": {"rate": "+0%", "pitch": "-2Hz", "voices": {
+        "en": "en-US-ChristopherNeural", "hi": "hi-IN-MadhurNeural",
+        "ur": "ur-PK-AsadNeural", "roman": "en-IN-PrabhatNeural"}},
+    "mira": {"rate": "-7%", "pitch": "+2Hz", "voices": {
+        "en": "en-US-MichelleNeural", "hi": "hi-IN-SwaraNeural",
+        "ur": "ur-PK-UzmaNeural", "roman": "en-IN-NeerjaNeural"}},
+}
+TTS_PROFILES["ember"] = TTS_PROFILES["nova"]
+TTS_PROFILES["sage"] = TTS_PROFILES["kai"]
+
+
+def _speech_text(text: str) -> str:
+    """Normalize names/terms for clearer TTS pronunciation without changing UI text."""
+    if not text:
+        return text
+    # PIXI = "Pik-si" (not P-I-X-I). Mira = "Mee-ra".
+    text = re.sub(r"\bP\.?I\.?X\.?I\.?\b", "Piksee", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bMira\b", "Meera", text)
+    return text
+
+
+class TTSIn(BaseModel):
+    text: str
+    voice_id: str = "pixi"
+    lang: str = "auto"
+
+
+@app.post("/api/tts")
+async def tts(body: TTSIn) -> FileResponse:
+    """Render one short reply with a character voice, cached on disk.
+
+    Fast path: Edge neural TTS. Optional Fish Audio only when a key is set.
+    """
+    text = _speech_text((body.text or "").strip())
+    if not text:
+        raise HTTPException(400, "Empty text.")
+    text = text[:900]
+    lang = body.lang if body.lang in ("en", "hi", "ur", "roman") else "en"
+    key = (body.voice_id or "pixi").strip().lower()
+    prof = TTS_PROFILES.get(key) or TTS_PROFILES["pixi"]
+    voice = prof["voices"].get(lang) or prof["voices"]["en"]
+
+
+
+    # Optional Fish Audio voice clone. Requires user's own API key.
+    fish_ref = prof.get("fish_reference_id") if prof.get("provider") == "fish" else None
+    fish_key = (os.environ.get("FISH_API_KEY") or db.get_setting("fish_api_key", "")).strip()
+    use_fish = bool(fish_ref and fish_key and lang == "en")
+
+    cache_id = f"fish|{fish_ref}|{prof.get('fish_model','s1')}|{text}" if use_fish else f"{voice}|{prof['rate']}|{prof['pitch']}|{text}"
+    digest = hashlib.sha1(cache_id.encode("utf-8")).hexdigest()
+    out = config.TTS_CACHE / f"{digest}.mp3"
+    if not out.exists():
+        if use_fish:
+            try:
+                async with httpx.AsyncClient(timeout=20.0) as client:
+                    resp = await client.post(
+                        "https://api.fish.audio/v1/tts",
+                        headers={
+                            "Authorization": f"Bearer {fish_key}",
+                            "Content-Type": "application/json",
+                            "model": str(prof.get("fish_model", "s1")),
+                        },
+                        json={
+                            "text": text,
+                            "reference_id": fish_ref,
+                            "format": "mp3",
+                            "mp3_bitrate": 128,
+                            "normalize": True,
+                            "latency": "balanced",
+                        },
+                    )
+                    if resp.status_code >= 400:
+                        raise RuntimeError(f"Fish Audio {resp.status_code}: {resp.text[:200]}")
+                    out.write_bytes(resp.content)
+            except Exception:
+                # Fall back to Edge TTS so Atlas still speaks.
+                use_fish = False
+                voice = prof["voices"].get(lang) or prof["voices"]["en"]
+                digest = hashlib.sha1(f"{voice}|{prof['rate']}|{prof['pitch']}|{text}".encode("utf-8")).hexdigest()
+                out = config.TTS_CACHE / f"{digest}.mp3"
+        if not out.exists():
+            try:
+                import edge_tts
+            except Exception as exc:  # pragma: no cover
+                raise HTTPException(503, f"Neural voices unavailable: {exc}") from exc
+            try:
+                comm = edge_tts.Communicate(text, voice, rate=prof["rate"], pitch=prof["pitch"])
+                await __import__("asyncio").wait_for(comm.save(str(out)), timeout=18)
+            except Exception as exc:
+                try:
+                    out.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise HTTPException(502, f"Cloud voice failed: {exc}") from exc
+    return FileResponse(out, media_type="audio/mpeg", filename="reply.mp3")
 
 
 # --------------------------------------------------------------------------- #
@@ -874,6 +1013,7 @@ async def decide_approval(approval_id: str, body: ApprovalIn,
 # --------------------------------------------------------------------------- #
 class SettingsIn(BaseModel):
     user_name: str | None = None
+    user_language: str | None = None
     xai_api_key: str | None = None
     xai_model: str | None = None
     voice_threshold: float | None = None
@@ -889,6 +1029,8 @@ def save_settings(body: SettingsIn, token: str = Header("", alias="X-Pixi-Token"
     with db.connect() as conn:
         if body.user_name is not None:
             db.set_setting(conn, "user_name", body.user_name.strip())
+        if body.user_language is not None:
+            db.set_setting(conn, "user_language", body.user_language.strip() or "auto")
         if body.xai_api_key is not None and body.xai_api_key.strip():
             db.set_setting(conn, "xai_api_key", body.xai_api_key.strip())
         if body.xai_model is not None:
@@ -915,7 +1057,7 @@ async def test_key(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, A
     source = grok.key_source()
     if not key:
         return {"ok": False, "model": model, "source": "",
-                "error": "No key found. Save one here, or put XAI_API_KEY in aura/.env."}
+                "error": "No key found. Save one here, or put XAI_API_KEY in pixi/.env."}
     try:
         async with httpx.AsyncClient(timeout=25) as client:
             r = await client.get(f"{base}/models", headers={"Authorization": f"Bearer {key}"})

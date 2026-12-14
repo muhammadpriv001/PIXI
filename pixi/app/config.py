@@ -13,6 +13,7 @@ DATA = ROOT / "data"
 UPLOADS = DATA / "uploads"
 SCREENSHOTS = DATA / "screenshots"
 CHARACTERS = DATA / "characters"
+TTS_CACHE = DATA / "tts"
 AVATARS = ROOT / "avatars"
 MODELS = ROOT / "models"
 VOICE_DIR = ROOT / "Voice profile"
@@ -20,7 +21,7 @@ STATIC = ROOT / "static"
 PERSONAS_DIR = ROOT / "personas"
 SKILLSET = ROOT / "skillset.md"
 
-for _p in (DATA, UPLOADS, SCREENSHOTS, MODELS, VOICE_DIR, PERSONAS_DIR, CHARACTERS, AVATARS):
+for _p in (DATA, UPLOADS, SCREENSHOTS, MODELS, VOICE_DIR, PERSONAS_DIR, CHARACTERS, AVATARS, TTS_CACHE):
     _p.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = DATA / "pixi.db"

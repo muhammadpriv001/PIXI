@@ -6,10 +6,10 @@ machine — open apps, run PowerShell, read and write files, take screenshots,
 send keys, and delegate bigger jobs to your local `opencode` agent.
 
 Everything private stays local: the SQLite database, voiceprints, face templates
-and screenshots live in `aura/data` and `aura/Voice profile`, all git-ignored.
+and screenshots live in `pixi/data` and `pixi/Voice profile`, all git-ignored.
 
 ```
-aura/
+pixi/
   app/            FastAPI backend
   static/         single-page UI (no build step)
   Voice profile/  your speaker package (git-ignored contents)
@@ -43,11 +43,11 @@ type always works.
    - **Character** — pick Pixi / Atlas / Nova or write your own name, role,
      tagline, personality prompt and accent colour.
    - **Face** — optional: capture up to three angles with the webcam. Photos are
-     saved to `aura/data/uploads/face/` and enrolled immediately when the ONNX
+     saved to `pixi/data/uploads/face/` and enrolled immediately when the ONNX
      models are present, otherwise they wait for a later enrollment.
    - **Voice** — optional: record 3 samples, or build a package on
      <https://ai-speaker-identification.vercel.app/>, extract it, and paste the
-     `models` folder into `aura/Voice profile/` (it must contain
+     `models` folder into `pixi/Voice profile/` (it must contain
      `<name>.gmm`, `ubm.gmm`, `model_meta.json`). The wizard shows the exact
      path and can open the folder or copy the path for you.
    - **Ready** — summary plus an optional **privacy lock** and fallback PIN.
@@ -108,7 +108,7 @@ pill and event log.
 ## AI engine
 
 PIXI talks to xAI's OpenAI-compatible endpoint (Grok). Set `XAI_API_KEY` in
-`aura/.env` (copy `.env.example`) or paste a key in **Settings**. Default model
+`pixi/.env` (copy `.env.example`) or paste a key in **Settings**. Default model
 is `grok-3-mini`; override with `XAI_MODEL` or the Settings field.
 
 Without a key PIXI still runs: a deterministic offline handler covers open/run/

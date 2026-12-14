@@ -1,36 +1,44 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>PIXI " your companion inside the PC</title>
-<link rel="stylesheet" href="/static/style.css?v=2.0" />
+<title>PIXI - Personal Interactive eXpression Interpreter</title>
+<link rel="stylesheet" href="/static/style.css?v=3.4" />
 </head>
 <body>
 
 <!-- ========================= ONBOARDING ========================= -->
 <div id="onboard" class="onboard hidden">
+  <div class="ob-crew" id="ob-pets" aria-hidden="true"></div>
   <div class="onboard-card">
     <header class="onboard-head">
       <div class="onboard-brand">
-        <div class="brand-mark">P</div>
-        <div><b>PIXI</b><span>First-time setup</span></div>
+        <div class="brand-mark has-img-wrap" id="ob-brand"><img class="avatar-img" id="ob-brand-img" src="/api/characters/pixi/images/face.webp" alt="Pixi" /></div>
+        <div><b id="ob-brand-name">PIXI</b><span title="Personal Interactive eXpression Interpreter">Personal Interactive eXpression Interpreter</span></div>
       </div>
-      <div class="onboard-progress" id="ob-progress">
-        <i class="active"></i><i></i><i></i><i></i><i></i>
+      <div class="onboard-head-tools">
+        <label class="lang-chip" title="PIXI speaks this language">
+          <span>Language</span>
+          <select class="lang-select" id="lang-onboard"></select>
+        </label>
+        <div class="onboard-progress" id="ob-progress">
+          <i class="active"></i><i></i><i></i><i></i><i></i>
+        </div>
       </div>
     </header>
 
     <div class="onboard-body">
       <!-- STEP 1 -->
       <section class="ob-step active" data-step="1">
-        <p class="ob-kicker">01  /  You</p>
+        <p class="ob-kicker">PIXI  /  Personal Interactive eXpression Interpreter</p>
         <h1>Let's set up your companion</h1>
         <p class="ob-lede">A few quick questions, then PIXI is yours. Everything stays on this PC.</p>
+        <p class="ob-acronym">PIXI stands for <b>Personal Interactive eXpression Interpreter</b> - a companion that reads the moment, not just the command.</p>
         <div class="ob-grid two">
-          <label class="field"><span>What should I call you?</span><input id="ob-name" placeholder="e.g. Muhammad" autocomplete="given-name" /></label>
+          <label class="field"><span>What should I call you?</span><input id="ob-name" placeholder="e.g. John Doe" autocomplete="given-name" /></label>
           <label class="field"><span>Language</span>
-            <select id="ob-lang">
+            <select id="ob-lang" class="lang-select">
               <option value="auto">Auto " mirror me</option>
               <option value="en">English</option>
               <option value="hi">Hindi</option>
@@ -47,18 +55,37 @@
         <p class="ob-kicker">02  /  Character</p>
         <h1>Who should I be?</h1>
         <p class="ob-lede">Pick a starting personality, then tune the details. You can make more characters later.</p>
+        <div class="ob-hero" id="ob-hero">
+          <div class="ob-hero-portrait">
+            <img id="ob-portrait-img" src="/api/characters/pixi/images/face.webp" alt="Character preview" />
+            <span class="ob-speaking" id="ob-speaking" aria-hidden="true"><i></i><i></i><i></i></span>
+          </div>
+          <div class="ob-hero-copy">
+            <b id="ob-portrait-name">Pixi</b>
+            <span id="ob-portrait-role">Personal companion</span>
+            <p id="ob-portrait-line">Warm, sharp, always a step ahead.</p>
+          </div>
+        </div>
         <div class="ob-presets" id="ob-presets">
           <button class="ob-preset active" data-preset="pixi" type="button">
-            <span class="ob-avatar has-img" style="--c:#22d3ee"><img class="avatar-img" src="/static/avatars/pixi-face.webp" alt="Pixi" /></span>
+            <span class="ob-avatar has-img" style="--c:#22d3ee"><img class="avatar-img" src="/api/characters/pixi/images/face.webp" alt="Pixi" /></span>
             <b>Pixi</b><small>Warm, sharp, Friday-like spark</small>
           </button>
           <button class="ob-preset" data-preset="atlas" type="button">
-            <span class="ob-avatar has-img" style="--c:#34d399"><img class="avatar-img" src="/static/avatars/atlas-face.webp" alt="Atlas" /></span>
+            <span class="ob-avatar has-img" style="--c:#34d399"><img class="avatar-img" src="/api/characters/atlas/images/face.webp" alt="Atlas" /></span>
             <b>Atlas</b><small>Calm, British, JARVIS-like control</small>
           </button>
           <button class="ob-preset" data-preset="nova" type="button">
-            <span class="ob-avatar has-img" style="--c:#fbbf24"><img class="avatar-img" src="/static/avatars/nova-face.webp" alt="Nova" /></span>
+            <span class="ob-avatar has-img" style="--c:#fbbf24"><img class="avatar-img" src="/api/characters/nova/images/face.webp" alt="Nova" /></span>
             <b>Nova</b><small>Bright, fast, creative energy</small>
+          </button>
+          <button class="ob-preset" data-preset="kai" type="button">
+            <span class="ob-avatar has-img" style="--c:#fbbf24"><img class="avatar-img" src="/api/characters/kai/images/face.webp" alt="Kai" /></span>
+            <b>Kai</b><small>Dry wit, sharp technical focus</small>
+          </button>
+          <button class="ob-preset" data-preset="mira" type="button">
+            <span class="ob-avatar has-img" style="--c:#f4a8c8"><img class="avatar-img" src="/api/characters/mira/images/face.webp" alt="Mira" /></span>
+            <b>Mira</b><small>Calm, caring, steady presence</small>
           </button>
         </div>
         <div class="ob-grid two">
@@ -82,7 +109,7 @@
       <section class="ob-step" data-step="3">
         <p class="ob-kicker">03  /  Face</p>
         <h1>A face to remember</h1>
-        <p class="ob-lede">Optional. Capture three angles now and PIXI can enroll face recognition later. Photos stay in <code>aura/data/uploads/face</code>.</p>
+        <p class="ob-lede">Optional. Capture three angles now and PIXI can enroll face recognition later. Photos stay in <code>pixi/data/uploads/face</code>.</p>
         <div class="ob-camera">
           <video id="ob-camera" autoplay playsinline muted></video>
           <div class="ob-camera-overlay"><span></span></div>
@@ -118,7 +145,7 @@
             <li>Open <a href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">ai-speaker-identification.vercel.app</a> and enroll your voice.</li>
             <li>Download / export the speaker package (ZIP) and extract it.</li>
             <li>Inside the extracted folder, open <code>models</code> " it must contain <code>your-name.gmm</code>, <code>ubm.gmm</code> and <code>model_meta.json</code>.</li>
-            <li>Paste that whole <code>models</code> folder into the path below, so the files sit at <code id="ob-voice-path">aura\Voice profile\models\</code>.</li>
+            <li>Paste that whole <code>models</code> folder into the path below, so the files sit at <code id="ob-voice-path">pixi\Voice profile\models\</code>.</li>
             <li>Click <b>Import package</b>.</li>
           </ol>
           <div class="row">
@@ -153,8 +180,8 @@
 <div id="lock" class="lock">
   <div class="lock-bg" aria-hidden="true"><i></i><i></i><i></i></div>
   <div class="lock-card">
-    <div class="orb small" id="lock-orb"><span class="orb-core"><b>P</b></span></div>
-    <h1>PIXI</h1>
+    <div class="orb small" id="lock-orb"><span class="orb-core"><b id="lock-letter">P</b></span></div>
+    <h1 id="lock-name">PIXI</h1>
     <p class="muted" id="lock-sub">A companion that lives inside your PC.</p>
 
     <div id="setup-panel" class="hidden">
@@ -170,7 +197,7 @@
         <button class="btn ghost" id="setup-import">Import Voice profile folder</button>
       </div>
       <div class="enroll-box">
-        <label class="field"><span>Your name</span><input id="setup-name" placeholder="e.g. Muhammad" /></label>
+        <label class="field"><span>Your name</span><input id="setup-name" placeholder="e.g. John Doe" /></label>
         <div class="row">
           <button class="btn primary" id="setup-record"><span class="dot"></span>Record sample <b id="setup-count">0/3</b></button>
           <button class="btn" id="setup-save" disabled>Create voiceprint</button>
@@ -178,7 +205,7 @@
         <p class="muted small" id="setup-hint">Hold the button and say a full sentence. Three samples give the best accuracy.</p>
         <button class="btn ghost tiny" id="clear-conv">Clear conversation</button>
       </div>
-      <p class="muted small">The voice package lives in <code>aura/Voice profile/</code> and is never committed to git.</p>
+      <p class="muted small">The voice package lives in <code>pixi/Voice profile/</code> and is never committed to git.</p>
     </div>
 
     <div id="unlock-panel" class="hidden">
@@ -200,7 +227,9 @@
       <p class="muted small" id="unlock-voices"></p>
     </div>
   </div>
-  <div class="lock-foot">100% local voiceprint  /  no cloud identity  /  <a href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">voice setup</a></div>
+  <div class="lock-foot">100% local voiceprint  /  no cloud identity  /  <a href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">voice setup</a>
+    <label class="lang-chip lock-lang"><span>Language</span><select class="lang-select" id="lang-lock"></select></label>
+  </div>
 </div>
 
 <!-- ============================= APP ============================= -->
@@ -209,7 +238,7 @@
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark has-img-wrap" id="brand-avatar"><span id="brand">P</span></div>
-      <div class="brand-text"><b>PIXI</b><span>Personal AI bridge</span></div>
+      <div class="brand-text"><b id="brand-name">PIXI</b><span id="brand-role">Personal AI bridge</span></div>
     </div>
 
     <div class="topbar-center">
@@ -219,6 +248,13 @@
     </div>
 
     <div class="topbar-actions">
+      <label class="lang-chip topbar-lang" title="PIXI speaks this language">
+        <span>Language</span>
+        <select class="lang-select" id="lang-top"></select>
+      </label>
+      <span class="mood-chip hidden" id="mood-chip" title="Detected from your words and voice">
+        <i></i><span>Mood</span><b id="mood-label">calm</b>
+      </span>
       <button class="chip-btn" id="mode-toggle" title="Switch between the new bridge and classic chat">New mode</button>
       <button class="chip-btn" id="float-toggle" title="Compact floating mode">Floating</button>
       <button class="chip-btn" id="awareness-toggle" title="Ambient awareness" aria-pressed="false">Awareness</button>
@@ -362,7 +398,7 @@
           <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12Z"/></svg>
         </button>
         <textarea id="text" rows="1" placeholder="Type to PIXI" title="Enter to send  /  Shift+Enter for a new line"></textarea>
-        <select id="lang" title="Language">
+        <select id="lang" class="lang-select" title="Language">
           <option value="auto">Auto</option>
           <option value="en">EN</option>
           <option value="hi"></option>
@@ -430,7 +466,7 @@
           <button class="btn" id="set-key-test">Test</button>
         </div>
         <label class="field"><span>Model</span><input id="set-model" placeholder="grok-3-mini" /></label>
-        <p class="muted small">Without a key PIXI still handles simple PC commands offline. Add a key for real reasoning. Saved keys live in the local database; <code>XAI_API_KEY</code> in <code>aura/.env</code> is used as a fallback.</p>
+        <p class="muted small">Without a key PIXI still handles simple PC commands offline. Add a key for real reasoning. Saved keys live in the local database; <code>XAI_API_KEY</code> in <code>pixi/.env</code> is used as a fallback.</p>
       </section>
 
       <section>
@@ -446,6 +482,13 @@
         </div>
         <label class="field"><span>Voice threshold <b id="voice-thresh-label">2.5</b></span><input id="voice-thresh" type="range" min="-5" max="25" step="0.1" /></label>
         <p class="muted small">Higher = stricter. Genuine speech usually scores 3"8, other voices below 2.</p>
+      </section>
+
+      <section>
+        <h3>Character voices &amp; mood</h3>
+        <label class="check"><input id="set-neural-tts" type="checkbox" checked /> High-quality neural character voices <em>(uses the internet)</em></label>
+        <p class="muted small">Each character gets a distinct Edge neural voice, with natural Hindi and Urdu. If the cloud voice fails, PIXI falls back to your browser's installed voices.</p>
+        <div class="mood-readout" id="mood-readout">Mood analysis is idle. It reads the tone of your words and the prosody of spoken commands locally.</div>
       </section>
 
       <section>
@@ -599,9 +642,32 @@
   </div>
 </div>
 
+<div class="modal hidden" id="voice-modal">
+  <div class="modal-card voice-record-card">
+    <header><h2>Voiceprint samples</h2><button class="icon-btn close" id="voice-modal-close" aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
+    <div class="modal-body">
+      <p class="muted small">Read each sentence out loud, exactly as written, in your normal voice. Three samples take about 20 seconds and stay on this PC.</p>
+      <div class="voice-rec-step"><span id="voice-rec-count">Sample 1 of 3</span><i id="voice-rec-dots"><b></b><b></b><b></b></i></div>
+      <blockquote class="voice-sentence" id="voice-sentence">Ready when you are.</blockquote>
+      <div class="voice-meter"><i id="voice-meter-fill"></i></div>
+      <p class="voice-rec-status" id="voice-rec-status">Press start, then read the sentence in a natural voice.</p>
+      <div class="row">
+        <button class="btn ghost" id="voice-hear" type="button">Hear it</button>
+        <button class="btn primary" id="voice-start" type="button">Start recording</button>
+        <button class="btn ghost" id="voice-cancel" type="button">Cancel</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
-<script src="/static/app.js?v=2.0"></script>
+<script src="/static/app.js?v=3.4"></script>
 </body>
 </html>
+
+
+
+
+
 

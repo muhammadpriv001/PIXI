@@ -11,5 +11,5 @@ Voice profile/
     ubm.gmm
 ```
 
-PIXI scans this folder — and its own `aura/Voice profile/` — automatically on
+PIXI scans this folder — and its own `pixi/Voice profile/` — automatically on
 start. You can also use **Import “Voice profile” folder** on the lock screen.

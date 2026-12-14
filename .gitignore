@@ -1,19 +1,19 @@
-# AURA local runtime
-aura/.venv/
-aura/venv/
-aura/data/
-aura/models/
-aura/backups/
-aura/.env
-aura/__pycache__/
-aura/**/__pycache__/
-aura/**/*.pyc
-aura/data/screenshots/
-aura/*.log
+# PIXI local runtime
+pixi/.venv/
+pixi/venv/
+pixi/data/
+pixi/models/
+pixi/backups/
+pixi/.env
+pixi/__pycache__/
+pixi/**/__pycache__/
+pixi/**/*.pyc
+pixi/data/screenshots/
+pixi/*.log
 
 # Voice packages are private: keep the folder, never the contents
-aura/Voice profile/*
-!aura/Voice profile/.gitkeep
+pixi/Voice profile/*
+!pixi/Voice profile/.gitkeep
 
 # OS noise
 Thumbs.db

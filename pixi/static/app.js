@@ -1,4 +1,4 @@
-/* PIXI - holographic desktop companion front end */
+﻿/* PIXI - holographic desktop companion front end */
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -9,6 +9,10 @@ const S = {
   personas: [],
   editing: null,
   tts: localStorage.getItem("pixi_tts") !== "0",
+  neuralTts: localStorage.getItem("pixi_neural_tts") !== "0",
+  ttsAudio: null,
+  ttsToken: 0,
+  mood: null,
   lang: localStorage.getItem("pixi_lang") || "auto",
   needsSetup: true,
   faceEnrolled: false,
@@ -30,13 +34,14 @@ const S = {
   hubDragging: null,
   ob: { step: 1, faceShots: [], faceUploaded: false, voiceReady: false, busy: false },
   avatars: [],
-  selectedAvatar: "/static/avatars/pixi.webp",
+  selectedAvatar: "/api/characters/pixi/images/avatar.webp",
 };
 
 const VOICE_CATALOG = [
   { id: "pixi",  label: "Pixi - female, warm (Friday-like)",   gender: "female", hint: ["zira","aria","jenny","samantha","victoria","google uk english female","female"], rate: 1.02, pitch: 1.12, volume: 1 },
-  { id: "atlas", label: "Atlas - male, British (JARVIS-like)",  gender: "male",   hint: ["george","ryan","daniel","google uk english male","brian","guy","english united kingdom","male"], rate: 0.96, pitch: 0.88, volume: 1 },
-  { id: "nova",  label: "Nova - female, bright",               gender: "female", hint: ["ava","sara","libby","hazel","emma","google us english","female"], rate: 1.08, pitch: 1.18, volume: 1 },
+  { id: "atlas", label: "Atlas - British, sharp (JARVIS-style)", gender: "male", locale: "en-GB", hint: ["thomas","ryan","george","daniel","google uk english male","english united kingdom"], rate: 1.08, pitch: 0.92, volume: 1 },
+  { id: "nova",  label: "Nova - female, bright",               gender: "female", locale: "en-US", hint: ["ava","sara","libby","hazel","emma","google us english","female"], rate: 1.08, pitch: 1.18, volume: 1 },
+  { id: "kai",   label: "Kai - male, calm American",            gender: "male",   locale: "en-US", hint: ["andrew","christopher","guy","eric","roger","davis","google us english male","male"], rate: 0.98, pitch: 0.86, volume: 1 },
   { id: "mira",  label: "Mira - female, calm",                 gender: "female", hint: ["sonia","natasha","susan","linda","serena","female"], rate: 0.96, pitch: 1.04, volume: 0.98 },
   { id: "ember", label: "Ember - female, bold",                gender: "female", hint: ["michelle","jenny","aria","female"], rate: 1.04, pitch: 1.08, volume: 1 },
   { id: "sage",  label: "Sage - neutral, steady",              gender: "neutral",hint: ["alex","davis","mark","guy","male"], rate: 0.98, pitch: 0.96, volume: 1 },
@@ -44,26 +49,37 @@ const VOICE_CATALOG = [
 
 function voiceProfileFor(persona) {
   const id = (persona?.voice_id || persona?.id || "pixi").toLowerCase();
-  return VOICE_CATALOG.find(v => v.id === id) || VOICE_CATALOG.find(v => id.includes("atlas") ? v.id==="atlas" : id.includes("nova") ? v.id==="nova" : id.includes("mira") ? v.id==="mira" : false) || VOICE_CATALOG[0];
+  return VOICE_CATALOG.find(v => v.id === id) || VOICE_CATALOG[0];
 }
 
 function pickBrowserVoice(profile) {
   const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
   if (!voices.length) return null;
-  const lang = (LANG_LOCALE[S.lang] || "en-US").toLowerCase();
+  const target = (LANG_LOCALE[uiLang()] || "en-US").toLowerCase();
+  const base = target.slice(0, 2);
+  const english = base === "en";
   const hints = profile.hint || [];
   let best = null, bestScore = -999;
   for (const v of voices) {
     const name = (v.name || "").toLowerCase();
     const vl = (v.lang || "").toLowerCase();
     let score = 0;
-    if (vl === lang) score += 8;
-    else if (vl.startsWith(lang.slice(0,2))) score += 5;
-    else if (vl.startsWith("en")) score += 3;
-    hints.forEach((h, i) => { if (name.includes(h) || vl.includes(h)) score += (hints.length - i) * 1.4; });
-    if (profile.gender === "male" && /(david|mark|george|daniel|guy|ryan|james|brian|male)/.test(name)) score += 4;
-    if (profile.gender === "female" && /(zira|jenny|aria|sara|sonia|ava|hazel|libby|samantha|victoria|susan|female)/.test(name)) score += 4;
-    if (profile.id === "atlas" && /(en-gb|united kingdom|british)/.test(name + " " + vl)) score += 8;
+    if (vl === target) score += 12;
+    else if (vl.startsWith(base)) score += 7;
+    else if (vl.startsWith("en")) score += english ? 3 : -4;
+    else score -= 8;
+    // Keep Atlas British and Kai American even if both are male.
+    if (english && profile.locale) {
+      if (vl === profile.locale.toLowerCase()) score += 7;
+      else if (vl.startsWith(profile.locale.slice(0, 2))) score += 2;
+    }
+    hints.forEach((h, i) => { if (name.includes(h) || vl.includes(h)) score += (hints.length - i) * 1.1; });
+    const maleName = /(david|mark|george|daniel|guy|ryan|james|brian|thomas|andrew|alex)/.test(name);
+    const femaleName = /(zira|jenny|aria|sara|sonia|ava|hazel|libby|samantha|michelle|victoria|susan|emma|serena)/.test(name);
+    if (profile.gender === "male" && maleName) score += 5;
+    if (profile.gender === "male" && femaleName) score -= 8;
+    if (profile.gender === "female" && femaleName) score += 5;
+    if (profile.gender === "female" && maleName) score -= 8;
     if (score > bestScore) { bestScore = score; best = v; }
   }
   return best;
@@ -71,6 +87,7 @@ function pickBrowserVoice(profile) {
 
 function avatarFace(url) {
   if (!url) return "";
+  if (url.includes("/custom/")) return url;
   if (url.includes("-face.") || url.endsWith("/face.webp")) return url;
   if (url.endsWith("/avatar.webp")) return url.replace(/\/avatar\.webp$/, "/face.webp");
   if (url.includes("/images/")) return url.replace(/\/[^\/]+\.webp$/, "/face.webp");
@@ -151,6 +168,61 @@ async function apiForm(path, form) {
 
 function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function fillLanguageSelects() {
+  $$(".lang-select").forEach((sel) => {
+    sel.innerHTML = LANG_OPTIONS
+      .map(([value, label]) => `<option value="${value}">${label}</option>`)
+      .join("");
+    sel.value = S.lang || "auto";
+  });
+}
+
+function syncLanguageSelects() {
+  $$(".lang-select").forEach((sel) => { sel.value = S.lang || "auto"; });
+}
+
+function setMood(m, opts = {}) {
+  if (!m || !m.label) return;
+  S.mood = m;
+  const chip = $("#mood-chip");
+  if (chip) {
+    chip.classList.remove("hidden");
+    chip.dataset.mood = m.label;
+    chip.title = `Detected from your ${m.source || "words"}${m.signals?.length ? " - " + m.signals.join(", ") : ""}`;
+    const label = $("#mood-label");
+    if (label) label.textContent = m.label;
+  }
+  const readout = $("#mood-readout");
+  if (readout) {
+    const conf = Math.round((m.confidence || 0) * 100);
+    const sig = (m.signals || []).slice(0, 3).join(", ");
+    readout.innerHTML = `Current mood: <b>${escapeHtml(m.label)}</b> (${conf}% confidence, ${escapeHtml(m.source || "text")})` +
+      (sig ? ` - ${escapeHtml(sig)}` : "");
+  }
+  if (opts.pose) {
+    const pose = {
+      happy: "happy", excited: "happy", playful: "happy",
+      sad: "sad", tired: "sleep",
+      stressed: "side", anxious: "side", frustrated: "side",
+      angry: "surprised", curious: "surprised",
+    }[m.label];
+    if (pose) setCharacterPose(pose, `You seem ${m.label} - I'm here.`);
+  }
+}
+
+function applyLanguage(lang, opts = {}) {
+  S.lang = lang || "auto";
+  if (S.lang !== "auto") S.userLanguage = S.lang;
+  localStorage.setItem("pixi_lang", S.lang);
+  syncLanguageSelects();
+  if (opts.persist !== false && S.token) {
+    api("/api/settings", { method: "POST", body: JSON.stringify({ user_language: S.lang }) }).catch(() => {});
+  }
+  if (opts.announce !== false && $("#onboard") && !$("#onboard").classList.contains("hidden") && S.ob) {
+    setTimeout(() => obNarrateStep(S.ob.step || 1), 160);
+  }
 }
 
 function toast(text, kind = "") {
@@ -348,26 +420,135 @@ function startSpeech() {
 /* ------------------------------------------------------------------ */
 /* tts */
 /* ------------------------------------------------------------------ */
-function speak(text) {
-  if (!S.tts || !window.speechSynthesis) return;
+function setSpeaking(on) {
+  document.body.classList.toggle("speaking", on);
+  $("#ob-speaking")?.classList.toggle("on", on);
+}
+
+function stopSpeech() {
+  S.ttsToken++;
+  _pendingSpeak = null;
+  if (S.ttsAudio) {
+    try { S.ttsAudio.pause(); } catch { /* noop */ }
+    if (S.ttsAudio.dataset?.url) URL.revokeObjectURL(S.ttsAudio.dataset.url);
+    S.ttsAudio = null;
+  }
+  if (window.speechSynthesis) {
+    try { window.speechSynthesis.cancel(); } catch { /* noop */ }
+  }
+  setSpeaking(false);
+}
+
+function normalizeSpeechText(text) {
+  return String(text)
+    .replace(/\bPIXI\b/g, "Piksee")
+    .replace(/\bPixi\b/g, "Piksee")
+    .replace(/\bMira\b/g, "Meera")
+    .replace(/\bmira\b/g, "Meera");
+}
+
+function browserSpeak(clean, profile) {
+  if (!window.speechSynthesis) return;
+  const u = new SpeechSynthesisUtterance(normalizeSpeechText(clean));
+  u.lang = LANG_LOCALE[uiLang()] || "en-US";
+  const match = pickBrowserVoice(profile);
+  if (match) u.voice = match;
+  let rate = profile.rate ?? 1.0;
+  let pitch = profile.pitch ?? 1.0;
+  const moodLabel = S.mood?.label;
+  if (moodLabel === "tired" || moodLabel === "sad") { rate *= 0.92; pitch -= 0.04; }
+  else if (moodLabel === "stressed" || moodLabel === "anxious" || moodLabel === "angry") { rate *= 0.94; pitch -= 0.03; }
+  else if (moodLabel === "excited" || moodLabel === "happy") { rate *= 1.04; }
+  u.rate = Math.max(0.7, Math.min(1.3, rate));
+  u.pitch = Math.max(0.6, Math.min(1.4, pitch));
+  u.volume = profile.volume ?? 1.0;
+  u.onstart = () => setSpeaking(true);
+  u.onend = () => setSpeaking(false);
+  u.onerror = () => setSpeaking(false);
+  window.speechSynthesis.speak(u);
+}
+
+function prefetchTts(text, personaOverride = null) {
+  if (!S.tts || !S.neuralTts) return;
+  const clean = normalizeSpeechText(String(text)
+    .replace(/```[\s\S]*?```/g, " code block ")
+    .replace(/[*_`#>]/g, "")
+    .replace(/\[(.*?)\]\(.*?\)/g, "$1")
+    .slice(0, 900).trim());
+  if (!clean) return;
+  const persona = personaOverride || (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
+  const profile = voiceProfileFor(persona);
+  fetch("/api/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text: clean, voice_id: profile.id, lang: uiLang() }),
+  }).catch(() => {});
+}
+
+async function speak(text, personaOverride = null) {
+  if (!S.tts) return;
   const clean = String(text)
     .replace(/```[\s\S]*?```/g, " code block ")
     .replace(/[*_`#>]/g, "")
     .replace(/\[(.*?)\]\(.*?\)/g, "$1")
     .slice(0, 900);
   if (!clean.trim()) return;
-  window.speechSynthesis.cancel();
-  const persona = (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
+  const spoken = normalizeSpeechText(clean);
+  const persona = personaOverride || (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
   const profile = voiceProfileFor(persona);
-  const u = new SpeechSynthesisUtterance(clean);
-  const locale = LANG_LOCALE[S.lang] || "en-US";
-  u.lang = locale;
-  const match = pickBrowserVoice(profile);
-  if (match) u.voice = match;
-  u.rate = profile.rate ?? 1.0;
-  u.pitch = profile.pitch ?? 1.0;
-  u.volume = profile.volume ?? 1.0;
-  window.speechSynthesis.speak(u);
+  stopSpeech();
+  const token = S.ttsToken;
+  if (S.neuralTts) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 6000);
+    try {
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: spoken, voice_id: profile.id, lang: uiLang() }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (!res.ok) throw new Error(`tts ${res.status}`);
+      const blob = await res.blob();
+      if (token !== S.ttsToken) return;
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.dataset.url = url;
+      S.ttsAudio = audio;
+      audio.onended = () => {
+        setSpeaking(false);
+        URL.revokeObjectURL(url);
+        if (S.ttsAudio === audio) S.ttsAudio = null;
+      };
+      audio.onerror = () => {
+        setSpeaking(false);
+        URL.revokeObjectURL(url);
+        if (S.ttsAudio === audio) S.ttsAudio = null;
+      };
+      setSpeaking(true);
+      try {
+        await audio.play();
+        return;
+      } catch (err) {
+        setSpeaking(false);
+        URL.revokeObjectURL(url);
+        if (S.ttsAudio === audio) S.ttsAudio = null;
+        // Autoplay blocked (no user gesture yet): queue and retry on first interaction.
+        if (err?.name === "NotAllowedError") {
+          queueSpeak(spoken, persona);
+          return;
+        }
+        // other playback issue - fall through to browser TTS
+      }
+    } catch {
+      clearTimeout(timer);
+      if (token !== S.ttsToken) return;
+      // offline or cloud voice failed: use the local browser voice
+    }
+  }
+  if (token !== S.ttsToken) return;
+  browserSpeak(spoken, profile);
 }
 
 /* ------------------------------------------------------------------ */
@@ -605,6 +786,7 @@ async function loadState() {
   S.userName = st.settings?.user_name || "";
   S.userLanguage = st.settings?.user_language || "auto";
   if (!localStorage.getItem("pixi_lang") && st.settings?.user_language) S.lang = st.settings.user_language;
+  syncLanguageSelects();
   const active = st.active || S.personas.find(p => p.is_active) || S.personas[0];
   if (active) S.personaId = active.id;
 
@@ -643,31 +825,76 @@ function setCharacterPose(pose="idle", text="") {
   const line = $("#character-presence-line"); if (line && text) line.textContent = text;
 }
 
-async function loadCharacterGreeting() {
+async function loadCharacterGreeting(speakIt = false) {
   const p = (S.personas||[]).find(x=>x.id===S.personaId) || {};
-  if (!p.id) return;
+  if (!p.id) return "";
+  let line = p.tagline || "Ready.";
   try {
     const r = await api(`/api/characters/${encodeURIComponent(p.id)}/greeting`);
-    if (r?.ok) { setCharacterPose(r.pose || "idle", r.text || ""); }
+    if (r?.ok) {
+      line = r.text || line;
+      setCharacterPose(r.pose || "idle", line);
+    } else {
+      setCharacterPose("idle", line);
+    }
   } catch {
-    setCharacterPose("idle", p.tagline || "Ready.");
+    setCharacterPose("idle", line);
+  }
+  if (speakIt) {
+    let spoken = line;
+    if (uiLang() !== "en") {
+      spoken = obLine("intros", p.id, p.name) || line;
+    } else {
+      const tagline = (p.tagline || "").trim();
+      if (tagline && !line.toLowerCase().includes(tagline.toLowerCase().slice(0, 12))) {
+        spoken = `${line} ${tagline}`;
+      }
+    }
+    speak(spoken, p);
+  }
+  return line;
+}
+
+function setAvatarSlot(el, p, cls = "avatar-img") {
+  if (!el) return;
+  const url = p?.avatar_img ? avatarFace(p.avatar_img) : "";
+  if (url) {
+    el.innerHTML = avatarImg(url, cls);
+    el.classList.add("has-img");
+  } else {
+    el.textContent = p?.avatar || (p?.name || "P")[0];
+    el.classList.remove("has-img");
   }
 }
-function applyPersona(p) {
+
+function applyPersona(p, opts = {}) {
   if (!p) return;
   const color = p.color || "#22d3ee";
   document.documentElement.style.setProperty("--accent", color);
   $("#persona-name")?.replaceChildren(document.createTextNode(p.name || "PIXI"));
   $("#persona-avatar") && ($("#persona-avatar").textContent = p.avatar || (p.name || "P")[0]);
-  $("#brand").textContent = p.avatar || (p.name || "P")[0];
-  $("#orb-letter").textContent = p.avatar || (p.name || "P")[0];
+  if ($("#brand-avatar")) setAvatarSlot($("#brand-avatar"), p);
+  else setAvatarSlot($("#brand"), p);
+  setAvatarSlot($("#orb-letter"), p);
+  setAvatarSlot($("#lock-letter"), p);
+  const brandName = $("#brand-name");
+  if (brandName) {
+    brandName.textContent = p.name || "PIXI";
+    brandName.title = "PIXI - Personal Interactive eXpression Interpreter";
+  }
+  const brandRole = $("#brand-role");
+  if (brandRole) brandRole.textContent = p.role || "Personal AI bridge";
+  const lockName = $("#lock-name");
+  if (lockName) lockName.textContent = p.name || "PIXI";
+  const lockSub = $("#lock-sub");
+  if (lockSub && p.tagline) lockSub.textContent = p.tagline;
   $("#node-character-name").textContent = p.name || "-";
   const title = $("#voice-title");
   if (title) title.textContent = p.id === "pixi" ? "SYSTEM READY" : (p.name || "CHARACTER").toUpperCase() + " READY";
   const hero = $("#voice-sub");
   if (hero) hero.textContent = p.tagline || "Speak or type - I can act on this PC.";
   setCharacterPose("idle", p.tagline || "Ready.");
-  setTimeout(loadCharacterGreeting, 800);
+  setTimeout(() => loadCharacterGreeting(!!opts.speak), 800);
 }
 
 function renderPersonas() {
@@ -676,10 +903,11 @@ function renderPersonas() {
   strip.innerHTML = "";
   for (const p of S.personas) {
     const b = document.createElement("button");
-    b.className = "persona" + (p.id === S.personaId ? " active" : "");
+    b.className = "persona" + (p.id === S.personaId ? " active" : "") + (p.avatar_img ? " has-img" : "");
     b.style.setProperty("--persona-color", p.color || "#22d3ee");
     b.style.color = p.color || "#22d3ee";
-    b.textContent = p.avatar || (p.name || "?")[0];
+    if (p.avatar_img) b.innerHTML = avatarImg(avatarFace(p.avatar_img), "avatar-img");
+    else b.textContent = p.avatar || (p.name || "?")[0];
     b.title = `${p.name} - ${p.role || "character"} (click to select, double-click to edit)`;
     b.onclick = () => selectPersona(p.id);
     b.ondblclick = () => openPersonaEditor(p);
@@ -691,11 +919,11 @@ async function selectPersona(id, activate = true) {
   const p = S.personas.find(x => x.id === id);
   if (!p) return;
   if (activate) {
-    try { await api(`/api/personas/${id}/activate`, { method: "POST" }); } catch { return; }
+    try { await api(`/api/personas/${id}/activate`, { method: "POST" }); } catch { /* switch locally anyway */ }
     S.personas.forEach(x => { x.is_active = x.id === id ? 1 : 0; });
   }
   S.personaId = id;
-  applyPersona(p);
+  applyPersona(p, { speak: activate });
   renderPersonas();
   await Promise.allSettled([loadHistory(), loadMemory(), loadNotes(), loadWorld()]);
 }
@@ -766,7 +994,7 @@ function autosize() {
   el.style.height = Math.min(110, el.scrollHeight) + "px";
 }
 
-async function sendText(text) {
+async function sendText(text, voiceMood = null) {
   text = (text || "").trim();
   if (!text) return;
   addMessage("user", text);
@@ -777,7 +1005,7 @@ async function sendText(text) {
   try {
     const res = await api("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, persona_id: S.personaId, lang: S.lang }),
+      body: JSON.stringify({ text, persona_id: S.personaId, lang: S.lang, voice_mood: voiceMood || undefined }),
     });
     typing.remove();
     if (res.tools?.length) {
@@ -789,8 +1017,15 @@ async function sendText(text) {
     }
     addMessage("assistant", res.reply || "(no reply)", `${res.model || "offline"} / ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
     if (res.error) toast(`Grok: ${res.error}`, "bad");
-    const mood = (res.reply||"").toLowerCase();
-    const pose = /error|failed|sorry|cannot|can't/.test(mood) ? "sad" : /done|ready|great|success|nice|good|happy|perfect/.test(mood) ? "happy" : /wow|surpris|whoa|oh!/.test(mood) ? "surprised" : /checking|looking|let me|working|hmm/.test(mood) ? "side" : "idle";
+    if (res.mood) setMood(res.mood);
+    const moodPose = {
+      happy: "happy", excited: "happy", playful: "happy",
+      sad: "sad", tired: "sleep",
+      stressed: "side", anxious: "side", frustrated: "side",
+      angry: "surprised", curious: "surprised",
+    }[res.mood?.label];
+    const replyText = (res.reply || "").toLowerCase();
+    const pose = moodPose || (/error|failed|sorry|cannot|can't/.test(replyText) ? "sad" : /done|ready|great|success|nice|good|happy|perfect/.test(replyText) ? "happy" : /wow|surpris|whoa|oh!/.test(replyText) ? "surprised" : /checking|looking|let me|working|hmm/.test(replyText) ? "side" : "idle");
     setCharacterPose(pose, (res.reply||"").split(/[.!?\n]/)[0].slice(0,70));
     speak(res.reply || "");
     loadMemory();
@@ -862,7 +1097,8 @@ async function talk(button, mode = "hold") {
     return;
   }
   setTicker("");
-  sendText(text);
+  if (check.mood) setMood(check.mood);
+  sendText(text, check.mood);
 }
 
 async function loadHistory() {
@@ -1122,7 +1358,7 @@ async function openSettings() {
     $("#set-key").value = "";
     $("#set-key").placeholder = s.has_key
       ? (s.key_source === "env"
-        ? "using XAI_API_KEY from aura/.env - leave blank to keep"
+        ? "using XAI_API_KEY from pixi/.env - leave blank to keep"
         : "key saved - leave blank to keep")
       : "xai-... (stored locally in pixi.db)";
     $("#set-model").value = s.xai_model || "";
@@ -1133,6 +1369,9 @@ async function openSettings() {
     $("#face-thresh-label").textContent = Number(s.face_threshold || 0.363).toFixed(3);
     $("#set-face-required").checked = !!s.face_required;
     $("#set-app-lock").checked = !!s.app_lock;
+    const nt = $("#set-neural-tts");
+    if (nt) nt.checked = !!S.neuralTts;
+    if (S.mood) setMood(S.mood, { pose: false });
     $("#face-state").textContent = st.face_models_ready
       ? (st.face_enrolled ? "Face models ready  /  face enrolled." : "Face models ready  /  not enrolled yet.")
       : "Face models not downloaded yet.";
@@ -1194,7 +1433,7 @@ function openCharacters() {
 
 function openPersonaEditor(p = null) {
   S.editing = p?.id || null;
-  S.selectedAvatar = p?.avatar_img || (S.avatars[0]?.url || "/static/avatars/pixi.webp");
+  S.selectedAvatar = p?.avatar_img || (S.avatars[0]?.url || "/api/characters/pixi/images/avatar.webp");
   $("#persona-modal-title").textContent = p ? `Edit ${p.name}` : "New character";
   const pid = $("#p-id"); if (pid) pid.value = p?.id || "";
   $("#p-name").value = p?.name || "";
@@ -1402,19 +1641,114 @@ function toggleAwareness() {
 const OB_PRESETS = {
   pixi: {
     name: "Pixi", role: "Personal companion", tagline: "Warm, sharp, always a step ahead.",
-    prompt: "", color: "#22d3ee", avatar: "P", avatar_img: "/static/avatars/pixi.webp", voice_id: "pixi",
+    prompt: "", color: "#22d3ee", avatar: "P", avatar_img: "/api/characters/pixi/images/avatar.webp", voice_id: "pixi",
   },
   atlas: {
     name: "Atlas", role: "Mission control", tagline: "Composed. Precise. Always online.",
     prompt: "You are Atlas, a mission-control companion. Be precise, structured and calm. Lead with the answer, then the steps. Challenge vague plans and keep the user on track.",
-    color: "#34d399", avatar: "A", avatar_img: "/static/avatars/atlas.webp", voice_id: "atlas",
+    color: "#34d399", avatar: "A", avatar_img: "/api/characters/atlas/images/avatar.webp", voice_id: "atlas",
   },
   nova: {
     name: "Nova", role: "Creative spark", tagline: "Bright ideas, fast moves.",
     prompt: "You are Nova, a bright, energetic creative partner. Be warm, witty and encouraging. Keep momentum high and make hard problems feel possible.",
-    color: "#fbbf24", avatar: "N", avatar_img: "/static/avatars/nova.webp", voice_id: "nova",
+    color: "#fbbf24", avatar: "N", avatar_img: "/api/characters/nova/images/avatar.webp", voice_id: "nova",
+  },
+  kai: {
+    name: "Kai", role: "Technical partner", tagline: "Few words. Sharp results.",
+    prompt: "You are Kai, a dry-witted male technical partner. Be calm, precise and a little sardonic but kind. You are excellent with systems, debugging and getting straight to the point.",
+    color: "#a78bfa", avatar: "K", avatar_img: "/api/characters/kai/images/avatar.webp", voice_id: "kai",
+  },
+  mira: {
+    name: "Mira", role: "Nurturing guide", tagline: "A steady voice in the noise.",
+    prompt: "You are Mira, a gentle, emotionally aware guide. Listen closely, speak softly and help the user slow down and think. You are still fully capable with the PC, but you lead with empathy and keep the user grounded.",
+    color: "#f4a8c8", avatar: "M", avatar_img: "/api/characters/mira/images/avatar.webp", voice_id: "mira",
   },
 };
+
+const OB_LINES = {
+  intros: {
+    en: {
+      pixi: "Hey, I'm Pixi. Warm, sharp, and always a step ahead. I live right here on your PC, and I'll keep an eye on things for you.",
+      atlas: "Atlas here. Composed, precise, always online. Think of me as your mission control. I'll keep every task on track.",
+      nova: "Hey, I'm Nova! Bright ideas, fast moves. Give me a spark of an idea, and we'll make something great together.",
+      kai: "Kai here. Few words, sharp results. I handle systems, code and the messy parts, so you can stay focused on what matters.",
+      mira: "Hi, I'm Mira. A steady voice in the noise. Whatever is on your mind, we'll take it one calm step at a time.",
+    },
+    hi: {
+      pixi: "à¤¨à¤®à¤¸à¥à¤¤à¥‡, à¤®à¥ˆà¤‚ à¤ªà¤¿à¤•à¥à¤¸à¥€ à¤¹à¥‚à¤à¥¤ à¤—à¤°à¥à¤®à¤œà¥‹à¤¶, à¤¤à¥‡à¤œà¤¼ à¤”à¤° à¤¹à¤®à¥‡à¤¶à¤¾ à¤à¤• à¤•à¤¦à¤® à¤†à¤—à¥‡à¥¤ à¤®à¥ˆà¤‚ à¤†à¤ªà¤•à¥‡ à¤ªà¥€à¤¸à¥€ à¤®à¥‡à¤‚ à¤°à¤¹à¤¤à¥€ à¤¹à¥‚à¤ à¤”à¤° à¤†à¤ªà¤•à¤¾ à¤§à¥à¤¯à¤¾à¤¨ à¤°à¤–à¤¤à¥€ à¤¹à¥‚à¤à¥¤",
+      atlas: "à¤®à¥ˆà¤‚ à¤à¤Ÿà¤²à¤¸ à¤¹à¥‚à¤à¥¤ à¤¶à¤¾à¤‚à¤¤, à¤¸à¤Ÿà¥€à¤• à¤”à¤° à¤¹à¤®à¥‡à¤¶à¤¾ à¤‘à¤¨à¤²à¤¾à¤‡à¤¨à¥¤ à¤®à¥à¤à¥‡ à¤…à¤ªà¤¨à¤¾ à¤®à¤¿à¤¶à¤¨ à¤•à¤‚à¤Ÿà¥à¤°à¥‹à¤² à¤¸à¤®à¤à¤¿à¤, à¤®à¥ˆà¤‚ à¤¹à¤° à¤•à¤¾à¤® à¤•à¥‹ à¤ªà¤Ÿà¤°à¥€ à¤ªà¤° à¤°à¤–à¥‚à¤à¤—à¤¾à¥¤",
+      nova: "à¤¨à¤®à¤¸à¥à¤¤à¥‡, à¤®à¥ˆà¤‚ à¤¨à¥‹à¤µà¤¾ à¤¹à¥‚à¤! à¤¤à¥‡à¤œà¤¼ à¤¦à¤¿à¤®à¤¾à¤—à¤¼, à¤¤à¥‡à¤œà¤¼ à¤•à¤¦à¤®à¥¤ à¤à¤• à¤†à¤‡à¤¡à¤¿à¤¯à¤¾ à¤¦à¥€à¤œà¤¿à¤ à¤”à¤° à¤¹à¤® à¤•à¥à¤› à¤¶à¤¾à¤¨à¤¦à¤¾à¤° à¤¬à¤¨à¤¾à¤à¤à¤—à¥‡à¥¤",
+      kai: "à¤®à¥ˆà¤‚ à¤•à¤¾à¤ˆ à¤¹à¥‚à¤à¥¤ à¤•à¤® à¤¶à¤¬à¥à¤¦, à¤¤à¥‡à¤œà¤¼ à¤¨à¤¤à¥€à¤œà¥‡à¥¤ à¤¸à¤¿à¤¸à¥à¤Ÿà¤®, à¤•à¥‹à¤¡ à¤”à¤° à¤®à¥à¤¶à¥à¤•à¤¿à¤² à¤¹à¤¿à¤¸à¥à¤¸à¥‡ à¤®à¥ˆà¤‚ à¤¸à¤‚à¤­à¤¾à¤²à¤¤à¤¾ à¤¹à¥‚à¤à¥¤",
+      mira: "à¤¨à¤®à¤¸à¥à¤¤à¥‡, à¤®à¥ˆà¤‚ à¤®à¥€à¤°à¤¾ à¤¹à¥‚à¤à¥¤ à¤¶à¥‹à¤° à¤®à¥‡à¤‚ à¤à¤• à¤¶à¤¾à¤‚à¤¤ à¤†à¤µà¤¾à¤œà¤¼à¥¤ à¤œà¥‹ à¤­à¥€ à¤ªà¤°à¥‡à¤¶à¤¾à¤¨à¥€ à¤¹à¥‹, à¤¹à¤® à¤à¤•-à¤à¤• à¤•à¤¦à¤® à¤¶à¤¾à¤‚à¤¤à¤¿ à¤¸à¥‡ à¤šà¤²à¥‡à¤‚à¤—à¥‡à¥¤",
+    },
+    ur: {
+      pixi: "Ø³Ù„Ø§Ù…ØŒ Ù…ÛŒÚº Ù¾Ú©Ø³ÛŒ ÛÙˆÚºÛ” Ú¯Ø±Ù…ØŒ ØªÛŒØ² Ø§ÙˆØ± ÛÙ…ÛŒØ´Û Ø§ÛŒÚ© Ù‚Ø¯Ù… Ø¢Ú¯Û’Û” Ù…ÛŒÚº Ø¢Ù¾ Ú©Û’ Ù¾ÛŒ Ø³ÛŒ Ù…ÛŒÚº Ø±ÛØªÛŒ ÛÙˆÚº Ø§ÙˆØ± Ø¢Ù¾ Ú©Ø§ Ø®ÛŒØ§Ù„ Ø±Ú©Ú¾ØªÛŒ ÛÙˆÚºÛ”",
+      atlas: "Ù…ÛŒÚº Ø§ÛŒÙ¹Ù„Ø³ ÛÙˆÚºÛ” Ù¾Ø±Ø³Ú©ÙˆÙ†ØŒ Ø¯Ø±Ø³Øª Ø§ÙˆØ± ÛÙ…ÛŒØ´Û Ø¢Ù† Ù„Ø§Ø¦Ù†Û” Ù…Ø¬Ú¾Û’ Ø§Ù¾Ù†Ø§ Ù…Ø´Ù† Ú©Ù†Ù¹Ø±ÙˆÙ„ Ø³Ù…Ø¬Ú¾ÛŒÚºØŒ Ù…ÛŒÚº ÛØ± Ú©Ø§Ù… Ú©Ùˆ Ù¹Ø±ÛŒÚ© Ù¾Ø± Ø±Ú©Ú¾ÙˆÚº Ú¯Ø§Û”",
+      nova: "Ø³Ù„Ø§Ù…ØŒ Ù…ÛŒÚº Ù†ÙˆÙˆØ§ ÛÙˆÚº! Ø±ÙˆØ´Ù† Ø®ÛŒØ§Ù„ØŒ ØªÛŒØ² Ù‚Ø¯Ù…Û” Ø§ÛŒÚ© Ø¢Ø¦ÛŒÚˆÛŒØ§ Ø¯ÛŒÚº Ø§ÙˆØ± ÛÙ… Ú©Ú†Ú¾ Ø´Ø§Ù†Ø¯Ø§Ø± Ø¨Ù†Ø§Ø¦ÛŒÚº Ú¯Û’Û”",
+      kai: "Ù…ÛŒÚº Ú©Ø§Ø¦ÛŒ ÛÙˆÚºÛ” Ú©Ù… Ø§Ù„ÙØ§Ø¸ØŒ ØªÛŒØ² Ù†ØªØ§Ø¦Ø¬Û” Ø³Ø³Ù¹Ù…ØŒ Ú©ÙˆÚˆ Ø§ÙˆØ± Ù…Ø´Ú©Ù„ Ø­ØµÛ’ Ù…ÛŒÚº Ø³Ù†Ø¨Ú¾Ø§Ù„ØªØ§ ÛÙˆÚºÛ”",
+      mira: "Ø³Ù„Ø§Ù…ØŒ Ù…ÛŒÚº Ù…ÛŒØ±Ø§ ÛÙˆÚºÛ” Ø´ÙˆØ± Ù…ÛŒÚº Ø§ÛŒÚ© Ù¾Ø±Ø³Ú©ÙˆÙ† Ø¢ÙˆØ§Ø²Û” Ø¬Ùˆ Ø¨Ú¾ÛŒ Ù¾Ø±ÛŒØ´Ø§Ù†ÛŒ ÛÙˆØŒ ÛÙ… Ø§ÛŒÚ© Ø§ÛŒÚ© Ù‚Ø¯Ù… Ø³Ú©ÙˆÙ† Ø³Û’ Ú†Ù„ÛŒÚº Ú¯Û’Û”",
+    },
+    roman: {
+      pixi: "Hi, main Pixi hoon. Warm, sharp aur hamesha ek kadam aage. Main aapke PC mein rehti hoon aur aapka khayal rakhti hoon.",
+      atlas: "Main Atlas hoon. Composed, precise aur hamesha online. Mujhe apna mission control samajhiye, main har kaam track par rakhunga.",
+      nova: "Hi, main Nova hoon! Bright ideas, fast moves. Ek spark dijiye aur hum kuch shaandar banayenge.",
+      kai: "Main Kai hoon. Few words, sharp results. Systems, code aur mushkil hisse main sambhalta hoon.",
+      mira: "Hi, main Mira hoon. Shor mein ek shaant awaaz. Jo bhi pareshani ho, hum ek ek kadam shaanti se chalenge.",
+    },
+  },
+  narration: {
+    en: {
+      1: "Hi, I'm {name}, your Personal Interactive eXpression Interpreter. Let's set things up. First, what should I call you?",
+      2: "Now choose who you want me to be. Tap any character and I'll introduce myself.",
+      3: "Let's give me a face. Look straight at the camera in good light, and capture three angles. You can skip this step.",
+      4: "Next is your voice. Record three short samples so I only take spoken commands from you. Typing always works.",
+      5: "You're all set. Review the summary, then finish setup and I'll open up.",
+    },
+    hi: {
+      1: "à¤¨à¤®à¤¸à¥à¤¤à¥‡, à¤®à¥ˆà¤‚ {name} à¤¹à¥‚à¤, à¤†à¤ªà¤•à¤¾ Personal Interactive eXpression Interpreterà¥¤ à¤šà¤²à¤¿à¤ à¤¸à¤¬ à¤•à¥à¤› à¤¸à¥‡à¤Ÿ à¤•à¤°à¤¤à¥‡ à¤¹à¥ˆà¤‚à¥¤ à¤ªà¤¹à¤²à¥‡, à¤®à¥ˆà¤‚ à¤†à¤ªà¤•à¥‹ à¤•à¥à¤¯à¤¾ à¤•à¤¹à¥‚à¤?",
+      2: "à¤…à¤¬ à¤šà¥à¤¨à¤¿à¤ à¤†à¤ª à¤®à¥à¤à¥‡ à¤•à¥Œà¤¨ à¤¬à¤¨à¤¾à¤¨à¤¾ à¤šà¤¾à¤¹à¤¤à¥‡ à¤¹à¥ˆà¤‚à¥¤ à¤•à¤¿à¤¸à¥€ à¤­à¥€ à¤•à¤¿à¤°à¤¦à¤¾à¤° à¤ªà¤° à¤Ÿà¥ˆà¤ª à¤•à¥€à¤œà¤¿à¤, à¤”à¤° à¤µà¤¹ à¤–à¥à¤¦ à¤…à¤ªà¤¨à¤¾ à¤ªà¤°à¤¿à¤šà¤¯ à¤¦à¥‡à¤—à¤¾à¥¤",
+      3: "à¤…à¤¬ à¤®à¥à¤à¥‡ à¤šà¥‡à¤¹à¤°à¤¾ à¤¦à¥‡à¤‚à¥¤ à¤…à¤šà¥à¤›à¥€ à¤°à¥‹à¤¶à¤¨à¥€ à¤®à¥‡à¤‚ à¤•à¥ˆà¤®à¤°à¥‡ à¤•à¥€ à¤¤à¤°à¤« à¤¦à¥‡à¤–à¤¿à¤ à¤”à¤° à¤¤à¥€à¤¨ à¤«à¥‹à¤Ÿà¥‹ à¤²à¥€à¤œà¤¿à¤à¥¤ à¤†à¤ª à¤¯à¤¹ à¤šà¤°à¤£ à¤›à¥‹à¤¡à¤¼ à¤­à¥€ à¤¸à¤•à¤¤à¥‡ à¤¹à¥ˆà¤‚à¥¤",
+      4: "à¤…à¤¬ à¤†à¤ªà¤•à¥€ à¤†à¤µà¤¾à¤œà¤¼à¥¤ à¤¤à¥€à¤¨ à¤›à¥‹à¤Ÿà¥‡ à¤¸à¥ˆà¤‚à¤ªà¤² à¤°à¤¿à¤•à¥‰à¤°à¥à¤¡ à¤•à¥€à¤œà¤¿à¤ à¤¤à¤¾à¤•à¤¿ à¤¸à¤¿à¤°à¥à¤« à¤†à¤ªà¤•à¥€ à¤†à¤µà¤¾à¤œà¤¼ à¤¸à¥‡ à¤®à¥ˆà¤‚ à¤¸à¥à¤¨ à¤¸à¤•à¥‚à¤à¥¤ à¤Ÿà¤¾à¤‡à¤ª à¤¹à¤®à¥‡à¤¶à¤¾ à¤•à¤¾à¤® à¤•à¤°à¤¤à¤¾ à¤¹à¥ˆà¥¤",
+      5: "à¤¸à¤¬ à¤¤à¥ˆà¤¯à¤¾à¤° à¤¹à¥ˆà¥¤ à¤¸à¤¾à¤°à¤¾à¤‚à¤¶ à¤¦à¥‡à¤–à¤¿à¤, à¤«à¤¿à¤° à¤¸à¥‡à¤Ÿà¤…à¤ª à¤ªà¥‚à¤°à¤¾ à¤•à¥€à¤œà¤¿à¤ à¤”à¤° à¤®à¥ˆà¤‚ à¤–à¥à¤² à¤œà¤¾à¤Šà¤à¤—à¤¾à¥¤",
+    },
+    ur: {
+      1: "Ø³Ù„Ø§Ù…ØŒ Ù…ÛŒÚº {name} ÛÙˆÚºØŒ Ø¢Ù¾ Ú©Ø§ Personal Interactive eXpression InterpreterÛ” Ø¢Ø¦ÛŒÛ’ Ø³Ø¨ Ú©Ú†Ú¾ Ø³ÛŒÙ¹ Ú©Ø±ØªÛ’ ÛÛŒÚºÛ” Ù¾ÛÙ„Û’ØŒ Ù…ÛŒÚº Ø¢Ù¾ Ú©Ùˆ Ú©ÛŒØ§ Ú©ÛÙˆÚºØŸ",
+      2: "Ø§Ø¨ Ú†Ù†ÛŒÚº Ú©Û Ø¢Ù¾ Ù…Ø¬Ú¾Û’ Ú©ÙˆÙ† Ø¨Ù†Ø§Ù†Ø§ Ú†Ø§ÛØªÛ’ ÛÛŒÚºÛ” Ú©Ø³ÛŒ Ø¨Ú¾ÛŒ Ú©Ø±Ø¯Ø§Ø± Ù¾Ø± Ù¹ÛŒÙ¾ Ú©Ø±ÛŒÚº Ø§ÙˆØ± ÙˆÛ Ø®ÙˆØ¯ Ø§Ù¾Ù†Ø§ ØªØ¹Ø§Ø±Ù Ø¯Û’ Ú¯Ø§Û”",
+      3: "Ø§Ø¨ Ù…Ø¬Ú¾Û’ Ú†ÛØ±Û Ø¯ÛŒÚºÛ” Ø§Ú†Ú¾ÛŒ Ø±ÙˆØ´Ù†ÛŒ Ù…ÛŒÚº Ú©ÛŒÙ…Ø±Û’ Ú©ÛŒ Ø·Ø±Ù Ø¯ÛŒÚ©Ú¾ÛŒÚº Ø§ÙˆØ± ØªÛŒÙ† ØªØµÙˆÛŒØ±ÛŒÚº Ù„ÛŒÚºÛ” Ø¢Ù¾ ÛŒÛ Ù…Ø±Ø­Ù„Û Ú†Ú¾ÙˆÚ‘ Ø¨Ú¾ÛŒ Ø³Ú©ØªÛ’ ÛÛŒÚºÛ”",
+      4: "Ø§Ø¨ Ø¢Ù¾ Ú©ÛŒ Ø¢ÙˆØ§Ø²Û” ØªÛŒÙ† Ù…Ø®ØªØµØ± Ù†Ù…ÙˆÙ†Û’ Ø±ÛŒÚ©Ø§Ø±Úˆ Ú©Ø±ÛŒÚº ØªØ§Ú©Û ØµØ±Ù Ø¢Ù¾ Ú©ÛŒ Ø¢ÙˆØ§Ø² Ø³Û’ Ù…ÛŒÚº Ø³Ù† Ø³Ú©ÙˆÚºÛ” Ù¹Ø§Ø¦Ù¾Ù†Ú¯ ÛÙ…ÛŒØ´Û Ú©Ø§Ù… Ú©Ø±ØªÛŒ ÛÛ’Û”",
+      5: "Ø³Ø¨ ØªÛŒØ§Ø± ÛÛ’Û” Ø®Ù„Ø§ØµÛ Ø¯ÛŒÚ©Ú¾ÛŒÚºØŒ Ù¾Ú¾Ø± Ø³ÛŒÙ¹ Ø§Ù¾ Ù…Ú©Ù…Ù„ Ú©Ø±ÛŒÚº Ø§ÙˆØ± Ù…ÛŒÚº Ú©Ú¾Ù„ Ø¬Ø§Ø¤Úº Ú¯Ø§Û”",
+    },
+    roman: {
+      1: "Hi, main {name} hoon, aapka Personal Interactive eXpression Interpreter. Chaliye sab kuch set karte hain. Pehle, main aapko kya kahoon?",
+      2: "Ab chuniye aap mujhe kaun banana chahte hain. Kisi bhi character par tap kijiye aur woh khud apna intro dega.",
+      3: "Ab mujhe chehra dein. Achhi roshni mein camera ki taraf dekhiye aur teen photos lein. Aap yeh step skip bhi kar sakte hain.",
+      4: "Ab aapki awaaz. Teen chhote samples record kijiye taake sirf aapki awaaz se main sun sakoon. Typing hamesha kaam karti hai.",
+      5: "Sab tayyar hai. Summary dekhiye, phir setup poora kijiye aur main khul jaunga.",
+    },
+  },
+};
+
+const LANG_OPTIONS = [
+  ["auto", "Auto - mirror me"],
+  ["en", "English"],
+  ["hi", "Hindi (à¤¹à¤¿à¤¨à¥à¤¦à¥€)"],
+  ["ur", "Urdu (Ø§Ø±Ø¯Ùˆ)"],
+  ["roman", "Roman Hindi / Urdu"],
+];
+
+function uiLang() {
+  const l = S.lang || "auto";
+  if (l !== "auto") return l;
+  const u = S.userLanguage || "auto";
+  return u !== "auto" ? u : "en";
+}
+
+function obLine(kind, key, name = "") {
+  const lang = uiLang();
+  const table = OB_LINES[kind] || {};
+  const line = (table[lang] && table[lang][key]) || (table.en && table.en[key]) || "";
+  return String(line).replace("{name}", name);
+}
 
 const obCam = { stream: null, urls: [] };
 
@@ -1423,18 +1757,498 @@ function obHint(text) {
   if (el) el.textContent = text || "";
 }
 
-function obApplyPreset(key) {
+function obCurrentProfile() {
+  const key = S.obPersonaKey;
+  const base = (key && OB_PRESETS[key]) || OB_PRESETS.pixi;
+  return {
+    ...base,
+    id: base.voice_id || "pixi",
+    name: ($("#ob-persona-name")?.value || base.name || "Pixi").trim() || "Pixi",
+    role: ($("#ob-role")?.value || base.role || "").trim(),
+    tagline: ($("#ob-tagline")?.value || base.tagline || "").trim(),
+    color: $("#ob-color")?.value || base.color || "#22d3ee",
+    voice_id: $("#ob-voice")?.value || base.voice_id || "pixi",
+  };
+}
+
+function obUpdatePreview() {
+  const p = obCurrentProfile();
+  const face = avatarFace(S.obAvatarUrl || p.avatar_img || "/api/characters/pixi/images/avatar.webp");
+  const portrait = $("#ob-portrait-img");
+  if (portrait) portrait.src = face;
+  const brand = $("#ob-brand-img");
+  if (brand) brand.src = face;
+  const brandName = $("#ob-brand-name");
+  if (brandName) brandName.textContent = (p.name || "PIXI").toUpperCase();
+  const name = $("#ob-portrait-name");
+  if (name) name.textContent = p.name;
+  const role = $("#ob-portrait-role");
+  if (role) role.textContent = p.role || "Companion";
+  const line = $("#ob-portrait-line");
+  if (line) line.textContent = p.tagline || "";
+  const hero = $("#ob-hero");
+  if (hero) {
+    hero.style.borderColor = `${p.color}55`;
+    hero.style.background = `linear-gradient(120deg, ${p.color}18, rgba(7, 20, 30, 0.45))`;
+  }
+  const portraitWrap = $(".ob-hero-portrait");
+  if (portraitWrap) {
+    portraitWrap.style.borderColor = `${p.color}66`;
+    portraitWrap.style.boxShadow = `0 0 28px ${p.color}33, inset 0 0 22px ${p.color}1f`;
+  }
+}
+
+function obApplyPreset(key, opts = {}) {
   const p = OB_PRESETS[key];
   if (!p) return;
+  S.obPersonaKey = key;
   $("#ob-persona-name").value = p.name;
   $("#ob-role").value = p.role;
   $("#ob-tagline").value = p.tagline;
   $("#ob-prompt").value = p.prompt;
   $("#ob-color").value = p.color;
   $("#ob-avatar").value = p.avatar;
-  if (p.avatar_img) { S.selectedAvatar = p.avatar_img; renderAvatarGallery("ob-avatar-gallery", S.selectedAvatar); wireAvatarGallery("ob-avatar-gallery",(url)=>{S.selectedAvatar=url;}); }
+  S.obAvatarUrl = p.avatar_img;
+  if (p.avatar_img) {
+    S.selectedAvatar = p.avatar_img;
+    renderAvatarGallery("ob-avatar-gallery", S.selectedAvatar);
+    wireAvatarGallery("ob-avatar-gallery", (url) => { S.selectedAvatar = url; S.obAvatarUrl = url; obUpdatePreview(); });
+  }
   if (p.voice_id) fillVoiceSelect("ob-voice", p.voice_id);
   $$(".ob-preset").forEach(b => b.classList.toggle("active", b.dataset.preset === key));
+  obUpdatePreview();
+  if (!opts.silent) {
+    const line = obLine("intros", key, p.name) || p.tagline;
+    if (line) setTimeout(() => speak(line, obCurrentProfile()), 120);
+  }
+}
+
+function obNarrateStep(step) {
+  const p = obCurrentProfile();
+  const line = obLine("narration", String(step), p.name);
+  if (line) speak(line, p);
+}
+
+function obPrefetchStep(step) {
+  const p = obCurrentProfile();
+  const line = obLine("narration", String(step), p.name);
+  if (line) prefetchTts(line, p);
+}
+
+const OB_PET_IDS = ["pixi", "atlas", "nova", "kai", "mira"];
+const OB_PET_WALK = ["walk1", "walk2", "walk3", "walk4"];
+const OB_PET_RUN = ["run", "walk1", "run", "walk2"];
+const OB_PET_ALL = ["idle", "walk1", "walk2", "walk3", "walk4", "run", "jump", "happy", "sad", "sleep", "surprised", "side", "back"];
+const petState = { items: [], raf: 0, director: 0, running: false, talking: false, w: 0, h: 0, sayTimers: [] };
+
+/* Ambient crew chatter: each character gossips about the new user in its own
+   voice, and the others answer in character. */
+const CREW_CHATTER = {
+  en: {
+    pixi: { about: ["{user} is here! I hope {user} likes it here.", "I wonder what {user} wants to build first."], reply: ["I'll keep an eye on the little things.", "Whatever it is, we'll make it feel easy."] },
+    atlas: { about: ["{user} detected. {user}, I presume.", "I have already started accounting for {user}."], reply: ["A sound plan. Let us proceed calmly.", "Agreed. Precision beats noise."] },
+    nova: { about: ["{user} is here! This is going to be fun.", "I bet {user} has a wild idea in there."], reply: ["Ooh, I like the way you think.", "Yes! Let's make it bright."] },
+    kai: { about: ["{user}, huh. Let's see what they break first.", "{user}. I'll keep the systems steady."], reply: ["Works for me. Keep it simple.", "Fine. I'll handle the messy part."] },
+    mira: { about: ["{user} seems kind. I hope they feel at home.", "I'll watch how {user} is feeling."], reply: ["That's a good thought. Let's be gentle.", "We have time. No rush."] },
+  },
+  hi: {
+    pixi: { about: ["à¤¨à¤¯à¤¾ à¤¯à¥‚à¤œà¤¼à¤°! à¤‰à¤®à¥à¤®à¥€à¤¦ à¤¹à¥ˆ {user} à¤•à¥‹ à¤¯à¤¹à¤¾à¤ à¤…à¤šà¥à¤›à¤¾ à¤²à¤—à¥‡à¤—à¤¾à¥¤", "à¤¸à¥‹à¤š à¤°à¤¹à¥€ à¤¹à¥‚à¤ {user} à¤ªà¤¹à¤²à¥‡ à¤•à¥à¤¯à¤¾ à¤¬à¤¨à¤¾à¤¨à¤¾ à¤šà¤¾à¤¹à¥‡à¤‚à¤—à¥‡à¥¤"], reply: ["à¤®à¥ˆà¤‚ à¤›à¥‹à¤Ÿà¥€-à¤›à¥‹à¤Ÿà¥€ à¤šà¥€à¤œà¤¼à¥‹à¤‚ à¤•à¤¾ à¤§à¥à¤¯à¤¾à¤¨ à¤°à¤–à¥‚à¤à¤—à¥€à¥¤", "à¤œà¥‹ à¤­à¥€ à¤¹à¥‹, à¤¹à¤® à¤†à¤¸à¤¾à¤¨ à¤¬à¤¨à¤¾ à¤¦à¥‡à¤‚à¤—à¥‡à¥¤"] },
+    atlas: { about: ["à¤¨à¤¯à¤¾ à¤¯à¥‚à¤œà¤¼à¤° à¤®à¤¿à¤²à¤¾à¥¤ {user}, à¤®à¥à¤à¥‡ à¤²à¤—à¤¤à¤¾ à¤¹à¥ˆà¥¤", "à¤®à¥ˆà¤‚à¤¨à¥‡ {user} à¤•à¥‡ à¤¬à¤¾à¤°à¥‡ à¤®à¥‡à¤‚ à¤¸à¥‹à¤šà¤¨à¤¾ à¤¶à¥à¤°à¥‚ à¤•à¤° à¤¦à¤¿à¤¯à¤¾ à¤¹à¥ˆà¥¤"], reply: ["à¤…à¤šà¥à¤›à¥€ à¤¯à¥‹à¤œà¤¨à¤¾à¥¤ à¤¶à¤¾à¤‚à¤¤à¤¿ à¤¸à¥‡ à¤†à¤—à¥‡ à¤¬à¤¢à¤¼à¤¤à¥‡ à¤¹à¥ˆà¤‚à¥¤", "à¤¸à¤¹à¤®à¤¤à¥¤ à¤¸à¤Ÿà¥€à¤•à¤¤à¤¾ à¤¶à¥‹à¤° à¤¸à¥‡ à¤¬à¥‡à¤¹à¤¤à¤° à¤¹à¥ˆà¥¤"] },
+    nova: { about: ["à¤¨à¤¯à¤¾ à¤¯à¥‚à¤œà¤¼à¤°! à¤¯à¤¹ à¤®à¤œà¤¼à¥‡à¤¦à¤¾à¤° à¤¹à¥‹à¤¨à¥‡ à¤µà¤¾à¤²à¤¾ à¤¹à¥ˆà¥¤", "à¤²à¤—à¤¤à¤¾ à¤¹à¥ˆ {user} à¤•à¥‡ à¤ªà¤¾à¤¸ à¤•à¥‹à¤ˆ à¤¶à¤¾à¤¨à¤¦à¤¾à¤° à¤†à¤‡à¤¡à¤¿à¤¯à¤¾ à¤¹à¥ˆà¥¤"], reply: ["à¤µà¤¾à¤¹, à¤¤à¥à¤®à¥à¤¹à¤¾à¤°à¥€ à¤¸à¥‹à¤š à¤…à¤šà¥à¤›à¥€ à¤¹à¥ˆà¥¤", "à¤¹à¤¾à¤! à¤‡à¤¸à¥‡ à¤°à¥‹à¤¶à¤¨ à¤¬à¤¨à¤¾à¤¤à¥‡ à¤¹à¥ˆà¤‚à¥¤"] },
+    kai: { about: ["{user}, à¤ à¥€à¤• à¤¹à¥ˆà¥¤ à¤¦à¥‡à¤–à¤¤à¥‡ à¤¹à¥ˆà¤‚ à¤ªà¤¹à¤²à¥‡ à¤•à¥à¤¯à¤¾ à¤Ÿà¥‚à¤Ÿà¤¤à¤¾ à¤¹à¥ˆà¥¤", "à¤¨à¤¯à¤¾ à¤¯à¥‚à¤œà¤¼à¤°à¥¤ à¤®à¥ˆà¤‚ à¤¸à¤¿à¤¸à¥à¤Ÿà¤® à¤¸à¤‚à¤­à¤¾à¤²à¤¤à¤¾ à¤¹à¥‚à¤à¥¤"], reply: ["à¤®à¥à¤à¥‡ à¤ à¥€à¤• à¤²à¤—à¤¾à¥¤ à¤¸à¤°à¤² à¤°à¤–à¥‹à¥¤", "à¤ à¥€à¤• à¤¹à¥ˆà¥¤ à¤®à¥à¤¶à¥à¤•à¤¿à¤² à¤¹à¤¿à¤¸à¥à¤¸à¤¾ à¤®à¥ˆà¤‚ à¤¦à¥‡à¤–à¤¤à¤¾ à¤¹à¥‚à¤à¥¤"] },
+    mira: { about: ["{user} à¤…à¤šà¥à¤›à¥‡ à¤²à¤—à¤¤à¥‡ à¤¹à¥ˆà¤‚à¥¤ à¤‰à¤®à¥à¤®à¥€à¤¦ à¤¹à¥ˆ à¤¯à¤¹à¤¾à¤ à¤˜à¤° à¤œà¥ˆà¤¸à¤¾ à¤²à¤—à¥‡à¤—à¤¾à¥¤", "à¤®à¥ˆà¤‚ à¤¦à¥‡à¤–à¥‚à¤à¤—à¥€ {user} à¤•à¥ˆà¤¸à¤¾ à¤®à¤¹à¤¸à¥‚à¤¸ à¤•à¤°à¤¤à¥‡ à¤¹à¥ˆà¤‚à¥¤"], reply: ["à¤…à¤šà¥à¤›à¥€ à¤¬à¤¾à¤¤ à¤¹à¥ˆà¥¤ à¤¨à¤°à¤®à¥€ à¤¸à¥‡ à¤šà¤²à¥‡à¤‚à¥¤", "à¤¸à¤®à¤¯ à¤¹à¥ˆ à¤¹à¤®à¤¾à¤°à¥‡ à¤ªà¤¾à¤¸à¥¤ à¤œà¤²à¥à¤¦à¥€ à¤¨à¤¹à¥€à¤‚à¥¤"] },
+  },
+  ur: {
+    pixi: { about: ["Ù†ÛŒØ§ ØµØ§Ø±Ù! Ø§Ù…ÛŒØ¯ ÛÛ’ {user} Ú©Ùˆ ÛŒÛØ§Úº Ø§Ú†Ú¾Ø§ Ù„Ú¯Û’ Ú¯Ø§Û”", "Ø³ÙˆÚ† Ø±ÛÛŒ ÛÙˆÚº {user} Ù¾ÛÙ„Û’ Ú©ÛŒØ§ Ø¨Ù†Ø§Ù†Ø§ Ú†Ø§ÛÛŒÚº Ú¯Û’Û”"], reply: ["Ù…ÛŒÚº Ú†Ú¾ÙˆÙ¹ÛŒ Ú†Ú¾ÙˆÙ¹ÛŒ Ø¨Ø§ØªÙˆÚº Ú©Ø§ Ø®ÛŒØ§Ù„ Ø±Ú©Ú¾ÙˆÚº Ú¯ÛŒÛ”", "Ø¬Ùˆ Ø¨Ú¾ÛŒ ÛÙˆØŒ ÛÙ… Ø§Ø³Û’ Ø¢Ø³Ø§Ù† Ø¨Ù†Ø§ Ø¯ÛŒÚº Ú¯Û’Û”"] },
+    atlas: { about: ["Ù†ÛŒØ§ ØµØ§Ø±Ù Ù…Ù„Ø§Û” {user}ØŒ Ù…ÛŒØ±Ø§ Ø®ÛŒØ§Ù„ ÛÛ’Û”", "Ù…ÛŒÚº Ù†Û’ {user} Ú©Û’ Ø¨Ø§Ø±Û’ Ù…ÛŒÚº Ø³ÙˆÚ†Ù†Ø§ Ø´Ø±ÙˆØ¹ Ú©Ø± Ø¯ÛŒØ§ ÛÛ’Û”"], reply: ["Ø§Ú†Ú¾Ø§ Ù…Ù†ØµÙˆØ¨ÛÛ” Ø³Ú©ÙˆÙ† Ø³Û’ Ø¢Ú¯Û’ Ø¨Ú‘Ú¾ØªÛ’ ÛÛŒÚºÛ”", "Ø¨Ø§Ù„Ú©Ù„Û” Ø¯Ø±Ø³ØªÚ¯ÛŒ Ø´ÙˆØ± Ø³Û’ Ø¨ÛØªØ± ÛÛ’Û”"] },
+    nova: { about: ["Ù†ÛŒØ§ ØµØ§Ø±Ù! ÛŒÛ Ù…Ø²Û’ Ú©Ø§ ÛÙˆÚ¯Ø§Û”", "Ù…Ø¬Ú¾Û’ Ù„Ú¯ØªØ§ ÛÛ’ {user} Ú©Û’ Ù¾Ø§Ø³ Ú©ÙˆØ¦ÛŒ Ø²Ø¨Ø±Ø¯Ø³Øª Ø¢Ø¦ÛŒÚˆÛŒØ§ ÛÛ’Û”"], reply: ["ÙˆØ§ÛØŒ ØªÙ…ÛØ§Ø±ÛŒ Ø³ÙˆÚ† Ø§Ú†Ú¾ÛŒ ÛÛ’Û”", "ÛØ§Úº! Ø§Ø³Û’ Ø±ÙˆØ´Ù† Ø¨Ù†Ø§ØªÛ’ ÛÛŒÚºÛ”"] },
+    kai: { about: ["{user}ØŒ Ù¹Ú¾ÛŒÚ© ÛÛ’Û” Ø¯ÛŒÚ©Ú¾ØªÛ’ ÛÛŒÚº Ù¾ÛÙ„Û’ Ú©ÛŒØ§ Ù¹ÙˆÙ¹ØªØ§ ÛÛ’Û”", "Ù†ÛŒØ§ ØµØ§Ø±ÙÛ” Ù…ÛŒÚº Ø³Ø³Ù¹Ù… Ø³Ù†Ø¨Ú¾Ø§Ù„ØªØ§ ÛÙˆÚºÛ”"], reply: ["Ù…Ø¬Ú¾Û’ Ù¹Ú¾ÛŒÚ© Ù„Ú¯Ø§Û” Ø³Ø§Ø¯Û Ø±Ú©Ú¾ÙˆÛ”", "Ù¹Ú¾ÛŒÚ© ÛÛ’Û” Ù…Ø´Ú©Ù„ Ø­ØµÛ Ù…ÛŒÚº Ø¯ÛŒÚ©Ú¾ØªØ§ ÛÙˆÚºÛ”"] },
+    mira: { about: ["{user} Ø§Ú†Ú¾Û’ Ù„Ú¯ØªÛ’ ÛÛŒÚºÛ” Ø§Ù…ÛŒØ¯ ÛÛ’ ÛŒÛØ§Úº Ú¯Ú¾Ø± Ø¬ÛŒØ³Ø§ Ù„Ú¯Û’ Ú¯Ø§Û”", "Ù…ÛŒÚº Ø¯ÛŒÚ©Ú¾ÙˆÚº Ú¯ÛŒ {user} Ú©ÛŒØ³Ø§ Ù…Ø­Ø³ÙˆØ³ Ú©Ø±ØªÛ’ ÛÛŒÚºÛ”"], reply: ["Ø§Ú†Ú¾ÛŒ Ø¨Ø§Øª ÛÛ’Û” Ù†Ø±Ù…ÛŒ Ø³Û’ Ú†Ù„ÛŒÚºÛ”", "ÙˆÙ‚Øª ÛÛ’ ÛÙ…Ø§Ø±Û’ Ù¾Ø§Ø³Û” Ø¬Ù„Ø¯ÛŒ Ù†ÛÛŒÚºÛ”"] },
+  },
+  roman: {
+    pixi: { about: ["{user}! Umeed hai {user} ko yahan achha lagega.", "Soch rahi hoon {user} pehle kya banana chahenge."], reply: ["Main chhoti chhoti cheezon ka khayal rakhungi.", "Jo bhi ho, hum use aasan bana denge."] },
+    atlas: { about: ["{user} mila. {user}, mera khayal hai.", "Maine {user} ke baare mein sochna shuru kar diya hai."], reply: ["Achha plan. Sukoon se aage badhte hain.", "Bilkul. Precision shor se behtar hai."] },
+    nova: { about: ["{user}! Yeh mazedaar hone wala hai.", "Lagta hai {user} ke paas koi zabardast idea hai."], reply: ["Wah, tumhari soch achhi hai.", "Haan! Ise roshan banate hain."] },
+    kai: { about: ["{user}, theek hai. Dekhte hain pehle kya tootta hai.", "{user}. Main systems sambhalta hoon."], reply: ["Mujhe theek laga. Simple rakho.", "Theek hai. Mushkil hissa main dekhta hoon."] },
+    mira: { about: ["{user} achhe lagte hain. Umeed hai yahan ghar jaisa lagega.", "Main dekhungi {user} kaisa mehsoos karte hain."], reply: ["Achhi baat hai. Narmi se chalein.", "Waqt hai humare paas. Jaldi nahi."] },
+  },
+};
+
+function obPetProfile(id) {
+  return OB_PRESETS[id] || { id, name: id, voice_id: id, color: "#22d3ee" };
+}
+
+function petRand(lo, hi) { return lo + Math.random() * (hi - lo); }
+function petPick(list) { return list[Math.floor(Math.random() * list.length)]; }
+
+function petChatter(id) {
+  const table = CREW_CHATTER[uiLang()] || CREW_CHATTER.en;
+  return table[id] || CREW_CHATTER.en[id] || { about: ["..."], reply: ["..."] };
+}
+
+function petUserName() {
+  return ($("#ob-name")?.value || "").trim() || S.userName || "the new user";
+}
+
+function petPose(it, pose) {
+  if (it.pose === pose) return;
+  it.pose = pose;
+  it.img.src = it.urls?.[pose] || `/api/characters/${it.id}/poses/${pose}.webp`;
+}
+
+function petSay(it, text, ms = 4400, opts = {}) {
+  if (!it?.bubble) return;
+  clearTimeout(it.sayTimer);
+  it.bubble.textContent = text;
+  const roomAbove = petState.h - (it.y + (it.el.offsetHeight || 82));
+  it.el.classList.toggle("bubble-below", roomAbove < 74);
+  it.el.classList.add("talking");
+  if (opts.pose) petPose(it, opts.pose);
+  it.sayTimer = setTimeout(() => {
+    it.el.classList.remove("talking");
+  }, ms);
+}
+
+function petHideBubbles() {
+  petState.items.forEach((it) => {
+    clearTimeout(it.sayTimer);
+    it.el.classList.remove("talking");
+  });
+}
+
+function petPlace(it) {
+  const pw = it.el.offsetWidth || 82;
+  const ph = it.el.offsetHeight || 82;
+  it.x = Math.max(6, Math.min(petState.w - pw - 6, it.x));
+  it.y = Math.max(6, Math.min(petState.h - ph - 6, it.y));
+  it.el.style.left = `${it.x}px`;
+  it.el.style.bottom = `${it.y}px`;
+  it.el.style.setProperty("--flip", it.dir < 0 ? -1 : 1);
+  it.el.style.setProperty("--hop", String(it.hop || 0));
+}
+
+function petMoveTo(it, x, y, mode = "walk") {
+  it.targetX = Math.max(6, Math.min(petState.w - (it.el.offsetWidth || 82) - 6, x));
+  it.targetY = Math.max(6, Math.min(petState.h - (it.el.offsetHeight || 82) - 6, y));
+  it.state = mode;
+  it.el.classList.add("walking");
+  it.el.classList.toggle("hurrying", mode === "run");
+  petPose(it, mode === "run" ? "run" : "walk1");
+}
+
+function petJump(it) {
+  if (it.state === "jumping") return;
+  it.state = "jumping";
+  it.hop = 0;
+  it.hopV = 290;
+  it.el.classList.remove("walking", "hurrying", "resting");
+  petPose(it, "jump");
+  setTimeout(() => {
+    if (it.state === "jumping") {
+      it.state = "idle";
+      petPose(it, "idle");
+      it.nextAt = performance.now() + petRand(1500, 4000);
+    }
+  }, 780);
+}
+
+function petRest(it) {
+  it.state = "resting";
+  it.el.classList.add("resting");
+  it.el.classList.remove("walking", "hurrying");
+  petPose(it, "sleep");
+  it.nextAt = performance.now() + petRand(5000, 11000);
+}
+
+function petThink(it) {
+  it.state = "thinking";
+  it.el.classList.add("thinking");
+  it.el.classList.remove("walking", "hurrying");
+  petPose(it, Math.random() < 0.5 ? "side" : "surprised");
+  const name = petUserName();
+  const line = petPick(petChatter(it.id).about).replace(/\{user\}/g, name);
+  petSay(it, line, 3600, { pose: null });
+  it.nextAt = performance.now() + 4200;
+}
+
+/* Pick a spot in the open space around the onboarding card. */
+function petFreeSpot(pw = 92, ph = 92) {
+  const card = $(".onboard-card")?.getBoundingClientRect();
+  const maxX = Math.max(10, petState.w - pw - 8);
+  const maxY = Math.max(10, petState.h - ph - 8);
+  for (let i = 0; i < 14; i++) {
+    const x = petRand(8, maxX);
+    const y = petRand(8, maxY);
+    if (!card) return { x, y };
+    const rect = { left: x, right: x + pw, top: petState.h - y - ph, bottom: petState.h - y };
+    const clear = rect.right < card.left - 10 || rect.left > card.right + 10 ||
+                  rect.bottom < card.top - 10 || rect.top > card.bottom + 10;
+    if (clear) return { x, y };
+  }
+  return { x: petRand(8, maxX), y: petRand(8, maxY) };
+}
+
+function petWander(it) {
+  if (petState.talking || it.busy) return;
+  it.el.classList.remove("resting", "thinking");
+  const r = Math.random();
+  if (r < 0.58) {
+    const spot = petFreeSpot(it.el.offsetWidth || 82, it.el.offsetHeight || 82);
+    petMoveTo(it, spot.x, spot.y, Math.random() < 0.18 ? "run" : "walk");
+  } else if (r < 0.72) {
+    petJump(it);
+  } else if (r < 0.86) {
+    petRest(it);
+  } else {
+    petThink(it);
+  }
+}
+
+function obBuildPets() {
+  const wrap = $("#ob-pets");
+  if (!wrap || wrap.dataset.ready) return;
+  wrap.dataset.ready = "1";
+  OB_PET_IDS.forEach((id, i) => {
+    const p = obPetProfile(id);
+    const el = document.createElement("button");
+    el.type = "button";
+    el.className = "ob-pet";
+    el.dataset.pet = id;
+    el.style.setProperty("--pet-color", p.color || "#22d3ee");
+    el.title = p.name || id;
+    el.innerHTML = `<span class="ob-pet-bubble"></span><img alt="${escapeHtml(p.name || id)}" /><span class="ob-pet-tag">${escapeHtml(p.name || id)}</span>`;
+    const it = {
+      id, el, img: el.querySelector("img"), bubble: el.querySelector(".ob-pet-bubble"),
+      x: 60 + i * 120, y: 30 + (i % 3) * 30, dir: i % 2 ? -1 : 1,
+      targetX: 60 + i * 120, targetY: 30 + (i % 3) * 30,
+      state: "idle", pose: "idle", hop: 0, hopV: 0,
+      speed: petRand(30, 48), scale: petRand(0.82, 1.16),
+      nextAt: performance.now() + petRand(1200, 4000), frameT: 0, frame: 0,
+      urls: {},
+    };
+    petPose(it, "idle");
+    el.addEventListener("click", () => obPetGreet(id, it));
+    wrap.appendChild(el);
+    petState.items.push(it);
+    // Pull every pose once as a blob URL. The server's no-cache middleware
+    // otherwise turns each animation frame into a fresh HTTP request.
+    Promise.all(OB_PET_ALL.map(async (pose) => {
+      try {
+        const res = await fetch(`/api/characters/${id}/poses/${pose}.webp`);
+        if (!res.ok) return;
+        it.urls[pose] = URL.createObjectURL(await res.blob());
+      } catch { /* fall back to the direct URL */ }
+    })).then(() => {
+      if (it.urls[it.pose]) it.img.src = it.urls[it.pose];
+    });
+  });
+}
+
+function petMeetingSpot() {
+  const card = $(".onboard-card")?.getBoundingClientRect();
+  if (!card) return { x: petState.w * 0.5, y: 28 };
+  const side = Math.max(card.left, petState.w - card.right);
+  if (side >= 218) {
+    const leftSide = card.left > petState.w - card.right;
+    return { x: leftSide ? card.left / 2 : (card.right + petState.w) / 2, y: petRand(petState.h * 0.3, petState.h * 0.62) };
+  }
+  const bottom = petState.h - card.bottom;
+  if (bottom >= 104) return { x: petState.w / 2, y: 14 };
+  const top = card.top;
+  if (top >= 104) return { x: petState.w / 2, y: petState.h - 96 };
+  return { x: petState.w * 0.5, y: 20 };
+}
+
+function petWaitArrive(a, b, cb, tries = 0) {
+  const okA = Math.abs(a.x - a.targetX) < 8 && Math.abs(a.y - a.targetY) < 12;
+  const okB = Math.abs(b.x - b.targetX) < 8 && Math.abs(b.y - b.targetY) < 12;
+  if ((okA && okB) || tries > 70) return cb();
+  setTimeout(() => petWaitArrive(a, b, cb, tries + 1), 110);
+}
+
+function petChatterScene() {
+  if (!petState.running || petState.talking) return;
+  const pool = petState.items.filter(it => !it.hidden);
+  if (pool.length < 2) return;
+  const a = petPick(pool);
+  let b = petPick(pool);
+  if (a === b) b = pool[(pool.indexOf(a) + 1) % pool.length];
+  petState.talking = true;
+  a.busy = b.busy = true;
+  [a, b].forEach((it) => {
+    it.el.classList.remove("resting", "thinking", "walking", "hurrying");
+    it.state = "idle";
+  });
+  const spot = petMeetingSpot();
+  petMoveTo(a, spot.x - 46, spot.y, "walk");
+  petMoveTo(b, spot.x + 46, spot.y, "walk");
+  petWaitArrive(a, b, () => {
+    if (!petState.running) { petState.talking = false; return; }
+    a.dir = 1; b.dir = -1;
+    petPlace(a); petPlace(b);
+    petPose(a, "happy");
+    petPose(b, "surprised");
+    const name = petUserName();
+    const ca = petChatter(a.id);
+    const cb = petChatter(b.id);
+    const lineA = petPick(ca.about).replace(/\{user\}/g, name);
+    const lineB = petPick(cb.reply);
+    petSay(a, lineA, 5200);
+    const t1 = setTimeout(() => petSay(b, lineB, 4600, { pose: "happy" }), 1700);
+    const t2 = setTimeout(() => {
+      petHideBubbles();
+      [a, b].forEach((it) => {
+        it.busy = false;
+        it.state = "idle";
+        it.el.classList.remove("resting", "thinking");
+        petPose(it, "idle");
+        it.nextAt = performance.now() + petRand(1500, 4500);
+      });
+      petState.talking = false;
+    }, 6500);
+    petState.sayTimers.push(t1, t2);
+  });
+}
+
+function petDirector() {
+  if (!petState.running) return;
+  if (!petState.talking && !document.hidden) {
+    const r = Math.random();
+    if (r < 0.42) petChatterScene();
+    else if (r < 0.68) {
+      const it = petPick(petState.items.filter(x => !x.busy));
+      if (it) petThink(it);
+    } else {
+      const it = petPick(petState.items.filter(x => !x.busy));
+      if (it) petJump(it);
+    }
+  }
+  petState.director = setTimeout(petDirector, petRand(2800, 5200));
+}
+
+function obStartPets() {
+  const wrap = $("#ob-pets");
+  if (!wrap) return;
+  obBuildPets();
+  petState.w = window.innerWidth;
+  petState.h = window.innerHeight;
+  petState.running = true;
+  wrap.classList.add("on");
+  petState.items.forEach((it) => {
+    const size = Math.round(82 * it.scale);
+    it.el.style.width = `${size}px`;
+    it.el.style.height = `${size}px`;
+    it.it = it;
+    const start = petFreeSpot(size, size);
+    if (!it.placed) {
+      it.x = start.x;
+      it.y = start.y;
+      it.targetX = it.x;
+      it.targetY = it.y;
+      it.placed = true;
+    }
+    petPose(it, "idle");
+    petPlace(it);
+    it.el.classList.add("walking");
+    it.state = "walking";
+    const goal = petFreeSpot(size, size);
+    it.targetX = goal.x;
+    it.targetY = goal.y;
+    it.nextAt = performance.now() + petRand(1500, 4000);
+    it.busy = false;
+  });
+  if (petState.raf) cancelAnimationFrame(petState.raf);
+  let last = performance.now();
+  const step = (now) => {
+    if (!petState.running) return;
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    petState.w = window.innerWidth;
+    petState.h = window.innerHeight;
+    const card = $(".onboard-card")?.getBoundingClientRect();
+    petState.items.forEach((it) => {
+      const pw = it.el.offsetWidth || 82;
+      const ph = it.el.offsetHeight || 82;
+      if (it.state === "walking" || it.state === "running") {
+        const speed = it.state === "running" ? it.speed * 1.85 : it.speed;
+        const dx = it.targetX - it.x;
+        const dy = it.targetY - it.y;
+        if (Math.abs(dx) > 3) {
+          it.dir = dx < 0 ? -1 : 1;
+          it.x += Math.sign(dx) * Math.min(Math.abs(dx), speed * dt);
+        }
+        if (Math.abs(dy) > 3) it.y += Math.sign(dy) * Math.min(Math.abs(dy), speed * 0.55 * dt);
+        it.frameT += dt;
+        if (it.frameT > (it.state === "running" ? 0.09 : 0.14)) {
+          it.frameT = 0;
+          it.frame = (it.frame + 1) % OB_PET_WALK.length;
+          petPose(it, it.state === "running" ? OB_PET_RUN[it.frame] : OB_PET_WALK[it.frame]);
+        }
+        if (Math.abs(dx) <= 3 && Math.abs(dy) <= 3) {
+          it.state = "idle";
+          it.el.classList.remove("walking", "hurrying");
+          petPose(it, "idle");
+          it.nextAt = performance.now() + petRand(1200, 4300);
+        }
+      } else if (it.hop > 0 || it.hopV > 0) {
+        it.hopV -= 920 * dt;
+        it.hop = Math.max(0, it.hop + it.hopV * dt);
+        if (it.hop <= 0 && it.hopV < 0) { it.hop = 0; it.hopV = 0; }
+      } else if (it.state === "idle" && !it.busy && now > it.nextAt) {
+        petWander(it);
+      } else if ((it.state === "resting" || it.state === "thinking") && !it.busy && now > it.nextAt) {
+        it.state = "idle";
+        it.el.classList.remove("resting", "thinking");
+        petPose(it, "idle");
+        it.nextAt = performance.now() + petRand(900, 2600);
+      }
+      // soft avoidance: never stand on top of another character
+      petState.items.forEach((other) => {
+        if (other === it) return;
+        if (Math.abs(other.x - it.x) < 22 && Math.abs(other.y - it.y) < 14 && it.state !== "walking") {
+          it.x += it.x < other.x ? -18 : 18;
+        }
+      });
+      petPlace(it);
+    });
+    petState.raf = requestAnimationFrame(step);
+  };
+  petState.raf = requestAnimationFrame(step);
+  clearTimeout(petState.director);
+  petState.director = setTimeout(petDirector, petRand(2600, 4800));
+}
+
+function obStopPets() {
+  petState.running = false;
+  petState.talking = false;
+  if (petState.raf) cancelAnimationFrame(petState.raf);
+  clearTimeout(petState.director);
+  petState.sayTimers.forEach(clearTimeout);
+  petState.sayTimers = [];
+  petState.raf = 0;
+  petState.director = 0;
+  $("#ob-pets")?.classList.remove("on");
+  petState.items.forEach((it) => {
+    clearTimeout(it.sayTimer);
+    it.busy = false;
+    it.el.classList.remove("talking", "thinking", "resting", "walking", "hurrying");
+  });
+}
+
+function obPetGreet(id, it) {
+  const p = obPetProfile(id);
+  const line = obLine("intros", id, p.name) || p.tagline || "Hi!";
+  petHideBubbles();
+  petSay(it, line, Math.max(3200, Math.min(9000, line.length * 95)), { pose: "happy" });
+  if (!petState.talking) {
+    it.el.classList.remove("walking", "hurrying", "resting");
+    it.state = "idle";
+    it.nextAt = performance.now() + 4200;
+  }
+  speak(line, p);
+  setTimeout(() => {
+    if (it.state === "idle" || it.state === "thinking") petPose(it, "idle");
+  }, 1200);
 }
 
 function showOnboarding() {
@@ -1442,14 +2256,18 @@ function showOnboarding() {
   $("#app").classList.add("hidden");
   $("#onboard").classList.remove("hidden");
   S.ob = { step: 1, faceShots: [], faceUploaded: false, voiceReady: S.voiceCount > 0, busy: false };
+  S.obLastSpokenStep = 0;
   obClearFace();
   $("#ob-name").value = S.userName || "";
-  $("#ob-lang").value = S.userLanguage || "auto";
-  $("#ob-voice-path").textContent = `${S.voiceDir || "aura\\Voice profile"}\\models\\`;
+  syncLanguageSelects();
+  $("#ob-voice-path").textContent = `${S.voiceDir || "pixi\\Voice profile"}\\models\\`;
   $("#ob-app-lock").checked = !!S.appLock;
   $("#ob-pin").value = "";
 
   const active = S.personas.find(p => p.id === S.personaId) || S.personas[0] || {};
+  const activeKey = (active.name || "").toLowerCase();
+  S.obPersonaKey = OB_PRESETS[activeKey] ? activeKey : (active.voice_id && OB_PRESETS[active.voice_id] ? active.voice_id : null);
+  S.obAvatarUrl = active.avatar_img || OB_PRESETS[S.obPersonaKey || "pixi"].avatar_img;
   if (active.name) {
     $("#ob-persona-name").value = active.name;
     $("#ob-role").value = active.role || OB_PRESETS.pixi.role;
@@ -1457,16 +2275,16 @@ function showOnboarding() {
     $("#ob-prompt").value = active.system_prompt || "";
     $("#ob-color").value = active.color || "#22d3ee";
     $("#ob-avatar").value = active.avatar || active.name[0];
-    const key = (active.name || "").toLowerCase();
-    $$(".ob-preset").forEach(b => b.classList.toggle("active", b.dataset.preset === key));
+    $$(".ob-preset").forEach(b => b.classList.toggle("active", b.dataset.preset === S.obPersonaKey));
   } else {
-    obApplyPreset("pixi");
+    obApplyPreset("pixi", { silent: true });
   }
-  fillVoiceSelect("ob-voice", active.voice_id || "pixi");
-  renderAvatarGallery("ob-avatar-gallery", active.avatar_img || S.selectedAvatar || "/static/avatars/pixi.webp");
-  wireAvatarGallery("ob-avatar-gallery", (url)=>{ S.selectedAvatar = url; });
-  S.selectedAvatar = active.avatar_img || S.selectedAvatar || "/static/avatars/pixi.webp";
+  fillVoiceSelect("ob-voice", active.voice_id || OB_PRESETS[S.obPersonaKey || "pixi"].voice_id || "pixi");
+  renderAvatarGallery("ob-avatar-gallery", S.obAvatarUrl);
+  wireAvatarGallery("ob-avatar-gallery", (url) => { S.selectedAvatar = url; S.obAvatarUrl = url; obUpdatePreview(); });
+  S.selectedAvatar = S.obAvatarUrl;
   obVoiceStatus();
+  obUpdatePreview();
   obRenderStep();
 }
 
@@ -1494,8 +2312,15 @@ function obRenderStep() {
     : step === 3 ? "You can skip this and add face photos later."
     : step === 4 ? "Optional, but recommended for spoken commands."
     : "");
+  if (step === 1) obStartPets(); else obStopPets();
   if (step === 3) obStartCamera(); else obStopCamera();
   if (step === 5) obRenderSummary();
+  if (Number(S.obLastSpokenStep) !== step) {
+    S.obLastSpokenStep = step;
+    obNarrateStep(step);
+  }
+  // Warm the next step's voice so it plays with less delay.
+  if (step < 5) obPrefetchStep(step + 1);
 }
 
 function obRenderSummary() {
@@ -1576,6 +2401,189 @@ async function obUploadFace() {
   return true;
 }
 
+const VOICE_SENTENCES = {
+  en: [
+    "PIXI, open my project folder and tell me what changed today.",
+    "The quick brown fox jumps over the lazy dog while the system checks the microphone.",
+    "Atlas, set a reminder for nine tomorrow morning and read it back to me.",
+  ],
+  hi: [
+    "à¤ªà¤¿à¤•à¥à¤¸à¥€, à¤®à¥‡à¤°à¤¾ à¤ªà¥à¤°à¥‹à¤œà¥‡à¤•à¥à¤Ÿ à¤«à¤¼à¥‹à¤²à¥à¤¡à¤° à¤–à¥‹à¤²à¥‹ à¤”à¤° à¤¬à¤¤à¤¾à¤“ à¤†à¤œ à¤•à¥à¤¯à¤¾ à¤¬à¤¦à¤²à¤¾ à¤¹à¥ˆà¥¤",
+    "à¤†à¤œ à¤¸à¥à¤¬à¤¹ à¤®à¥Œà¤¸à¤® à¤¸à¤¾à¤«à¤¼ à¤¥à¤¾ à¤”à¤° à¤®à¥ˆà¤‚à¤¨à¥‡ à¤…à¤ªà¤¨à¤¾ à¤ªà¥‚à¤°à¤¾ à¤•à¤¾à¤® à¤¸à¤®à¤¯ à¤ªà¤° à¤ªà¥‚à¤°à¤¾ à¤•à¤¿à¤¯à¤¾à¥¤",
+    "à¤®à¥€à¤°à¤¾, à¤•à¤² à¤¸à¥à¤¬à¤¹ à¤¨à¥Œ à¤¬à¤œà¥‡ à¤•à¤¾ à¤°à¤¿à¤®à¤¾à¤‡à¤‚à¤¡à¤° à¤²à¤—à¤¾à¤“ à¤”à¤° à¤®à¥à¤à¥‡ à¤¯à¤¾à¤¦ à¤¦à¤¿à¤²à¤¾à¤¨à¤¾à¥¤",
+  ],
+  ur: [
+    "Ù¾Ú©Ø³ÛŒØŒ Ù…ÛŒØ±Ø§ Ù¾Ø±ÙˆØ¬ÛŒÚ©Ù¹ ÙÙˆÙ„ÚˆØ± Ú©Ú¾ÙˆÙ„Ùˆ Ø§ÙˆØ± Ø¨ØªØ§Ø¤ Ø¢Ø¬ Ú©ÛŒØ§ Ø¨Ø¯Ù„Ø§ ÛÛ’Û”",
+    "Ø¢Ø¬ ØµØ¨Ø­ Ù…ÙˆØ³Ù… ØµØ§Ù ØªÚ¾Ø§ Ø§ÙˆØ± Ù…ÛŒÚº Ù†Û’ Ø§Ù¾Ù†Ø§ Ø³Ø§Ø±Ø§ Ú©Ø§Ù… ÙˆÙ‚Øª Ù¾Ø± Ù…Ú©Ù…Ù„ Ú©ÛŒØ§Û”",
+    "Ù…ÛŒØ±Ø§ØŒ Ú©Ù„ ØµØ¨Ø­ Ù†Ùˆ Ø¨Ø¬Û’ Ú©Ø§ ÛŒØ§Ø¯ Ø¯ÛØ§Ù†ÛŒ Ù„Ú¯Ø§Ø¤ Ø§ÙˆØ± Ù…Ø¬Ú¾Û’ ÛŒØ§Ø¯ Ø¯Ù„Ø§Ù†Ø§Û”",
+  ],
+  roman: [
+    "Pixi, mera project folder kholo aur batao aaj kya badla hai.",
+    "Aaj subah mausam saaf tha aur maine apna poora kaam waqt par poora kiya.",
+    "Mira, kal subah nau baje ka reminder lagao aur mujhe yaad dilana.",
+  ],
+};
+
+function voiceSentences() {
+  return VOICE_SENTENCES[uiLang()] || VOICE_SENTENCES.en;
+}
+
+let voiceRecActive = null;
+let voiceRecCancel = null;
+
+let _pendingSpeak = null;
+function queueSpeak(text, persona) { _pendingSpeak = { text, persona }; }
+function flushPendingSpeak() {
+  if (!_pendingSpeak) return;
+  const p = _pendingSpeak;
+  _pendingSpeak = null;
+  speak(p.text, p.persona);
+}
+["pointerdown", "keydown", "touchstart"].forEach((evt) => {
+  window.addEventListener(evt, flushPendingSpeak, { passive: true });
+});
+
+function closeVoiceModal() {
+  $("#voice-modal")?.classList.add("hidden");
+  if (voiceRecCancel) { const fn = voiceRecCancel; voiceRecCancel = null; fn(); }
+}
+
+function promptVoiceSamples(count = 3) {
+  return new Promise((resolve, reject) => {
+    const modal = $("#voice-modal");
+    const sentences = voiceSentences();
+    const total = Math.min(count, sentences.length);
+    let idx = 0;
+    const samples = [];
+    let done = false;
+    let cancelled = false;
+    let busy = false;
+
+    const startBtn = $("#voice-start");
+    const closeBtn = $("#voice-modal-close");
+    const cancelBtn = $("#voice-cancel");
+    const hearBtn = $("#voice-hear");
+    const status = $("#voice-rec-status");
+    const fill = $("#voice-meter-fill");
+    const dots = $$("#voice-rec-dots b");
+
+    const cleanup = () => {
+      startBtn.onclick = closeBtn.onclick = cancelBtn.onclick = hearBtn.onclick = null;
+      voiceRecActive = null;
+      voiceRecCancel = null;
+      clearInterval(modal._meter);
+      modal.classList.add("hidden");
+    };
+    const finish = (err) => {
+      if (done) return;
+      done = true;
+      if (!cancelled && voiceRecActive) {
+        try { stopRecording(voiceRecActive).catch(() => {}); } catch { /* noop */ }
+        voiceRecActive = null;
+      }
+      cleanup();
+      if (err) reject(err);
+      else resolve(samples);
+    };
+    voiceRecCancel = () => {
+      if (done) return;
+      cancelled = true;
+      done = true;
+      if (voiceRecActive) {
+        try { stopRecording(voiceRecActive).catch(() => {}); } catch { /* noop */ }
+        voiceRecActive = null;
+        S.busy = false;
+      }
+      cleanup();
+      reject(new Error("Recording cancelled."));
+    };
+
+    const render = () => {
+      $("#voice-rec-count").textContent = `Sample ${idx + 1} of ${total}`;
+      $("#voice-sentence").textContent = sentences[idx];
+      dots.forEach((d, i) => {
+        d.classList.toggle("done", i < idx);
+        d.classList.toggle("active", i === idx);
+      });
+      fill.style.width = "0%";
+      status.className = "voice-rec-status";
+      status.textContent = "Press start, then read the sentence in a natural voice.";
+      startBtn.disabled = false;
+      startBtn.textContent = idx === 0 ? "Start recording" : "Record next sample";
+      startBtn.classList.add("primary");
+    };
+
+    const recordOne = async () => {
+      if (busy || done) return;
+      busy = true;
+      startBtn.disabled = true;
+      startBtn.textContent = "Recording...";
+      status.className = "voice-rec-status recording";
+      status.textContent = "Recording now - read the sentence exactly as shown.";
+      const started = performance.now();
+      const ms = 4200;
+      clearInterval(modal._meter);
+      modal._meter = setInterval(() => {
+        const pct = Math.min(100, ((performance.now() - started) / ms) * 100);
+        fill.style.width = `${pct}%`;
+      }, 80);
+      try {
+        S.busy = true;
+        const rec = await startRecording();
+        voiceRecActive = rec;
+        await new Promise(r => setTimeout(r, ms));
+        const blob = await stopRecording(rec);
+        voiceRecActive = null;
+        S.busy = false;
+        if (done || cancelled) return;
+        clearInterval(modal._meter);
+        fill.style.width = "100%";
+        if (!blob || blob.size < 5000) {
+          busy = false;
+          status.className = "voice-rec-status";
+          status.textContent = "That sample was too quiet or too short. Try again a little louder.";
+          startBtn.disabled = false;
+          startBtn.textContent = "Try again";
+          return;
+        }
+        samples.push(blob);
+        idx += 1;
+        busy = false;
+        if (idx >= total) {
+          status.className = "voice-rec-status good";
+          status.textContent = "Three samples captured. Building your voiceprint...";
+          finish(null);
+        } else {
+          setTimeout(render, 450);
+        }
+      } catch (err) {
+        busy = false;
+        S.busy = false;
+        clearInterval(modal._meter);
+        status.className = "voice-rec-status";
+        status.textContent = err?.name === "NotAllowedError"
+          ? "Microphone permission was denied. Allow it for this site and try again."
+          : (err.message || "Could not record. Try again.");
+        startBtn.disabled = false;
+        startBtn.textContent = "Try again";
+      }
+    };
+
+    startBtn.onclick = recordOne;
+    closeBtn.onclick = cancelBtn.onclick = () => {
+      if (voiceRecCancel) voiceRecCancel();
+    };
+    hearBtn.onclick = () => {
+      if (S.busy) return;
+      const p = (S.personas || []).find(x => x.id === S.personaId) || (obCurrentProfile ? obCurrentProfile() : null);
+      speak(sentences[idx], p);
+    };
+
+    modal.classList.remove("hidden");
+    render();
+  });
+}
+
 async function obRecordVoice() {
   const name = $("#ob-name").value.trim() || "owner";
   const btn = $("#ob-voice-record");
@@ -1583,9 +2591,9 @@ async function obRecordVoice() {
   btn.disabled = true;
   const status = $("#ob-voice-status");
   status.className = "ob-status";
-  status.textContent = "Recording three samples. Speak naturally each time...";
+  status.textContent = "Read the three sentences in the recording window...";
   try {
-    const samples = await recordClips(3, 4000, "voice sample");
+    const samples = await promptVoiceSamples(3);
     const form = new FormData();
     form.append("name", name);
     samples.forEach((s, i) => form.append("files", s, `sample-${i}.wav`));
@@ -1675,7 +2683,7 @@ async function obFinish() {
     persona_prompt: $("#ob-prompt").value.trim(),
     persona_color: $("#ob-color").value,
     persona_avatar: $("#ob-avatar").value.trim(),
-    persona_avatar_img: S.selectedAvatar || "/static/avatars/pixi.webp",
+    persona_avatar_img: S.selectedAvatar || "/api/characters/pixi/images/avatar.webp",
     persona_voice_id: $("#ob-voice")?.value || "pixi",
     app_lock: appLock,
     pin,
@@ -1739,6 +2747,12 @@ async function clearConversation() {
 }
 
 function bind() {
+  /* language: every page, one setting */
+  fillLanguageSelects();
+  $$(".lang-select").forEach((sel) => {
+    sel.addEventListener("change", () => applyLanguage(sel.value));
+  });
+
   /* onboarding */
   $("#ob-next").onclick = obNext;
   $("#ob-back").onclick = obBack;
@@ -1760,6 +2774,10 @@ function bind() {
   $("#ob-presets").addEventListener("click", (e) => {
     const btn = e.target.closest(".ob-preset");
     if (btn) obApplyPreset(btn.dataset.preset);
+  });
+  ["#ob-persona-name", "#ob-role", "#ob-tagline", "#ob-color", "#ob-voice"].forEach((sel) => {
+    const el = $(sel);
+    if (el) el.addEventListener(sel === "#ob-voice" ? "change" : "input", obUpdatePreview);
   });
   $("#ob-app-lock").addEventListener("change", obRenderSummary);
   $("#rerun-onboarding").onclick = rerunOnboarding;
@@ -1816,15 +2834,23 @@ function bind() {
   });
   $("#voice-channel").addEventListener("click", () => talk($("#voice-channel")));
   $("#voice-clear").onclick = clearConversation;
-  $("#lang").value = S.lang;
-  $("#lang").onchange = () => { S.lang = $("#lang").value; localStorage.setItem("pixi_lang", S.lang); };
+  syncLanguageSelects();
   $("#tts-toggle").onclick = () => {
     S.tts = !S.tts;
     localStorage.setItem("pixi_tts", S.tts ? "1" : "0");
     setTtsUi();
-    if (!S.tts) window.speechSynthesis?.cancel();
+    if (!S.tts) stopSpeech();
   };
   setTtsUi();
+  $("#set-neural-tts").onchange = (e) => {
+    S.neuralTts = !!e.target.checked;
+    localStorage.setItem("pixi_neural_tts", S.neuralTts ? "1" : "0");
+    stopSpeech();
+    toast(S.neuralTts ? "Neural character voices on." : "Using browser voices.", "ok");
+  };
+  $("#voice-modal").addEventListener("click", (e) => {
+    if (e.target.id === "voice-modal" && !S.busy) closeVoiceModal();
+  });
 
   /* top nav */
   $("#open-settings").onclick = openSettings;
@@ -1910,7 +2936,7 @@ function bind() {
     try {
       const r = await api("/api/settings/test", { method: "POST" });
       if (r.ok) {
-        const src = r.source === "env" ? "  /  from aura/.env" : r.source === "settings" ? "  /  from Settings" : "";
+        const src = r.source === "env" ? "  /  from pixi/.env" : r.source === "settings" ? "  /  from Settings" : "";
         toast(`Key works  /  ${r.model || "grok"}${src}`, "ok");
       } else {
         toast(`Key check failed: ${r.error || "unknown error"}`, "bad");
@@ -1923,7 +2949,7 @@ function bind() {
     const name = $("#voice-new-name").value.trim();
     if (!name) return toast("Enter a name first.", "bad");
     try {
-      const samples = await recordClips(3);
+      const samples = await promptVoiceSamples(3);
       const form = new FormData();
       form.append("name", name);
       samples.forEach((s, i) => form.append("files", s, `s${i}.wav`));
@@ -2009,3 +3035,4 @@ async function boot() {
 }
 
 window.addEventListener("load", boot);
+
