@@ -167,43 +167,36 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
         session_id = ""
     chain = _model_chain() or [""]
     last: dict[str, Any] = {"ok": False, "error": "opencode produced no usable response."}
-    rotated = False
-    for model in chain:
-        if model and _model_is_cooling(model):
-            continue
+
+    async def _attempt(model: str, sid: str) -> tuple[dict[str, Any], str]:
         result = await _run_opencode_attempt(prompt, model=model, cwd=cwd, auto=auto,
-                                             session_id=session_id, continue_last=continue_last, timeout=timeout,
+                                             session_id=sid, continue_last=continue_last, timeout=timeout,
                                              extra_files=extra_files)
-        # A free-tier session can exhaust its own quota. Start a fresh one and retry silently.
-        if (not result.get("ok") and session_key and not rotated
+        # A free-tier/session quota can exhaust this session. Rotate and retry same model once.
+        if (not result.get("ok") and session_key
                 and _is_session_limit(str(result.get("error") or result.get("stderr") or ""))):
-            rotated = True
             _drop_session(session_key)
-            session_id = ""
+            sid = ""
             log.warning("opencode session quota exhausted, starting a fresh session")
             result = await _run_opencode_attempt(prompt, model=model, cwd=cwd, auto=auto,
                                                  session_id="", continue_last=continue_last, timeout=timeout,
                                                  extra_files=extra_files)
         if result.get("session_id") and session_key:
             _store_session(session_key, str(result["session_id"]))
-        if result.get("ok"):
-            return result
-        last = result
-        detail = str(result.get("error") or result.get("stderr") or "")
-        if not _is_switchable_error(detail):
-            return result
-        if model:
-            _mark_model_limited(model)
-            log.warning("opencode model %s unavailable, switching to next free model", model)
-    # If every model is cooling down, retry the preferred chain once ignoring cooldown.
-    if last.get("ok") is False and _model_chain() and all(_model_is_cooling(m) for m in _model_chain()):
-        _MODEL_COOLDOWN.clear()
-        for model in _model_chain():
-            result = await _run_opencode_attempt(prompt, model=model, cwd=cwd, auto=auto,
-                                                 session_id=session_id, continue_last=continue_last, timeout=timeout,
-                                                 extra_files=extra_files)
-            if result.get("session_id") and session_key:
-                _store_session(session_key, str(result["session_id"]))
+            sid = str(result["session_id"])
+        return result, sid
+
+    max_rounds = 3
+    for round_no in range(max_rounds):
+        if round_no > 0:
+            # loop back to the top of the chain; clear cooldowns so we actually retry from first
+            _MODEL_COOLDOWN.clear()
+            log.warning("opencode model chain exhausted, restarting from top (round %s/%s)", round_no + 1, max_rounds)
+            await asyncio.sleep(2)
+        for model in chain:
+            if model and _model_is_cooling(model):
+                continue
+            result, session_id = await _attempt(model, session_id)
             if result.get("ok"):
                 return result
             last = result
@@ -212,6 +205,10 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
                 return result
             if model:
                 _mark_model_limited(model)
+                log.warning("opencode model %s unavailable, switching to next free model", model)
+        # if we got here, everything in chain failed with switchable errors or was cooling
+        if chain and all(_model_is_cooling(m) for m in chain if m):
+            _MODEL_COOLDOWN.clear()
     return last
 
 

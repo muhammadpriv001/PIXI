@@ -38,6 +38,10 @@ create table if not exists personas (
   avatar_img text not null default '',
   color text not null default '#7dd3fc',
   skillset text not null default '',
+  monitor_enabled integer not null default 0,
+  monitor_interval_min integer not null default 30,
+  monitor_prompt text not null default '',
+  monitor_last_run integer not null default 0,
   is_active integer not null default 0,
   created_at integer not null,
   updated_at integer not null
@@ -305,6 +309,14 @@ def init() -> None:
             conn.execute("alter table personas add column skillset text not null default ''")
         if "gender" not in cols:
             conn.execute("alter table personas add column gender text not null default ''")
+        if "monitor_enabled" not in cols:
+            conn.execute("alter table personas add column monitor_enabled integer not null default 0")
+        if "monitor_interval_min" not in cols:
+            conn.execute("alter table personas add column monitor_interval_min integer not null default 30")
+        if "monitor_prompt" not in cols:
+            conn.execute("alter table personas add column monitor_prompt text not null default ''")
+        if "monitor_last_run" not in cols:
+            conn.execute("alter table personas add column monitor_last_run integer not null default 0")
         # Backfill gender for the built-in characters.
         for pid, gender in {"pixi": "female", "atlas": "male", "nova": "female",
                             "mira": "female", "vega": "female", "kai": "male"}.items():

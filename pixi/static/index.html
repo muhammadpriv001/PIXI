@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
-<link rel="stylesheet" href="/static/style.css?v=3.16" />
+<link rel="stylesheet" href="/static/style.css?v=6.7" />
 </head>
 <body>
 
@@ -276,7 +276,6 @@
         <i></i><span>Mood</span><b id="mood-label">calm</b>
       </span>
       <button class="chip-btn" id="mode-toggle" title="Switch between the new bridge and classic chat">New mode</button>
-      <button class="chip-btn" id="float-toggle" title="Compact floating mode">Floating</button>
       <button class="chip-btn" id="awareness-toggle" title="Ambient awareness" aria-pressed="false">Awareness</button>
       <button class="icon-btn" id="open-characters" title="Characters">
         <svg viewBox="0 0 24 24"><path d="M12 12a4 4 0 1 0-4-4 4 4 0 0 0 4 4Zm0 2c-3.3 0-6 1.7-6 3.8V20h12v-2.2c0-2.1-2.7-3.8-6-3.8Z"/></svg>
@@ -348,13 +347,17 @@
           <button class="orb" id="orb" title="Hold to talk">
             <canvas id="orb-canvas" class="orb-canvas" width="320" height="320" aria-hidden="true"></canvas>
           </button>
-          <div class="orb-status" id="orb-status">SYSTEM READY</div>
-          <div class="orb-sub" id="orb-sub">Your voice opens the channel.</div>
+          <div class="orb-copy">
+            <div class="orb-status" id="orb-status">SYSTEM READY</div>
+            <div class="orb-sub" id="orb-sub">Your voice opens the channel.</div>
+          </div>
         </div>
       </div>
 
       <div class="persona-strip">
+        <button class="persona-nav" id="persona-prev" aria-label="Previous characters" title="Previous">&#9664;</button>
         <div id="persona-strip-list" class="persona-strip-list"></div>
+        <button class="persona-nav" id="persona-next" aria-label="Next characters" title="Next">&#9654;</button>
         <button class="persona add" id="new-persona" title="New character">+</button>
       </div>
 
@@ -655,6 +658,14 @@
       <label class="field"><span>Tagline</span><input id="p-tagline" placeholder="One line that captures them." /></label>
       <label class="field"><span>Looks (for AI creation)</span><input id="p-looks" placeholder="e.g. teal hair, hoodie, antenna, cute cyber friend" /></label>
       <label class="field"><span>Skillset (what this character can do)</span><textarea id="p-skillset" rows="3" placeholder="e.g. Windows control, apps, files, PowerShell commands, troubleshooting"></textarea></label>
+      <div class="monitor-box">
+        <label class="monitor-toggle"><input type="checkbox" id="p-monitor-enabled" /> <span>Periodic monitor (System Monitor)</span></label>
+        <p class="muted small">When enabled, this character periodically checks something in the background and alerts the manager only if something critical is found. The character will be named <b>System Monitor</b>.</p>
+        <div class="row monitor-fields">
+          <label class="field"><span>Check every (minutes)</span><input id="p-monitor-interval" type="number" min="1" max="1440" value="30" /></label>
+          <label class="field grow"><span>What to monitor / check</span><input id="p-monitor-prompt" placeholder="e.g. Check CPU/RAM/disk and running errors; alert only if critical." /></label>
+        </div>
+      </div>
       <label class="field"><span>Personality / type</span><textarea id="p-prompt" rows="4" placeholder="Basic persona or type. AI will build the full character."></textarea></label>
       <div class="row">
         <label class="field grow"><span>Language</span>
@@ -731,7 +742,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=3.18"></script>
+<script src="/static/app.js?v=6.7"></script>
 </body>
 </html>
 
