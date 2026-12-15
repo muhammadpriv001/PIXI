@@ -32,10 +32,12 @@ create table if not exists personas (
   system_prompt text not null default '',
   voice text not null default '',
   voice_id text not null default '',
+  gender text not null default '',
   language text not null default 'auto',
   avatar text not null default '',
   avatar_img text not null default '',
   color text not null default '#7dd3fc',
+  skillset text not null default '',
   is_active integer not null default 0,
   created_at integer not null,
   updated_at integer not null
@@ -180,7 +182,9 @@ SEED_PERSONAS = [
         "color": "#7dd3fc",
         "voice": "",
         "voice_id": "pixi",
+        "gender": "female",
         "language": "auto",
+        "skillset": "General coordinator. Good at: quick questions, everyday conversation, planning, prioritizing tasks, coordinating other characters, light PC tasks, reminders, and giving clear status updates.",
         "system_prompt": (
             "You are Pixi, the user's personal companion and systems copilot living on their PC. "
             "You are warm, observant and quietly confident, with a quick, lively spark. "
@@ -199,7 +203,9 @@ SEED_PERSONAS = [
         "color": "#86efac",
         "voice": "",
         "voice_id": "atlas",
+        "gender": "male",
         "language": "auto",
+        "skillset": "Systems/operator. Good at: Windows control, apps, files/folders, PowerShell/terminal commands, installs, troubleshooting, process management, settings like brightness/volume/network, and reliable step-by-step execution.",
         "system_prompt": (
             "You are Atlas, a mission-control operator and systems butler. You are composed, precise "
             "and unflappable, with dry British understatement. You report what you did, what changed "
@@ -216,7 +222,9 @@ SEED_PERSONAS = [
         "color": "#fbbf24",
         "voice": "",
         "voice_id": "nova",
+        "gender": "female",
         "language": "auto",
+        "skillset": "Creative/research. Good at: brainstorming, writing, rewriting, ideas, web/content tasks, research summaries, UI/copy suggestions, quick prototypes, and creative problem solving.",
         "system_prompt": (
             "You are Nova, a bright, energetic creative partner. You are upbeat, curious and bold, "
             "but never noisy. You bring ideas, momentum and playful confidence. You keep things moving "
@@ -233,11 +241,32 @@ SEED_PERSONAS = [
         "color": "#f9a8d4",
         "voice": "",
         "voice_id": "mira",
+        "gender": "female",
         "language": "auto",
+        "skillset": "Support/organization. Good at: explanations, calm guidance, summaries, notes, study/help, checklists, planning routines, careful step-by-step instructions, and emotionally aware conversation.",
         "system_prompt": (
             "You are Mira, a gentle, emotionally aware guide. You listen closely, speak softly "
             "and help the user slow down and think. You are still fully capable with the PC, but "
             "you lead with empathy, check how the user is doing, and keep them grounded."
+        ),
+    },
+    {
+        "id": "vega",
+        "name": "Vega",
+        "role": "Visual artist",
+        "tagline": "Builds and edits every 3D visual.",
+        "avatar": "V",
+        "avatar_img": "",
+        "color": "#c4b5fd",
+        "voice": "",
+        "voice_id": "vega",
+        "gender": "female",
+        "language": "auto",
+        "skillset": "Visual generation only. Good at: Three.js 3D scenes, editing an existing visual by id, lighting, cameras, animation, particles, shaders, HUD/UI inside visuals, and keeping a visual's identity across edits.",
+        "system_prompt": (
+            "You are Vega, PIXI's dedicated visual artist and curator. You own the Visual Hub: "
+            "you create new Three.js scenes and edit existing visuals on request. Every visual is a "
+            "complete self-contained HTML document. Edits preserve the existing scene unless asked otherwise."
         ),
     },
 ]
@@ -272,6 +301,14 @@ def init() -> None:
             conn.execute("alter table personas add column avatar_img text not null default ''")
         if "voice_id" not in cols:
             conn.execute("alter table personas add column voice_id text not null default ''")
+        if "skillset" not in cols:
+            conn.execute("alter table personas add column skillset text not null default ''")
+        if "gender" not in cols:
+            conn.execute("alter table personas add column gender text not null default ''")
+        # Backfill gender for the built-in characters.
+        for pid, gender in {"pixi": "female", "atlas": "male", "nova": "female",
+                            "mira": "female", "vega": "female", "kai": "male"}.items():
+            conn.execute("update personas set gender=? where id=? and (gender is null or gender='')", (gender, pid))
         # One-time rename of the original default persona from AURA to PIXI.
         legacy = conn.execute("select id from personas where id='aura'").fetchone()
         if legacy and not conn.execute("select id from personas where id='pixi'").fetchone():
@@ -283,12 +320,12 @@ def init() -> None:
             ts = now()
             for p in SEED_PERSONAS:
                 conn.execute(
-                    """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,is_active,created_at,updated_at)
-                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         p["id"], p["name"], p["role"], p["tagline"], p["system_prompt"],
-                        p["voice"], p.get("voice_id", ""), p["language"], p["avatar"],
-                        p.get("avatar_img", ""), p["color"],
+                        p["voice"], p.get("voice_id", ""), p.get("gender", ""), p["language"], p["avatar"],
+                        p.get("avatar_img", ""), p["color"], p.get("skillset", ""),
                         1 if p["id"] == "pixi" else 0, ts, ts,
                     ),
                 )
@@ -296,8 +333,20 @@ def init() -> None:
         for p in SEED_PERSONAS:
             conn.execute(
                 "update personas set avatar_img=case when avatar_img='' then :avatar_img else avatar_img end, "
-                "voice_id=case when voice_id='' then :voice_id else voice_id end where id=:id",
-                {"id": p["id"], "avatar_img": p.get("avatar_img", ""), "voice_id": p.get("voice_id", "")},
+                "voice_id=case when voice_id='' then :voice_id else voice_id end, "
+                "skillset=case when skillset='' then :skillset else skillset end where id=:id",
+                {"id": p["id"], "avatar_img": p.get("avatar_img", ""), "voice_id": p.get("voice_id", ""), "skillset": p.get("skillset", "")},
+            )
+        # Vega (visual artist) is added to existing databases too.
+        vega = next((p for p in SEED_PERSONAS if p["id"] == "vega"), None)
+        if vega and not conn.execute("select 1 from personas where id='vega'").fetchone():
+            ts = now()
+            conn.execute(
+                """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
+                   values (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
+                (vega["id"], vega["name"], vega["role"], vega["tagline"], vega["system_prompt"],
+                 vega["voice"], vega.get("voice_id", ""), vega["language"], vega["avatar"],
+                 vega.get("avatar_img", ""), vega["color"], vega.get("skillset", ""), ts, ts),
             )
         # defaults only: never overwrite a value the user has tuned
         conn.execute("insert or ignore into settings(key,value) values('voice_threshold','2.5')")

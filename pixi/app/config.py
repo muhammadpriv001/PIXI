@@ -15,13 +15,14 @@ SCREENSHOTS = DATA / "screenshots"
 CHARACTERS = DATA / "characters"
 TTS_CACHE = DATA / "tts"
 AVATARS = ROOT / "avatars"
+VISUALS = ROOT / "visuals"
 MODELS = ROOT / "models"
 VOICE_DIR = ROOT / "Voice profile"
 STATIC = ROOT / "static"
 PERSONAS_DIR = ROOT / "personas"
 SKILLSET = ROOT / "skillset.md"
 
-for _p in (DATA, UPLOADS, SCREENSHOTS, MODELS, VOICE_DIR, PERSONAS_DIR, CHARACTERS, AVATARS, TTS_CACHE):
+for _p in (DATA, UPLOADS, SCREENSHOTS, MODELS, VOICE_DIR, PERSONAS_DIR, CHARACTERS, AVATARS, TTS_CACHE, VISUALS):
     _p.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = DATA / "pixi.db"
@@ -70,8 +71,29 @@ XAI_BASE_URL = os.environ.get("XAI_BASE_URL", GROQ_BASE_URL).rstrip("/")
 XAI_MODEL = os.environ.get("XAI_MODEL", GROQ_MODEL)
 XAI_API_KEY = os.environ.get("XAI_API_KEY", "").strip()
 
-# Main brain: opencode CLI (Iceman/default model). Leave empty to use opencode's default.
-OPENCODE_MODEL = os.environ.get("OPENCODE_MODEL", "opencode/iceman-free").strip()
+# Main brain: opencode CLI. OPENCODE_MODEL is the preferred model; OPENCODE_MODELS is the
+# automatic fallback chain (first one that works wins, quotas are handled silently).
+OPENCODE_MODEL = os.environ.get("OPENCODE_MODEL", "opencode/deepseek-v4.1-flash-free").strip()
+OPENCODE_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "OPENCODE_MODELS",
+        ",".join([
+            "opencode/deepseek-v4.1-flash-free",      # priority: free + vision
+            "opencode/iceman-free",
+            "opencode/nemotron-3.5-super-vl-free",
+            "opencode/flint-v1.1-free",
+            "opencode/muse-ember-1.1-free",
+            "opencode/mimo-v2.6-flash-free",
+            "opencode/hy4-flash-free",
+            "opencode/subq-savant-1.4-free",
+            "opencode/nemotron-3.5-lightning-free",
+            "opencode/tidepool-alpha-free",
+        ]),
+    ).split(",")
+    if m.strip()
+]
+OPENCODE_MODEL_COOLDOWN = int(os.environ.get("OPENCODE_MODEL_COOLDOWN", "1800"))
 
 TOKEN_TTL = int(os.environ.get("PIXI_TOKEN_TTL") or os.environ.get("AURA_TOKEN_TTL") or "3600")
 MAX_TOOL_STEPS = int(os.environ.get("PIXI_MAX_STEPS") or os.environ.get("AURA_MAX_STEPS") or "8")

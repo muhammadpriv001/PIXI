@@ -5,6 +5,7 @@ Stores refresh token locally in settings. Requires a Google OAuth client
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import urllib.parse
@@ -175,23 +176,33 @@ async def list_recent_emails(max_items: int = 5) -> list[dict[str, Any]]:
         r = await client.get(GMAIL_LIST_URL, params={"maxResults": str(max_items), "labelIds": "INBOX"}, headers=headers)
         if r.status_code >= 400:
             raise RuntimeError(f"Gmail fetch failed: {r.text[:300]}")
-        msgs = (r.json() or {}).get("messages") or []
-        out = []
-        for m in msgs[:max_items]:
-            mr = await client.get(GMAIL_MSG_URL.format(id=m["id"]), params={"format": "metadata", "metadataHeaders": ["Subject", "From", "Date"]}, headers=headers)
-            if mr.status_code >= 400:
-                continue
-            payload = mr.json() or {}
-            headers_list = ((payload.get("payload") or {}).get("headers") or [])
-            h = {x.get("name", ""): x.get("value", "") for x in headers_list}
-            out.append({
-                "id": payload.get("id"),
-                "threadId": payload.get("threadId"),
-                "from": h.get("From", ""),
-                "subject": h.get("Subject", "(no subject)"),
-                "date": h.get("Date", ""),
-                "snippet": payload.get("snippet", ""),
-            })
+        msgs = ((r.json() or {}).get("messages") or [])[:max_items]
+
+        async def fetch_meta(m: dict[str, Any]) -> dict[str, Any] | None:
+            try:
+                mr = await client.get(
+                    GMAIL_MSG_URL.format(id=m["id"]),
+                    params={"format": "metadata", "metadataHeaders": ["Subject", "From", "Date"]},
+                    headers=headers,
+                )
+                if mr.status_code >= 400:
+                    return None
+                payload = mr.json() or {}
+                headers_list = ((payload.get("payload") or {}).get("headers") or [])
+                h = {x.get("name", ""): x.get("value", "") for x in headers_list}
+                return {
+                    "id": payload.get("id"),
+                    "threadId": payload.get("threadId"),
+                    "from": h.get("From", ""),
+                    "subject": h.get("Subject", "(no subject)"),
+                    "date": h.get("Date", ""),
+                    "snippet": payload.get("snippet", ""),
+                }
+            except Exception:
+                return None
+
+        results = await asyncio.gather(*(fetch_meta(m) for m in msgs))
+        out = [x for x in results if x]
     return out
 
 
