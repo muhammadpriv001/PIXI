@@ -146,12 +146,13 @@ async def spec_from_photo(image_path: str | Path, brief: dict[str, Any]) -> dict
     """Extract the person's key visual features from a photo and build a sprite spec."""
     spec = _fallback_spec(brief)
     notes = []
-    for k in ("name", "role", "type", "looks", "persona", "tagline", "gender"):
+    for k in ("name", "role", "type", "looks", "persona", "tagline", "gender", "hair_style", "outfit", "accessory", "color"):
         if (brief.get(k) or "").strip():
-            notes.append(f"{k}: {brief[k]}")
+            label = "appearance/looks" if k == "looks" else k
+            notes.append(f"{label}: {brief[k]}")
     prompt = PHOTO_ART_DIRECTION
     if notes:
-        prompt += "\n\nExtra notes from the user:\n" + "\n".join(notes)
+        prompt += "\n\nUser-provided character details (respect these, especially appearance/looks, when designing the art):\n" + "\n".join(notes)
     features: dict[str, Any] = {}
     try:
         from . import agent as agent_mod
@@ -296,8 +297,10 @@ async def enrich_spec(brief: dict[str, Any]) -> dict[str, Any]:
     if not grok.has_key():
         return spec
     prompt = {
-        "name": spec["name"], "type": spec["type"], "looks": spec["looks"], "persona": spec["persona"],
-        "voice_id": spec["voice_id"], "color": spec["color"]
+        "name": spec["name"], "type": spec["type"], "role": spec.get("role",""), "tagline": spec.get("tagline",""),
+        "appearance": spec.get("looks",""), "looks": spec.get("looks",""), "persona": spec.get("persona",""),
+        "gender": spec.get("gender",""), "voice_id": spec.get("voice_id",""), "color": spec.get("color",""),
+        "hair_style": spec.get("hair_style",""), "outfit": spec.get("outfit",""), "accessory": spec.get("accessory",""),
     }
     system = (
         "You create game character profiles. Return ONLY JSON with keys: "
@@ -305,16 +308,25 @@ async def enrich_spec(brief: dict[str, Any]) -> dict[str, Any]:
         "outfit (hoodie|jacket|armor|robe|suit|dress), accessory (antenna|headset|star|visor|earring|none), "
         "greetings (array of 4 short in-character lines), thoughts (array of 3 short idle thoughts), "
         "mood_lines (object with happy,thinking,sad,surprised arrays of 2 short lines). "
-        "Keep it warm, concise, PG, and consistent with the requested type."
+        "Keep it warm, concise, PG, and consistent with the requested type. "
+        "IMPORTANT: respect the user's appearance/looks description when choosing hair_style, outfit, accessory, colors, and the looks summary. "
+        "If the user explicitly provided hair_style/outfit/accessory/gender/color, keep them."
     )
     try:
         out = await grok.json_task(system, json.dumps(prompt), max_tokens=700)
         if isinstance(out, dict):
             for k in ["name","role","tagline","persona","looks","voice_id","color","hair_style","outfit","accessory","greetings","thoughts","mood_lines"]:
-                if k in out and out[k]: spec[k] = out[k]
+                if k in out and out[k]:
+                    # never override explicit user choices
+                    if k in ("hair_style","outfit","accessory","gender","color","voice_id") and str(brief.get(k) or "").strip():
+                        continue
+                    spec[k] = out[k]
             spec["palette"] = _pick_palette(spec.get("color",""), spec["name"])
     except Exception:
         pass
+    # Preserve explicit appearance text
+    if str(brief.get("looks") or "").strip():
+        spec["looks"] = str(brief.get("looks")).strip()
     return spec
 
 
@@ -587,18 +599,27 @@ def _upsert_persona(char_id: str, spec: dict[str, Any], manifest: dict[str, Any]
         existing = conn.execute("select id from personas where id=?", (char_id,)).fetchone()
         ts = db.now()
         gender = str(spec.get("gender") or "").strip().lower()
+        mon_enabled = 1 if spec.get("monitor_enabled") else 0
+        mon_interval = max(1, min(24 * 60, int(spec.get("monitor_interval_min") or 30)))
+        mon_prompt = str(spec.get("monitor_prompt") or "").strip()
+        name = "System Monitor" if mon_enabled else spec["name"]
+        role = (spec.get("role") or "Companion")
+        tagline = (spec.get("tagline") or "")
+        if mon_enabled:
+            role = role or "System monitor"
+            tagline = tagline or "Watches for critical issues and alerts the manager."
         if existing:
             conn.execute("""update personas set name=?, role=?, tagline=?, system_prompt=?, voice_id=?, gender=?, language=?,
-                avatar=?, avatar_img=?, color=?, skillset=?, updated_at=? where id=?""",
-                (spec["name"], spec.get("role","Companion"), spec.get("tagline",""), spec.get("persona",""),
-                 spec.get("voice_id","pixi"), gender, "auto", (spec["name"][:1] or "C").upper(),
-                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, ts, char_id))
+                avatar=?, avatar_img=?, color=?, skillset=?, monitor_enabled=?, monitor_interval_min=?, monitor_prompt=?, updated_at=? where id=?""",
+                (name, role, tagline, spec.get("persona",""),
+                 spec.get("voice_id","pixi"), gender, "auto", (name[:1] or "C").upper(),
+                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, mon_enabled, mon_interval, mon_prompt, ts, char_id))
         else:
-            conn.execute("""insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
-                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (char_id, spec["name"], spec.get("role","Companion"), spec.get("tagline",""), spec.get("persona",""),
-                 "", spec.get("voice_id","pixi"), gender, "auto", (spec["name"][:1] or "C").upper(),
-                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, 0, ts, ts))
+            conn.execute("""insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,monitor_enabled,monitor_interval_min,monitor_prompt,monitor_last_run,is_active,created_at,updated_at)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (char_id, name, role, tagline, spec.get("persona",""),
+                 "", spec.get("voice_id","pixi"), gender, "auto", (name[:1] or "C").upper(),
+                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, mon_enabled, mon_interval, mon_prompt, 0, 0, ts, ts))
 
 
 async def create_from_brief(brief: dict[str, Any]) -> dict[str, Any]:
@@ -611,7 +632,7 @@ async def create_from_brief(brief: dict[str, Any]) -> dict[str, Any]:
         if not spec:
             spec = await enrich_spec(brief)
         for key in ("name", "role", "tagline", "persona", "looks", "type", "color", "voice_id",
-                    "gender", "hair_style", "outfit", "accessory"):
+                    "gender", "hair_style", "outfit", "accessory", "monitor_enabled", "monitor_interval_min", "monitor_prompt"):
             value = (brief.get(key) or "").strip() if isinstance(brief.get(key), str) else brief.get(key)
             if value:
                 spec[key] = value

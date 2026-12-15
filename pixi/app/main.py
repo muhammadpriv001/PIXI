@@ -108,6 +108,136 @@ def gated(tok: str | None) -> None:
     if not item or item["stage"] != "full":
         raise HTTPException(401, "Locked. Unlock with your voice or PIN.")
 
+def _monitor_summary(text: str, limit: int = 220) -> str:
+    t = str(text or "").strip()
+    t = re.sub(r"^(CRITICAL|OK)\s*:\s*", "", t, flags=re.IGNORECASE)
+    lines = [ln.strip(" -*\t") for ln in re.split(r"[\r\n]+", t) if ln.strip()]
+    summary = lines[0] if lines else t
+    summary = re.sub(r"\s+", " ", summary).strip()
+    if len(summary) > limit:
+        summary = summary[: limit - 1].rstrip() + "…"
+    return summary or "Critical issue detected."
+
+
+def _monitor_signature(persona_id: str, text: str) -> str:
+    base = _monitor_summary(text, limit=300).lower()
+    base = re.sub(r"\b\d{4}-\d{2}-\d{2}\b", " ", base)
+    base = re.sub(r"\b\d{1,2}:\d{2}(:\d{2})?\b", " ", base)
+    base = re.sub(r"\b\d+(?:\.\d+)?\s*(gb|mb|tb|kb|%|ms|s|m|h|days?)\b", " ", base)
+    base = re.sub(r"\b\d+(?:\.\d+)?\b", " ", base)
+    base = re.sub(r"[^a-z]+", " ", base)
+    base = re.sub(r"\s+", " ", base).strip()
+    raw = f"{(persona_id or '').strip().lower()}|{base}"
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _monitor_ignored_signatures() -> dict[str, int]:
+    try:
+        raw = db.get_setting("monitor_ignored_signatures", "{}") or "{}"
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            out = {}
+            for k, v in data.items():
+                if isinstance(k, str) and k:
+                    out[k] = int(v) if isinstance(v, (int, float)) else db.now()
+            return out
+    except Exception:
+        pass
+    return {}
+
+
+def _monitor_is_ignored(signature: str) -> bool:
+    if not signature:
+        return False
+    return signature in _monitor_ignored_signatures()
+
+
+def _monitor_ignore(signature: str) -> None:
+    if not signature:
+        return
+    data = _monitor_ignored_signatures()
+    data[signature] = db.now()
+    if len(data) > 500:
+        for k in sorted(data, key=lambda x: data.get(x, 0))[: len(data) - 500]:
+            data.pop(k, None)
+    with db.connect() as conn:
+        db.set_setting(conn, "monitor_ignored_signatures", json.dumps(data, ensure_ascii=False))
+
+
+async def _run_due_monitors() -> None:
+    DQ3 = chr(34)*3
+    "Run periodic monitor personas. Alerts manager only on critical findings."
+    now = db.now()
+    with db.connect() as conn:
+        rows = [dict(r) for r in conn.execute(
+            "select * from personas where monitor_enabled=1 and coalesce(monitor_prompt,'')!=''"
+        ).fetchall()]
+    for p in rows:
+        interval = max(1, min(24*60, int(p.get("monitor_interval_min") or 30)))
+        last = int(p.get("monitor_last_run") or 0)
+        if last and (now - last) < interval * 60:
+            continue
+        pid = str(p.get("id") or "")
+        prompt = str(p.get("monitor_prompt") or "").strip()
+        if not pid or not prompt:
+            continue
+        with db.connect() as conn:
+            conn.execute("update personas set monitor_last_run=? where id=?", (now, pid))
+        monitor_prompt = (
+            "SYSTEM MONITOR CHECK (background). Perform this monitoring check now: "
+            + prompt
+            + "\n\nRules: be concise. If there is a CRITICAL issue that needs the manager's attention, start your reply with 'CRITICAL:' and explain briefly. "
+            + "If everything is normal, start with 'OK:' and give a one-line status. Do not ask questions."
+        )
+        try:
+            main_persona = agent.persona(pid)
+            result = await agent._character_reply(main_persona, monitor_prompt, manager_chat=False)
+            reply = str((result or {}).get("reply") or "").strip()
+        except Exception as e:
+            log.warning("monitor %s failed: %s", pid, e)
+            continue
+        if not reply:
+            continue
+        is_critical = reply.upper().startswith("CRITICAL:") or ("CRITICAL" in reply.upper() and not reply.upper().startswith("OK:"))
+        if is_critical:
+            summary = _monitor_summary(reply)
+            signature = _monitor_signature(pid, reply)
+            if _monitor_is_ignored(signature):
+                log.info("monitor %s critical suppressed (ignored signature %s)", pid, signature)
+                continue
+            manager_id = agent.manager_persona_id()
+            msg = f"[System Monitor/{p.get('name') or pid}] {reply}"
+            try:
+                with db.connect() as conn:
+                    conn.execute(
+                        "insert into turns(session_id,persona_id,role,text,lang,created_at) values(?,?,?,?,?,?)",
+                        (db.get_setting("active_session_id", "") or "system", manager_id, "assistant", msg, "auto", db.now()),
+                    )
+            except Exception:
+                pass
+            await events.broadcast({
+                "type": "monitor.alert",
+                "persona_id": pid,
+                "persona_name": p.get("name") or "System Monitor",
+                "manager_id": manager_id,
+                "critical": True,
+                "text": reply,
+                "summary": summary,
+                "signature": signature,
+                "ts": db.now(),
+            })
+
+
+async def _monitor_loop() -> None:
+    import asyncio
+    while True:
+        await asyncio.sleep(60)
+        try:
+            await _run_due_monitors()
+        except Exception:
+            log.exception("monitor loop error")
+
+
 
 @app.on_event("startup")
 async def _startup() -> None:
@@ -143,6 +273,11 @@ async def _startup() -> None:
     # Keep the system snapshot warm; the world satellite UI reads it from cache.
     try:
         _asyncio.create_task(_system_cache_loop())
+    except Exception:
+        pass
+    # Periodic System Monitor checks (background).
+    try:
+        _asyncio.create_task(_monitor_loop())
     except Exception:
         pass
 
@@ -1079,6 +1214,9 @@ class PersonaIn(BaseModel):
     avatar_img: str = ""
     color: str = "#7dd3fc"
     skillset: str = ""
+    monitor_enabled: bool = False
+    monitor_interval_min: int = 30
+    monitor_prompt: str = ""
 
 
 def _with_manager_flag(row: dict[str, Any]) -> dict[str, Any]:
@@ -1107,14 +1245,24 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
     gated(token)
     pid = db.uid()
     ts = db.now()
+    monitor_enabled = 1 if body.monitor_enabled else 0
+    monitor_interval = max(1, min(24 * 60, int(body.monitor_interval_min or 30)))
+    monitor_prompt = (body.monitor_prompt or "").strip()
+    name = (body.name or "New character").strip()
+    role = (body.role or "").strip()
+    tagline = (body.tagline or "").strip()
+    if monitor_enabled:
+        name = "System Monitor"
+        role = role or "System monitor"
+        tagline = tagline or "Watches for critical issues and alerts the manager."
     with db.connect() as conn:
         conn.execute(
-            """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
-               values(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
-            (pid, body.name or "New character", body.role, body.tagline, body.system_prompt,
+            """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,monitor_enabled,monitor_interval_min,monitor_prompt,monitor_last_run,is_active,created_at,updated_at)
+               values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?)""",
+            (pid, name, role, tagline, body.system_prompt,
              body.voice, body.voice_id, (body.gender or "").strip().lower(), body.language,
-             (body.avatar or (body.name or "A")[:1]).upper(),
-             body.avatar_img, body.color, body.skillset, ts, ts),
+             (body.avatar or (name or "A")[:1]).upper(),
+             body.avatar_img, body.color, body.skillset, monitor_enabled, monitor_interval, monitor_prompt, ts, ts),
         )
     return get_persona(pid)
 
@@ -1122,13 +1270,24 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
 @app.put("/api/personas/{persona_id}")
 def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
+    monitor_enabled = 1 if body.monitor_enabled else 0
+    monitor_interval = max(1, min(24 * 60, int(body.monitor_interval_min or 30)))
+    monitor_prompt = (body.monitor_prompt or "").strip()
+    name = (body.name or "").strip()
+    role = (body.role or "").strip()
+    tagline = (body.tagline or "").strip()
+    if monitor_enabled:
+        name = "System Monitor"
+        role = role or "System monitor"
+        tagline = tagline or "Watches for critical issues and alerts the manager."
     with db.connect() as conn:
         conn.execute(
             """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?, voice_id=?, gender=?,
-               language=?, avatar=?, avatar_img=?, color=?, skillset=?, updated_at=? where id=?""",
-            (body.name, body.role, body.tagline, body.system_prompt, body.voice, body.voice_id,
+               language=?, avatar=?, avatar_img=?, color=?, skillset=?, monitor_enabled=?, monitor_interval_min=?, monitor_prompt=?, updated_at=? where id=?""",
+            (name, role, tagline, body.system_prompt, body.voice, body.voice_id,
              (body.gender or "").strip().lower(),
-             body.language, body.avatar, body.avatar_img, body.color, body.skillset, db.now(), persona_id),
+             body.language, (body.avatar or (name or "A")[:1]).upper(), body.avatar_img, body.color, body.skillset,
+             monitor_enabled, monitor_interval, monitor_prompt, db.now(), persona_id),
         )
     return get_persona(persona_id)
 
@@ -1752,6 +1911,21 @@ def google_disconnect(token: str = Header("", alias="X-Pixi-Token")) -> dict[str
     gated(token)
     google.disconnect()
     return {"ok": True, **google.status()}
+
+
+class MonitorIgnoreIn(BaseModel):
+    persona_id: str = ""
+    signature: str = ""
+
+
+@app.post("/api/monitor/ignore")
+def monitor_ignore(body: MonitorIgnoreIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    sig = (body.signature or "").strip()
+    if not sig:
+        raise HTTPException(400, "signature required")
+    _monitor_ignore(sig)
+    return {"ok": True, "signature": sig}
 
 
 @app.get("/api/google/events")

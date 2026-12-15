@@ -1075,7 +1075,12 @@ function applyPersona(p, opts = {}) {
   const hero = $("#voice-sub");
   if (hero) hero.textContent = p.tagline || "Speak or type - I can act on this PC.";
   setCharacterPose("idle", p.tagline || "Ready.");
-  setTimeout(() => loadCharacterGreeting(!!opts.speak), 800);
+  setTimeout(async () => {
+    const line = await loadCharacterGreeting(!!opts.speak);
+    if (opts.chatIntro && line) {
+      addMessage("assistant", line, `Switched to ${p.name || "character"}`, p, "task-notify");
+    }
+  }, 800);
 }
 
 function activeTasksFor(pid) {
@@ -1123,254 +1128,921 @@ function renderTaskPanel() {
   }).join("");
 }
 
+
 /* ------------------------------------------------------------------ */
 /* Character Workspace (classic view office scene)                     */
 /* ------------------------------------------------------------------ */
 const WS_WALK_FRAMES = ["walk1", "walk2", "walk3", "walk4"];
-const WS_SIT_POSES = ["sleep", "happy", "idle"];
+const WS_IDLE_BEHAVIORS = ["idle", "happy", "sleep", "surprised", "side"];
+const WS_SOCIAL_LINES = ["...", "☕?", "ok!", "🙂", "brb", "hmm"];
+const WS_CFG = {
+  tickMs: 120,
+  ambientMin: 4500,
+  ambientMax: 11000,
+  breakMin: 9000,
+  breakMax: 18000,
+  socialMin: 5000,
+  socialMax: 9000,
+  callGap: 550,
+  noticeMs: 900,
+  ackMs: 1200,
+  doneMs: 1800,
+  reportMs: 1600,
+  walkSpeed: 0.18, // percent per tick
+};
 
+function wsNow() { return Date.now(); }
+function wsRand(min, max) { return min + Math.random() * (max - min); }
+function wsPick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
 function wsHash(pid) {
   let h = 0;
   for (const c of String(pid || "")) h = (h * 31 + c.charCodeAt(0)) >>> 0;
   return h;
 }
-
 function wsColor(p) {
   const c = String(p?.color || "").trim();
   return /^#[0-9a-f]{3,8}$/i.test(c) ? c : "#7dd3fc";
 }
-
 function wsPoseUrl(pid, pose) {
   return `/api/characters/${encodeURIComponent(pid)}/poses/${encodeURIComponent(pose)}.webp`;
 }
-
 function wsTruncate(text, n) {
   const s = String(text || "").replace(/\s+/g, " ").trim();
   return s.length > n ? s.slice(0, Math.max(1, n - 1)).trimEnd() + "…" : s;
 }
-
-function wsStateFor(pid) {
-  S.wsRoam = S.wsRoam || {};
-  if (!S.wsRoam[pid]) {
-    const h = wsHash(pid);
-    S.wsRoam[pid] = {
-      roam: false,
-      x: 8 + (h % 76),
-      dir: (h % 2) ? 1 : -1,
-      sit: WS_SIT_POSES[h % WS_SIT_POSES.length],
-    };
-  }
-  return S.wsRoam[pid];
-}
-
 function wsManager() {
   const people = S.personas || [];
   const mid = S.managerId || people.find(p => p.is_manager)?.id || people[0]?.id || "";
   return people.find(p => p.id === mid) || people[0] || null;
 }
-
-/* Thought bubble built from the character's real live task record. */
-function wsThoughtHTML(pid) {
-  const list = activeTasksFor(pid);
-  if (!list.length) return "";
-  const task = activeTaskFor(pid) || list[0];
-  const queued = task.status === "queued";
-  const taskText = String(task.task || "").replace(/\s+/g, " ").trim() || "Working on a task";
-  const msg = String(task.message || "").replace(/\s+/g, " ").trim();
-  const extra = list.length > 1 ? ` +${list.length - 1} more` : "";
-  const tip = `${taskText}${msg && msg !== taskText ? " — " + msg : ""}${extra}`;
-  return `<div class="ws-bubble ${queued ? "queued" : "working"}" title="${escapeHtml(tip)}">
-    <span class="ws-bubble-tag">
-      <span>${queued ? "Queued" : "Thinking"}</span>
-      <i class="ws-dots" aria-hidden="true"><b></b><b></b><b></b></i>
-      ${extra ? `<em>${escapeHtml(extra.trim())}</em>` : ""}
-    </span>
-    <span class="ws-bubble-task">${escapeHtml(taskText)}</span>
-    ${msg && msg !== taskText ? `<span class="ws-bubble-msg">${escapeHtml(msg)}</span>` : ""}
-  </div>`;
+function wsIsManager(pid) { const m = wsManager(); return !!(m && m.id === pid); }
+function wsInit() {
+  S.ws = S.ws || {};
+  S.ws.agents = S.ws.agents || {};
+  S.ws.delegationQ = S.ws.delegationQ || [];
+  S.ws.delegationBusy = !!S.ws.delegationBusy;
+  S.ws.lastTick = S.ws.lastTick || 0;
+  S.ws.raf = S.ws.raf || 0;
+  S.ws.builtFor = S.ws.builtFor || "";
+  S.ws.callFx = S.ws.callFx || null;
+  return S.ws;
 }
 
-function wsWorkerHTML(p, managerId) {
-  const pid = String(p.id);
-  const name = p.name || pid;
-  const color = wsColor(p);
-  const working = activeTasksFor(pid).length > 0;
-  const selected = pid === S.personaId;
-  const st = wsStateFor(pid);
-  const roaming = !working && !!st.roam;
-  const sitPose = working ? "side" : st.sit;
-  const colorAttr = `style="--c:${escapeHtml(color)}"`;
-  const personTitle = `${name}${working ? " — working on a task" : (roaming ? " — roaming the office" : " — free")} (click to chat)`;
-  const bubble = wsThoughtHTML(pid);
-  const station = `<div class="ws-station ${working ? "working" : "free"}${selected ? " selected" : ""}${roaming ? " roaming" : ""}" data-station="${escapeHtml(pid)}" ${colorAttr}>
-    ${bubble}
-    <div class="ws-desk-wrap">
-      <div class="ws-chair" aria-hidden="true"></div>
-      <button type="button" class="ws-person ${working ? "is-working" : "is-free"}${selected ? " selected" : ""}${roaming ? " hidden" : ""}" data-char="${escapeHtml(pid)}" title="${escapeHtml(personTitle)}" aria-label="${escapeHtml(personTitle)}">
-        <img src="${wsPoseUrl(pid, sitPose)}" alt="" draggable="false" />
-      </button>
-      <div class="ws-monitor ${working ? "on" : ""}" aria-hidden="true">
-        <span class="ws-screen"><i></i><i></i><i></i></span>
-        <b class="ws-mon-stand"></b>
-      </div>
-      <div class="ws-desk" aria-hidden="true">
-        <span class="ws-desk-top"></span>
-        <span class="ws-keyboard"></span>
-        <span class="ws-mug"></span>
-        <span class="ws-desk-name"><i class="ws-status-dot ${working ? "busy" : "free"}"></i>${escapeHtml(name)}</span>
-      </div>
-    </div>
-  </div>`;
-  const roamer = `<button type="button" class="ws-roamer${roaming ? "" : " hidden"}" data-roam="${escapeHtml(pid)}" data-char="${escapeHtml(pid)}" style="left:${Number(st.x) || 20}%" title="${escapeHtml(personTitle)}" aria-label="${escapeHtml(personTitle)}">
-    <span class="ws-name">${escapeHtml(name)}</span>
-    <img src="${wsPoseUrl(pid, "walk1")}" data-char="${escapeHtml(pid)}" alt="" draggable="false" style="transform:scaleX(${st.dir < 0 ? -1 : 1})" />
-  </button>`;
-  return { station, roamer, working, roaming };
+const WS_POINTS = {
+  managerDesk: { x: 79, y: 38, room: "manager" },
+  door:        { x: 63, y: 58, room: "hall" },
+  hallMid:     { x: 40, y: 72, room: "hall" },
+  hallLeft:    { x: 18, y: 72, room: "hall" },
+  lounge:      { x: 79, y: 82, room: "lounge" },
+  coffee:      { x: 72, y: 82, room: "lounge" },
+  cooler:      { x: 86, y: 82, room: "lounge" },
+};
+function wsOpenSlotsPerRoom() { return 4; }
+function wsRoomCount() {
+  const workers = (S.personas || []).filter(p => !wsIsManager(p.id));
+  return Math.max(1, Math.ceil(workers.length / wsOpenSlotsPerRoom()));
+}
+function wsRoomPage() {
+  const ws = wsInit();
+  const max = wsRoomCount() - 1;
+  ws.roomPage = Math.min(Math.max(0, Number(ws.roomPage || 0)), max);
+  return ws.roomPage;
+}
+function wsDeskPoint(pid) {
+  // deterministic desk slot in open workspace (kept inside open room area)
+  const ids = (S.personas || []).filter(p => !wsIsManager(p.id)).map(p => p.id);
+  const idx = Math.max(0, ids.indexOf(pid));
+  const slot = idx % wsOpenSlotsPerRoom();
+  const col = slot % 2;
+  const row = Math.floor(slot / 2);
+  // Open room is the left grid column (~0-60% of full floor). Keep desks inside it.
+  const xs = [28, 62];
+  const ys = [42, 68];
+  return { x: xs[col] ?? 28, y: ys[row] ?? 68, room: "open", idx, slot, roomIndex: Math.floor(idx / wsOpenSlotsPerRoom()) };
+}
+function wsPoint(name, pid) {
+  if (name === "desk") return pid && wsIsManager(pid) ? WS_POINTS.managerDesk : wsDeskPoint(pid);
+  if (name === "lounge") return WS_POINTS.lounge;
+  if (name === "coffee") return WS_POINTS.coffee;
+  if (name === "hall") return WS_POINTS.hallMid;
+  if (name === "door") return WS_POINTS.door;
+  return WS_POINTS[name] || WS_POINTS.hallMid;
+}
+function wsCanEnterManagerRoom(pid, reason) {
+  if (wsIsManager(pid)) return true;
+  const r = String(reason || "").toLowerCase();
+  return r === "critical" || r === "critical_report" || r === "failure" || r === "report_critical";
+}
+function wsPath(from, toName, pid, opts = {}) {
+  // simple waypoint routing that avoids walking through desks/walls.
+  let destName2 = toName;
+  const atManager = wsIsManager(pid);
+  // Non-managers may not enter manager room unless it's a critical report.
+  if (destName2 === "managerDesk" && !wsCanEnterManagerRoom(pid, opts.reason)) {
+    destName2 = "door"; // wait outside
+  }
+  const to = wsPoint(destName2, pid);
+  const startRoom = from?.room || (atManager ? "manager" : "open");
+  const destRoom = to.room;
+  const pts = [];
+  const push = (p) => { if (!p) return; const last = pts[pts.length - 1]; if (!last || Math.abs(last.x-p.x) > 0.5 || Math.abs(last.y-p.y) > 0.5) pts.push({x:p.x,y:p.y,room:p.room||destRoom}); };
+  // leave source area to hallway
+  if (startRoom === "manager" && destRoom !== "manager") { push(WS_POINTS.managerDesk); push(WS_POINTS.door); push(WS_POINTS.hallMid); }
+  else if (startRoom === "lounge" && destRoom !== "lounge") { push(from); push(WS_POINTS.hallMid); }
+  else if (startRoom === "open" && destRoom !== "open") { push(from); push(WS_POINTS.hallMid); }
+  else { push(from); }
+  // enter destination
+  if (destRoom === "manager") {
+    if (wsCanEnterManagerRoom(pid, opts.reason)) { push(WS_POINTS.hallMid); push(WS_POINTS.door); push(WS_POINTS.managerDesk); }
+    else { push(WS_POINTS.hallMid); push(WS_POINTS.door); }
+  } else if (destRoom === "lounge") { push(WS_POINTS.hallMid); push(destName2 === "coffee" ? WS_POINTS.coffee : WS_POINTS.lounge); }
+  else if (destRoom === "open") { push(WS_POINTS.hallMid); push(to); }
+  else { push(to); }
+  // ensure final
+  push(to);
+  return pts.length ? pts : [from || to, to];
 }
 
-function wsManagerHTML(manager) {
-  if (!manager) return "";
-  const pid = String(manager.id);
-  const name = manager.name || pid;
-  const color = wsColor(manager);
-  const working = activeTasksFor(pid).length > 0;
-  const selected = pid === S.personaId;
-  const colorAttr = `style="--c:${escapeHtml(color)}"`;
-  const title = `${name} — manager${working ? " (working)" : " (in the manager room)"} (click to chat)`;
-  return `<section class="ws-zone ws-manager" aria-label="Manager room">
-    <div class="ws-zone-head"><span class="ws-zone-title">Manager Room</span><span class="ws-zone-sub">${working ? "working" : "free · available"}</span></div>
-    <div class="ws-mgr-window" aria-hidden="true"><i></i><i></i><i></i></div>
-    <div class="ws-lamp" aria-hidden="true"><i></i></div>
-    <div class="ws-plant ws-plant-mgr" aria-hidden="true"><i></i><i></i><i></i><b></b></div>
-    <div class="ws-mgr-stage">
-      ${wsThoughtHTML(pid)}
-      <button type="button" class="ws-person ws-mgr-person ${working ? "is-working" : "is-free"}${selected ? " selected" : ""}" data-char="${escapeHtml(pid)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}" ${colorAttr}>
-        <span class="ws-crown" aria-hidden="true">★</span>
-        <img src="${wsPoseUrl(pid, working ? "side" : "idle")}" alt="" draggable="false" />
-      </button>
-      <div class="ws-mgr-desk" aria-hidden="true">
-        <div class="ws-monitor ws-monitor-lg ${working ? "on" : ""}">
-          <span class="ws-screen"><i></i><i></i><i></i><i></i></span>
-          <b class="ws-mon-stand"></b>
-        </div>
-        <div class="ws-desk">
-          <span class="ws-desk-top"></span>
-          <span class="ws-keyboard"></span>
-          <span class="ws-mug"></span>
-          <span class="ws-desk-name"><i class="ws-status-dot ${working ? "busy" : "free"}"></i>${escapeHtml(name)} · Manager</span>
-        </div>
-      </div>
-    </div>
-  </section>`;
+function wsEnsureAgent(pid) {
+  const ws = wsInit();
+  if (ws.agents[pid]) return ws.agents[pid];
+  const h = wsHash(pid);
+  const desk = wsPoint("desk", pid);
+  const a = {
+    id: pid,
+    state: "IDLE_DESK",        // WORKING | IDLE_DESK | WALKING | BREAK | SOCIAL
+    pose: "idle",
+    x: desk.x, y: desk.y, dir: 1,
+    room: desk.room,
+    target: null, path: [], walkFrame: 0,
+    nextAmbient: wsNow() + wsRand(800, 4500) + (h % 2000),
+    nextBlink: wsNow() + wsRand(1200, 3500),
+    blinkUntil: 0,
+    bubble: "", bubbleUntil: 0,
+    taskTitle: "",
+    phase: "", phaseUntil: 0, phaseTaskId: "",
+    seatAction: "monitor", seatUntil: 0,
+    socialWith: "",
+    bob: 0,
+  };
+  ws.agents[pid] = a;
+  return a;
 }
 
-function wsLoungeHTML() {
-  return `<section class="ws-zone ws-lounge" aria-label="Lounge">
-    <div class="ws-zone-head"><span class="ws-zone-title">Lounge</span><span class="ws-zone-sub">break area</span></div>
-    <div class="ws-lounge-decor" aria-hidden="true">
-      <div class="ws-art"><i></i><i></i></div>
-      <div class="ws-plant ws-plant-lounge"><i></i><i></i><i></i><b></b></div>
-      <div class="ws-cooler"><i></i><b></b></div>
-      <div class="ws-rug"></div>
-      <div class="ws-sofa"><i></i><i></i><i></i></div>
-      <div class="ws-coffee"><i></i></div>
-    </div>
-  </section>`;
+function wsSetBubble(a, text, ms) {
+  a.bubble = text || "";
+  a.bubbleUntil = text ? (wsNow() + (ms || 1800)) : 0;
+}
+function wsCurrentTask(pid) { return activeTaskFor(pid); }
+function wsHasWork(pid) { return activeTasksFor(pid).length > 0; }
+
+function wsDesiredBaseState(a) {
+  if (wsHasWork(a.id)) return "WORKING";
+  if (a.state === "BREAK" && wsNow() < a.breakUntil) return "BREAK";
+  if (a.state === "SOCIAL" && wsNow() < a.socialUntil) return "SOCIAL";
+  if (a.state === "WALKING") return "WALKING";
+  return "IDLE_DESK";
+}
+
+function wsGoTo(a, destName, reason) {
+  let dest = destName;
+  const reasonStr = String(reason || "");
+  // Only manager may enter manager room; others only for critical report.
+  if (dest === "managerDesk" && !wsCanEnterManagerRoom(a.id, reasonStr)) {
+    dest = "door"; // report from doorway
+  }
+  const from = { x: a.x, y: a.y, room: a.room };
+  const path = wsPath(from, dest, a.id, { reason: reasonStr });
+  a.path = path.slice(1); // first is current
+  a.target = dest;
+  a.state = "WALKING";
+  a.walkReason = reasonStr || dest;
+  a.walkFrame = 0;
+}
+function wsAtPoint(a, p, eps=1.8) { return Math.abs(a.x - p.x) < eps && Math.abs(a.y - p.y) < eps; }
+function wsArrive(a) {
+  const dest = a.target;
+  a.path = []; a.target = null;
+  if (dest === "desk") {
+    a.state = wsHasWork(a.id) ? "WORKING" : "IDLE_DESK";
+    a.pose = wsHasWork(a.id) ? "side" : "idle";
+    a.nextAmbient = wsNow() + wsRand(WS_CFG.ambientMin, WS_CFG.ambientMax);
+    if (a._afterArrive) { const fn = a._afterArrive; a._afterArrive = null; try { fn(); } catch(e){} }
+  } else if (dest === "lounge" || dest === "coffee" || dest === "cooler") {
+    a.state = "BREAK";
+    a.breakUntil = wsNow() + wsRand(WS_CFG.breakMin, WS_CFG.breakMax);
+    a.pose = wsPick(["happy", "idle", "sleep"]);
+    wsSetBubble(a, wsPick(["☕ break", "recharging", "coffee time", "stretching"]), 2200);
+    a.nextAmbient = wsNow() + wsRand(WS_CFG.ambientMin, WS_CFG.ambientMax);
+  } else {
+    a.state = "IDLE_DESK";
+  }
+}
+
+function wsStartWalkTick() {
+  // rAF loop (replaces old interval timers). Only mutates DOM.
+  const ws = wsInit();
+  if (ws.raf) return;
+  const loop = (ts) => {
+    ws.raf = requestAnimationFrame(loop);
+    if (!document.body.classList.contains("classic")) return;
+    if (ts - (ws.lastTick || 0) < WS_CFG.tickMs) return;
+    ws.lastTick = ts;
+    wsTick(ts);
+  };
+  ws.raf = requestAnimationFrame(loop);
+}
+function wsWalkTick() { /* compat: rAF handles this now */ }
+function wsRoamStep() { /* compat: rAF handles this now */ }
+
+
+function wsTick(ts) {
+  const ws = wsInit();
+  const people = (S.personas || []);
+  if (!people.length) return;
+  const manager = wsManager();
+  const now = wsNow();
+  // ambient for each agent
+  for (const p of people) {
+    const a = wsEnsureAgent(p.id);
+    // blink
+    if (now >= a.nextBlink) { a.blinkUntil = now + 140; a.nextBlink = now + wsRand(1800, 4200); }
+    // bubble expiry
+    if (a.bubble && now > a.bubbleUntil) a.bubble = "";
+    // hard failsafe: never stuck in transient phases
+    if (a.phase && a.phaseUntil && now > a.phaseUntil + 8000) { a.phase = ""; a.phaseTaskId = ""; a._afterArrive = null; }
+    // working truth from real tasks
+    const hasWork = wsHasWork(p.id);
+    if (hasWork) {
+      a.taskTitle = String((wsCurrentTask(p.id) || {}).task || a.taskTitle || "Working...");
+      const hasDelegation = !!((S.ws?.delegationQ || []).find(q => q.targetId === p.id)) || (a.phase && a.phase !== "DONE_CELEBRATE" && a.phase !== "REPORTING");
+      const desk = wsPoint("desk", p.id);
+      // While working: stay at designated desk until finished.
+      if (a.phase !== "REPORTING") {
+        const atDeskNow = (a.state === "WORKING" || a.state === "IDLE_DESK") || wsAtPoint(a, desk, 6);
+        if (atDeskNow) {
+          a.state = "WORKING"; a.room = desk.room; a.path = []; a.target = null;
+          // logical coords synced to visual seat anchor during render; keep desk anchor as fallback
+          if (!Number.isFinite(a.x) || !Number.isFinite(a.y)) { a.x = desk.x; a.y = desk.y; }
+          a.pose = "side"; // stable seated working pose
+        } else if (a.state !== "WALKING" && !hasDelegation) {
+          // not at desk and not being handled by delegation sequence -> go back to desk
+          wsGoTo(a, "desk", "work");
+        }
+      }
+      if (a.state === "WORKING") a.pose = (a.seatAction === "sip" && now < a.seatUntil) ? "happy" : (a.seatAction === "think" && now < a.seatUntil) ? "surprised" : "side";
+    } else {
+      // no work: if was working, go idle (unless reporting/done anim)
+      if (a.state === "WORKING" && !a.phase) { a.state = "IDLE_DESK"; a.pose = "idle"; a.taskTitle = ""; a.nextAmbient = now + wsRand(1500, 4000); }
+    }
+    // manager seated behavior (office mode: always pinned to manager desk seat)
+    if (wsIsManager(p.id)) {
+      if (a.phase) continue; // explicit action sequence controls manager
+      if (a.state === "BREAK" || a.state === "SOCIAL") { wsGoTo(a, "desk", "return"); continue; }
+      if (a.state !== "WALKING") {
+        const desk = wsPoint("desk", p.id);
+        a.x = desk.x; a.y = desk.y; a.room = desk.room; a.path = []; a.target = null;
+        a.state = hasWork ? "WORKING" : "IDLE_DESK";
+        a.seatAction = "seated";
+        a.pose = "side"; // stable seated pose
+      }
+      continue;
+    }
+    // non-manager ambient
+    if (a.phase) continue; // delegation sequence controls this agent (explicit movement allowed)
+    if (hasWork) continue; // working stays put
+    if (a.state === "WALKING") continue; // movement handled below (explicit)
+    // Office mode: idle means sitting in designated chair. No random wandering/break/social drift.
+    if (a.state === "BREAK" || a.state === "SOCIAL") { wsGoTo(a, "desk", "return"); continue; }
+    if (a.state !== "IDLE_DESK") { a.state = "IDLE_DESK"; }
+    {
+      const desk = wsPoint("desk", p.id);
+      a.x = desk.x; a.y = desk.y; a.room = desk.room; a.path = []; a.target = null;
+      a.pose = "side"; // fixed seated pose (no standing idle animation)
+      a.seatAction = "seated";
+      a.seatUntil = 0;
+    }
+  }
+
+  // safety: non-managers are not allowed inside manager room (except critical report)
+  for (const p of people) {
+    if (wsIsManager(p.id)) continue;
+    const a = wsEnsureAgent(p.id);
+    const inMgr = a.room === "manager" || (a.x > 66 && a.y < 60);
+    const allowed = a.phase === "REPORTING" && (a._criticalReport || (ws._doneQueue||[]).some(d=>d.pid===p.id && d.critical));
+    if (inMgr && !allowed) { const d = wsPoint("desk", p.id); a.x = d.x; a.y = d.y; a.room = d.room; a.state = wsHasWork(p.id) ? "WORKING" : "IDLE_DESK"; a.path=[]; a.target=null; }
+  }
+
+  // movement
+  for (const p of people) {
+    const a = wsEnsureAgent(p.id);
+    if (a.state !== "WALKING" || !a.path.length) continue;
+    const target = a.path[0];
+    const dx = target.x - a.x, dy = target.y - a.y;
+    const dist = Math.sqrt(dx*dx + dy*dy);
+    const step = WS_CFG.walkSpeed * (ts - (a._lastMoveTs || ts) > 200 ? 1 : 1);
+    if (dist <= step || dist < 0.4) {
+      a.x = target.x; a.y = target.y; a.room = target.room || a.room;
+      a.path.shift();
+      if (!a.path.length) {
+        // arrived
+        const reason = a.walkReason;
+        const dest = a.target;
+        if (reason === "social" && dest === "hall") {
+          // try to start social
+          const other = people.map(x => wsEnsureAgent(x.id)).find(o => o.id !== a.id && !wsIsManager(o.id) && (o.state === "IDLE_DESK" || o.state === "SOCIAL") && !wsHasWork(o.id) && !o.phase);
+          if (other && Math.random() < 0.55) {
+            a.state = "SOCIAL"; a.socialUntil = now + wsRand(WS_CFG.socialMin, WS_CFG.socialMax); a.pose = "happy"; a.nextAmbient = now + 1000;
+            wsSetBubble(a, wsPick(WS_SOCIAL_LINES), 1800);
+            // bring other to hall if idle at desk
+            if (other.state === "IDLE_DESK") { other.state = "SOCIAL"; other.socialUntil = a.socialUntil; other.pose = "happy"; wsSetBubble(other, wsPick(WS_SOCIAL_LINES), 1600); other.nextAmbient = now + 1400; other.socialWith = a.id; a.socialWith = other.id; wsGoTo(other, "hall", "meet"); /* will walk */ other.state = "WALKING"; }
+          } else {
+            a.state = "IDLE_DESK"; a.pose = "idle"; a.nextAmbient = now + wsRand(1200, 3000);
+          }
+          a.target = null; a.path = [];
+        } else {
+          wsArrive(a);
+        }
+      }
+    } else {
+      a.x += (dx / dist) * step;
+      a.y += (dy / dist) * step;
+      a.dir = dx < -0.1 ? -1 : (dx > 0.1 ? 1 : a.dir);
+      a.walkFrame = (a.walkFrame + 1) % WS_WALK_FRAMES.length;
+      a.pose = WS_WALK_FRAMES[a.walkFrame];
+    }
+    a._lastMoveTs = ts;
+  }
+
+  // delegation queue processing
+  wsProcessDelegation(now);
+  wsRenderDynamic();
+}
+
+
+function wsEnqueueDelegation(task) {
+  const ws = wsInit();
+  if (!task || !task.id) return;
+  const target = String(task.target_id || "");
+  if (!target) return;
+  // don't duplicate for same task
+  if (ws.delegationQ.find(x => x.taskId === task.id) || ws._delegationSeen?.has(task.id)) return;
+  ws._delegationSeen = ws._delegationSeen || new Set();
+  ws._delegationSeen.add(task.id);
+  const mgr = wsManager();
+  const item = {
+    taskId: task.id,
+    targetId: target,
+    sourceId: String(task.source_id || mgr?.id || ""),
+    title: String(task.task || "Task"),
+    step: "CALL",
+    stepUntil: wsNow() + 1400,
+    started: wsNow(),
+  };
+  ws.delegationQ.push(item);
+  // stagger: if busy, it will wait in queue
+}
+function wsOnTaskEvent(event, task) {
+  if (!task) return;
+  wsInit();
+  if (event === "queued" || event === "started") {
+    // Only animate delegation when this is an assignment to a worker (real event).
+    // If source is missing, still show a light notice.
+    wsEnqueueDelegation(task);
+    // ensure agent reflects working soon
+    const a = wsEnsureAgent(String(task.target_id || ""));
+    a.taskTitle = String(task.task || a.taskTitle || "Working...");
+  }
+  if (event === "progress") {
+    const a = wsEnsureAgent(String(task.target_id || ""));
+    a.taskTitle = String(task.task || a.taskTitle || "Working...");
+    if (task.message) a.lastProgress = String(task.message);
+  }
+}
+function wsOnTaskDone(task, ok) {
+  if (!task) return;
+  const ws = wsInit();
+  const pid = String(task.target_id || "");
+  const a = wsEnsureAgent(pid);
+  a.taskTitle = String(task.task || a.taskTitle || "Task");
+  a.phase = "DONE_CELEBRATE";
+  a.phaseTaskId = task.id;
+  a.phaseUntil = wsNow() + WS_CFG.doneMs;
+  a.state = "IDLE_DESK"; // will be set back properly below
+  a.pose = ok ? "happy" : "sad";
+  wsSetBubble(a, ok ? "Done ✓" : "Blocked", WS_CFG.doneMs);
+  a._doneOk = !!ok;
+  a._reportAfter = wsNow() + WS_CFG.doneMs;
+  // remove any pending delegation for same task
+  ws.delegationQ = (ws.delegationQ || []).filter(x => !(x.taskId === task.id && x.step !== "DONE"));
+  ws._doneQueue = ws._doneQueue || [];
+  const critical = !ok || !!task.critical || String(task.priority || "").toLowerCase() === "critical";
+  ws._doneQueue.push({ taskId: task.id, pid, ok: !!ok, critical, until: wsNow() + WS_CFG.doneMs + WS_CFG.reportMs + (critical ? 2200 : 0), reportAt: wsNow() + WS_CFG.doneMs, title: String(task.task || "Task") });
+}
+
+function wsProcessDelegation(now) {
+  const ws = wsInit();
+  const mgr = wsManager();
+  // process active done reports
+  const dq = ws._doneQueue || [];
+  for (let i = dq.length - 1; i >= 0; i--) {
+    const d = dq[i];
+    const a = wsEnsureAgent(d.pid);
+    if (now >= d.reportAt && !d._reported) {
+      d._reported = true;
+      a.phase = "REPORTING";
+      a.phaseUntil = d.until;
+      a._criticalReport = !!d.critical;
+      // report pulse toward manager (visual line) + bubble
+      wsSetCallFx(d.pid, mgr?.id || "pixi", d.ok ? "report" : "fail");
+      wsSetBubble(a, d.ok ? (d.critical ? "Critical report" : "Reported ✓") : "Critical: need help", 1600);
+      // Only critical/failure may approach manager room; normal reports use the call/pulse only.
+      if (d.critical && !wsIsManager(d.pid)) {
+        wsGoTo(a, "managerDesk", "critical_report"); // routes to door for non-manager
+      }
+    }
+    if (now >= d.until) {
+      a.phase = ""; a.phaseTaskId = "";
+      a._afterArrive = null;
+      // return to real state
+      if (wsHasWork(d.pid)) { a.state = "WORKING"; a.pose = "side"; }
+      else {
+        const desk = wsPoint("desk", d.pid);
+        if (wsAtPoint(a, desk, 4)) { a.state = "IDLE_DESK"; a.pose = "idle"; a.x = desk.x; a.y = desk.y; a.room = desk.room; a.nextAmbient = now + wsRand(2000, 5000); }
+        else { wsGoTo(a, "desk", "return"); }
+      }
+      dq.splice(i, 1);
+    }
+  }
+  ws._doneQueue = dq;
+
+  // delegation queue (one active at a time, but we allow parallel targets? spec says queue calls so each plays properly)
+  if (!ws.delegationQ.length) { ws.delegationBusy = false; ws.callFx = null; return; }
+  const item = ws.delegationQ[0];
+  const target = wsEnsureAgent(item.targetId);
+  const mgrA = mgr ? wsEnsureAgent(mgr.id) : null;
+  // timeout/failsafe
+  if (now - item.started > 15000) { ws.delegationQ.shift(); ws.delegationBusy = false; ws.callFx = null; target.phase = ""; return; }
+
+  if (item.step === "CALL") {
+    ws.delegationBusy = true;
+    if (mgrA) { mgrA.pose = "side"; mgrA.seatAction = "call"; mgrA.seatUntil = now + 1000; wsSetBubble(mgrA, "📞 calling…", 1200); }
+    wsSetCallFx(mgr?.id || item.sourceId, item.targetId, "call");
+    target.phase = "NOTICED";
+    target.phaseTaskId = item.taskId;
+    target.taskTitle = item.title;
+    if (now >= item.stepUntil) { item.step = "NOTICE"; item.stepUntil = now + WS_CFG.noticeMs; }
+    return;
+  }
+  if (item.step === "NOTICE") {
+    wsSetBubble(target, "📞 incoming!", WS_CFG.noticeMs);
+    target.pose = "surprised";
+    // stop ambient/social/break and prepare to return
+    if (target.state === "SOCIAL") { target.socialWith = ""; }
+    if (now >= item.stepUntil) {
+      const desk = wsPoint("desk", target.id);
+      if (wsAtPoint(target, desk, 4)) { item.step = "ACK"; item.stepUntil = now + WS_CFG.ackMs; }
+      else {
+        item.step = "RETURN"; item.stepUntil = now + 8000;
+        if (!(target.state === "WALKING" && target.target === "desk")) wsGoTo(target, "desk", "called");
+      }
+    }
+    return;
+  }
+  if (item.step === "RETURN") {
+    wsSetBubble(target, "📞 coming!", 900);
+    const desk = wsPoint("desk", target.id);
+    if (wsAtPoint(target, desk, 3)) {
+      target.x = desk.x; target.y = desk.y; target.room = desk.room; target.path = []; target.target = null;
+      item.step = "ACK"; item.stepUntil = now + WS_CFG.ackMs;
+      return;
+    }
+    // walk back visibly (direct path, avoids waypoint edge cases)
+    target.state = "WALKING";
+    target.target = "desk";
+    const dx = desk.x - target.x, dy = desk.y - target.y;
+    const dist = Math.sqrt(dx*dx + dy*dy) || 1;
+    const spd = 2.2; // percent per tick (~visible walk)
+    if (dist <= spd) { target.x = desk.x; target.y = desk.y; target.room = desk.room; target.path = []; }
+    else { target.x += (dx / dist) * spd; target.y += (dy / dist) * spd; target.dir = dx < -0.1 ? -1 : 1; target.walkFrame = ((target.walkFrame||0)+1) % WS_WALK_FRAMES.length; target.pose = WS_WALK_FRAMES[target.walkFrame]; }
+    if (now >= item.stepUntil) { // failsafe
+      target.x = desk.x; target.y = desk.y; target.room = desk.room; target.path = []; target.target = null;
+      item.step = "ACK"; item.stepUntil = now + WS_CFG.ackMs;
+    }
+    return;
+  }
+  if (item.step === "ACK") {
+    target.state = "WORKING";
+    target.pose = "side";
+    wsSetBubble(target, wsPick(["Got it!", "On it!", "On it ✓"]), WS_CFG.ackMs);
+    wsSetCallFx(null, null, null);
+    if (mgrA && mgrA.seatAction === "call") { mgrA.seatAction = "monitor"; wsSetBubble(mgrA, "delegated ✓", 900); mgrA.pose = "idle"; }
+    if (now >= item.stepUntil) {
+      target.phase = ""; target.phaseTaskId = "";
+      ws.delegationQ.shift();
+      ws.delegationBusy = false;
+      // small gap before next call is natural because next item will start on next tick
+    }
+    return;
+  }
+}
+
+function wsSetCallFx(fromId, toId, kind) {
+  const ws = wsInit();
+  if (!fromId || !toId || !kind) { ws.callFx = null; return; }
+  ws.callFx = { fromId, toId, kind, until: wsNow() + 1400 };
+}
+
+
+function wsFormatClock() {
+  const d = new Date();
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+function wsDayFactor() {
+  const h = new Date().getHours() + new Date().getMinutes()/60;
+  // 0 night .. 1 day
+  if (h >= 7 && h <= 17) return 1;
+  if (h >= 18 && h <= 20) return 0.6;
+  if (h >= 5 && h < 7) return 0.5;
+  return 0.25;
 }
 
 function renderWorkspace() {
   const host = $("#workspace-scene");
   if (!host) return;
+  wsInit();
   const people = S.personas || [];
   const manager = wsManager();
   const workers = people.filter(p => !manager || p.id !== manager.id);
-  const built = workers.map(p => ({ p, ...wsWorkerHTML(p, manager?.id || "") }));
-  const workingCount = built.filter(x => x.working).length;
-  const freeCount = workers.length - workingCount;
-  const stations = built.map(x => x.station).join("");
-  const roamers = built.map(x => x.roamer).join("");
-  const empty = `<div class="ws-empty">No teammates yet. Add a character with <b>+</b> and they will get a desk here.</div>`;
+  const roomCount = wsRoomCount();
+  const roomPage = wsRoomPage();
+  const slotsPerRoom = wsOpenSlotsPerRoom();
+  const pageWorkers = workers.slice(roomPage * slotsPerRoom, roomPage * slotsPerRoom + slotsPerRoom);
+  const visiblePeople = [manager, ...pageWorkers].filter(Boolean);
+  const sig = JSON.stringify({ v: 4, page: roomPage, rooms: roomCount, ids: people.map(p=>p.id), mgr: manager?.id || "", names: people.map(p=>p.name), colors: people.map(p=>p.color), roles: people.map(p=>p.role||"") });
+  // full rebuild only when structure changed
+  if (host.dataset.sig === sig && host.querySelector(".ws-stage")) { wsRenderDynamic(); return; }
+  host.dataset.sig = sig;
+
+  // ensure agent states
+  for (const p of people) { const a = wsEnsureAgent(p.id); const desk = wsPoint("desk", p.id); if (a.state !== "WALKING" && a.state !== "BREAK" && a.state !== "SOCIAL" && !a.phase) { a.x = desk.x; a.y = desk.y; a.room = desk.room; } }
+
+  const desks = Array.from({ length: slotsPerRoom }).map((_, slot) => {
+    const p = pageWorkers[slot] || null;
+    const col = slot % 2;
+    const row = Math.floor(slot / 2);
+    const xs = [28, 62];
+    const ys = [42, 68];
+    const desk = { x: xs[col] ?? 28, y: ys[row] ?? 68 };
+    const seat = { seatX: "50%", seatY: "28px", characterOffsetX: "0px", characterOffsetY: "0px", depthLayer: 3 };
+    if (!p) {
+      return `<div class="ws-desk-unit vacant" data-desk-slot="${slot}" style="left:${desk.x}%;top:${desk.y}%;--c:#68808a">
+      <div class="ws-chair-prop" aria-hidden="true"><span class="ws-chair-back"></span><span class="ws-chair-seat"></span></div>
+      <div class="ws-desk-prop" aria-hidden="true">
+        <div class="ws-monitor-prop"><span class="ws-screen"><i></i><i></i><i></i></span><b class="ws-mon-stand"></b></div>
+        <span class="ws-lamp-prop"><i></i></span>
+        <span class="ws-plant-prop"><i></i><i></i><b></b></span>
+        <div class="ws-desk-surface">
+          <span class="ws-keyboard-prop"></span>
+          <span class="ws-mouse-prop"></span>
+          <span class="ws-mug-prop"></span>
+          <span class="ws-papers-prop"></span>
+        </div>
+        <div class="ws-nameplate vacant" aria-label="Vacant desk">
+          <i class="ws-status-dot free"></i>
+          <span class="ws-nameplate-text">Vacant<small class="ws-role">No character</small></span>
+        </div>
+      </div>
+    </div>`;
+    }
+    const pid = p.id;
+    const name = p.name || pid;
+    const role = p.monitor_enabled ? "System Monitor" : (p.role || "Teammate");
+    const color = wsColor(p);
+    return `<div class="ws-desk-unit" data-desk="${escapeHtml(pid)}" style="left:${desk.x}%;top:${desk.y}%;--c:${escapeHtml(color)}">
+      <div class="ws-chair-prop" aria-hidden="true"><span class="ws-chair-back"></span><span class="ws-chair-seat"></span></div>
+      <div class="ws-seat-slot" data-seat="${escapeHtml(pid)}" data-seat-owner="${escapeHtml(pid)}" data-seat-x="${seat.seatX}" data-seat-y="${seat.seatY}" data-char-ox="${seat.characterOffsetX}" data-char-oy="${seat.characterOffsetY}" data-depth="${seat.depthLayer}" style="left:${seat.seatX};bottom:${seat.seatY};--ox:${seat.characterOffsetX};--oy:${seat.characterOffsetY};z-index:${seat.depthLayer};" aria-hidden="true"></div>
+      <div class="ws-desk-prop" aria-hidden="true">
+        <div class="ws-monitor-prop"><span class="ws-screen"><i></i><i></i><i></i></span><b class="ws-mon-stand"></b></div>
+        <span class="ws-lamp-prop"><i></i></span>
+        <span class="ws-plant-prop"><i></i><i></i><b></b></span>
+        <div class="ws-desk-surface">
+          <span class="ws-keyboard-prop"></span>
+          <span class="ws-mouse-prop"></span>
+          <span class="ws-mug-prop"></span>
+          <span class="ws-papers-prop"></span>
+        </div>
+        <div class="ws-nameplate" data-char="${escapeHtml(pid)}" title="Open chat with ${escapeHtml(name)}">
+          <i class="ws-status-dot" data-dot="${escapeHtml(pid)}"></i>
+          <span class="ws-nameplate-text">${escapeHtml(name)}<small class="ws-role">${escapeHtml(role)}</small></span>
+          <span class="ws-task-mini" data-taskmini="${escapeHtml(pid)}"></span>
+        </div>
+      </div>
+      <div class="ws-bubble-slot" data-bubble="${escapeHtml(pid)}"></div>
+    </div>`;
+  }).join("");
+
+  const managerName = manager ? (manager.name || manager.id) : "Manager";
+  const managerId = manager?.id || "pixi";
   host.innerHTML = `
     <div class="ws-topbar">
       <div class="ws-brand">
         <span class="ws-brand-dot" aria-hidden="true"></span>
         <b>Character Workspace</b>
-        <em>${workingCount} working · ${freeCount} free</em>
+        <em id="ws-counters">${workers.length ? "0 working · " + workers.length + " free" : "No teammates yet"}</em>
       </div>
-      <div class="ws-legend" aria-hidden="true">
-        <span><i class="ws-lg working"></i>Working</span>
-        <span><i class="ws-lg free"></i>Free</span>
+      <div class="ws-topbar-right">
+        <span class="ws-clock" id="ws-clock" title="Office clock">${wsFormatClock()}</span>
+        <div class="ws-legend" aria-hidden="true">
+          <span><i class="ws-lg working"></i>Working</span>
+          <span><i class="ws-lg free"></i>Free</span>
+        </div>
       </div>
     </div>
-    <div class="ws-floor">
-      <section class="ws-zone ws-open" aria-label="Open workspace">
-        <div class="ws-zone-head"><span class="ws-zone-title">Open Workspace</span><span class="ws-zone-sub">${workers.length ? `${workingCount} working · ${freeCount} free` : "empty"}</span></div>
-        <div class="ws-desks">${stations || empty}</div>
-        <div class="ws-walkway">
-          <span class="ws-walkway-label" aria-hidden="true">Hallway</span>
-          ${roamers}
+    <div class="ws-floor" id="ws-floor">
+      <div class="ws-room ws-room-open" aria-label="Open workspace">
+        <div class="ws-wall-top"></div>
+        <div class="ws-zone-label"><span>Open Workspace</span><small id="ws-open-sub"></small></div>
+        <button type="button" class="ws-room-arrow left" id="ws-room-prev" title="Previous room" aria-label="Previous room">&#9664;</button>
+        <button type="button" class="ws-room-arrow right" id="ws-room-next" title="Next room" aria-label="Next room">&#9654;</button>
+        <span class="ws-room-count" id="ws-room-label">Room ${roomPage + 1} / ${roomCount}</span>
+        <div class="ws-floor-carpet"></div>
+        <div class="ws-whiteboard" aria-hidden="true"><span class="ws-wb-title">TASK BOARD</span><i></i><i></i><i></i></div>
+        <div class="ws-printer" aria-hidden="true"><span class="ws-printer-top"></span><span class="ws-printer-slot"></span></div>
+        <div class="ws-filing" aria-hidden="true"><i></i><i></i><i></i></div>
+        ${desks}
+      </div>
+      <div class="ws-room ws-room-manager" aria-label="Manager room">
+        <div class="ws-glass-wall" aria-hidden="true"><span class="ws-glass-door" aria-hidden="true"><b>MANAGER</b></span></div>
+        <div class="ws-zone-label"><span>Manager Room</span><small>${escapeHtml(managerName)}</small></div>
+        <div class="ws-floor-wood"></div>
+        <div class="ws-mgr-window" aria-hidden="true"><i></i><i></i><i></i><span class="ws-window-light" id="ws-window-light"></span></div>
+        <div class="ws-bookshelf" aria-hidden="true"><span></span><span></span><span></span></div>
+        <div class="ws-wall-clock" id="ws-wall-clock" aria-hidden="true"><b></b><i></i></div>
+        <div class="ws-mgr-desk-unit" data-desk="${escapeHtml(managerId)}" style="--c:${escapeHtml(manager ? wsColor(manager) : "#7dd3fc")}">
+          <div class="ws-chair-prop mgr"><span class="ws-chair-back"></span><span class="ws-chair-seat"></span><span class="ws-chair-arms"></span></div>
+          <div class="ws-seat-slot mgr" data-seat="${escapeHtml(managerId)}" data-seat-owner="${escapeHtml(managerId)}" data-seat-x="50%" data-seat-y="30px" data-char-ox="0px" data-char-oy="0px" data-depth="3" style="left:50%;bottom:30px;--ox:0px;--oy:0px;z-index:3;" aria-hidden="true"></div>
+          <div class="ws-desk-prop mgr" aria-hidden="true">
+            <div class="ws-monitor-prop lg"><span class="ws-screen"><i></i><i></i><i></i><i></i></span><b class="ws-mon-stand"></b></div>
+            <span class="ws-lamp-prop on"><i></i></span>
+            <div class="ws-desk-surface">
+              <span class="ws-keyboard-prop"></span>
+              <span class="ws-mouse-prop"></span>
+              <span class="ws-mug-prop"></span>
+              <span class="ws-papers-prop"></span>
+            </div>
+            <div class="ws-nameplate mgr" data-char="${escapeHtml(managerId)}" title="Open chat with ${escapeHtml(managerName)}">
+              <span class="ws-crown">★</span>
+              <i class="ws-status-dot" data-dot="${escapeHtml(managerId)}"></i>
+              <span class="ws-nameplate-text">${escapeHtml(managerName)}<small class="ws-role">Manager</small></span>
+              <span class="ws-task-mini" data-taskmini="${escapeHtml(managerId)}"></span>
+            </div>
+          </div>
+          <div class="ws-bubble-slot mgr" data-bubble="${escapeHtml(managerId)}"></div>
         </div>
-      </section>
-      ${wsManagerHTML(manager)}
-      ${wsLoungeHTML()}
+        <div class="ws-plant-big" aria-hidden="true"><i></i><i></i><i></i><b></b></div>
+      </div>
+      <div class="ws-room ws-room-lounge" aria-label="Lounge">
+        <div class="ws-zone-label"><span>Lounge</span><small>break area</small></div>
+        <div class="ws-floor-rug"></div>
+        <div class="ws-couch" aria-hidden="true"><i></i><i></i><i></i><b></b></div>
+        <div class="ws-coffee-table" aria-hidden="true"><span class="ws-mug-prop small"></span></div>
+        <div class="ws-cooler" aria-hidden="true"><i></i><b></b></div>
+        <div class="ws-coffee-machine" aria-hidden="true"><i></i><b></b></div>
+        <div class="ws-plant-prop lounge" aria-hidden="true"><i></i><i></i><b></b></div>
+        <div class="ws-art" aria-hidden="true"><i></i><i></i></div>
+      </div>
+      <div class="ws-hallway" aria-hidden="true"><span class="ws-hall-label">hallway</span><div class="ws-floor-tile"></div></div>
+      <svg class="ws-fx-layer" id="ws-fx-layer" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true"></svg>
+      <div class="ws-stage" id="ws-stage">
+        ${visiblePeople.map(p => {
+          const a = wsEnsureAgent(p.id);
+          const desk = wsPoint("desk", p.id);
+          return `<button type="button" class="ws-agent" data-agent="${escapeHtml(p.id)}" data-char="${escapeHtml(p.id)}" style="left:${desk.x}%;top:${desk.y}%;--c:${escapeHtml(wsColor(p))}" title="${escapeHtml(p.name || p.id)}">
+            <span class="ws-agent-shadow"></span>
+            <img src="${wsPoseUrl(p.id, "idle")}" alt="" draggable="false" />
+            <span class="ws-agent-tag">${escapeHtml(p.name || p.id)}</span>
+            <span class="ws-call-icon" data-call="${escapeHtml(p.id)}"></span>
+          </button>`;
+        }).join("")}
+      </div>
     </div>`;
+
+  const prev = host.querySelector("#ws-room-prev");
+  const next = host.querySelector("#ws-room-next");
+  if (prev) prev.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const ws = wsInit(); ws.roomPage = Math.max(0, wsRoomPage() - 1); host.dataset.sig = ""; renderWorkspace(); };
+  if (next) next.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const ws = wsInit(); ws.roomPage = Math.min(wsRoomCount() - 1, wsRoomPage() + 1); host.dataset.sig = ""; renderWorkspace(); };
+  wsRenderDynamic();
 }
 
-function wsSyncRoamer(pid) {
-  const st = S.wsRoam?.[pid];
-  if (!st) return;
-  const working = activeTasksFor(pid).length > 0;
-  const roaming = !working && !!st.roam;
-  const station = document.querySelector(`.ws-station[data-station="${CSS.escape(pid)}"]`);
-  const person = station?.querySelector(".ws-person");
-  const roamer = document.querySelector(`.ws-roamer[data-roam="${CSS.escape(pid)}"]`);
-  if (station) station.classList.toggle("roaming", roaming);
-  if (person) person.classList.toggle("hidden", roaming);
-  if (!roamer) return;
-  roamer.classList.toggle("hidden", !roaming);
-  if (roaming) {
-    roamer.style.left = `${Math.max(4, Math.min(90, Number(st.x) || 20))}%`;
-    const img = roamer.querySelector("img");
-    if (img) img.style.transform = `scaleX(${st.dir < 0 ? -1 : 1})`;
-  }
-}
 
-function wsWalkTick() {
-  if (!document.body.classList.contains("classic")) return;
-  const imgs = $$(".ws-roamer:not(.hidden) img");
-  if (!imgs.length) return;
-  S.wsFrame = ((S.wsFrame || 0) + 1) % WS_WALK_FRAMES.length;
-  const pose = WS_WALK_FRAMES[S.wsFrame];
-  for (const img of imgs) img.src = wsPoseUrl(img.dataset.char, pose);
-}
-
-function wsRoamStep() {
-  if (!document.body.classList.contains("classic")) return;
+function wsRenderDynamic() {
+  const host = $("#workspace-scene");
+  if (!host || !host.querySelector(".ws-stage")) return;
+  const ws = wsInit();
+  const people = S.personas || [];
   const manager = wsManager();
-  if (!manager) return;
-  for (const p of (S.personas || [])) {
-    if (p.id === manager.id) continue;
-    if (activeTasksFor(p.id).length) continue;
-    const st = wsStateFor(p.id);
-    const roll = Math.random();
-    if (!st.roam) {
-      if (roll < 0.35) {
-        st.roam = true;
-        st.x = 6 + Math.random() * 82;
-        st.dir = (Math.random() < 0.5) ? -1 : 1;
-        wsSyncRoamer(p.id);
-      }
-    } else if (roll < 0.3) {
-      st.roam = false;
-      wsSyncRoamer(p.id);
+  const workers = people.filter(p => !manager || p.id !== manager.id);
+  const now = wsNow();
+
+  // counters (real state)
+  let working = 0;
+  for (const p of workers) { if (wsHasWork(p.id)) working++; }
+  const free = Math.max(0, workers.length - working);
+  const counters = host.querySelector("#ws-counters");
+  if (counters) counters.textContent = workers.length ? `${working} working · ${free} free` : "No teammates yet";
+  const sub = host.querySelector("#ws-open-sub");
+  if (sub) sub.textContent = workers.length ? `${working} working · ${free} free` : "empty";
+  const roomLabel = host.querySelector("#ws-room-label");
+  if (roomLabel) roomLabel.textContent = `Room ${wsRoomPage() + 1} / ${wsRoomCount()}`;
+  const clock = host.querySelector("#ws-clock");
+  if (clock) clock.textContent = wsFormatClock();
+  const wallClock = host.querySelector("#ws-wall-clock");
+  if (wallClock) { wallClock.title = wsFormatClock(); const h = new Date().getHours()%12; const m = new Date().getMinutes(); wallClock.style.setProperty("--hc", `${h*30 + m*0.5}deg`); wallClock.style.setProperty("--mc", `${m*6}deg`); }
+
+  // day/night light
+  const df = wsDayFactor();
+  const floor = host.querySelector("#ws-floor");
+  if (floor) { floor.style.setProperty("--day", String(df.toFixed(2))); floor.dataset.time = df < 0.4 ? "night" : (df < 0.75 ? "evening" : "day"); }
+
+  // per-agent
+  for (const p of people) {
+    const a = wsEnsureAgent(p.id);
+    const el = host.querySelector(`.ws-agent[data-agent="${CSS.escape(p.id)}"]`);
+    if (!el) continue;
+    const hasWork = wsHasWork(p.id);
+    const isMgr = wsIsManager(p.id);
+    const walking = a.state === "WALKING";
+    const deskPt = wsPoint("desk", p.id);
+    // Seated = pinned to workstation seat anchor (IDLE/WORKING at desk). Only WALKING moves on floor.
+    // This keeps characters anchored to their own chair/desk and prevents drift.
+    const atDesk = !walking && (a.state === "WORKING" || a.state === "IDLE_DESK" || wsAtPoint(a, deskPt, 4));
+    const seatSlot = host.querySelector(`.ws-seat-slot[data-seat="${CSS.escape(p.id)}"]`);
+    const stage = host.querySelector("#ws-stage");
+
+    if (atDesk && seatSlot) {
+      // Mount inside the desk unit's seat anchor: chair (z1) < character (slot z3) < desk front (z6).
+      if (el.parentElement !== seatSlot) seatSlot.appendChild(el);
+      el.style.left = "";
+      el.style.top = "";
+      el.style.zIndex = "";
+      // keep logical coords synced to actual visual seat anchor (for FX lines / state)
+      const floorEl = host.querySelector("#ws-floor");
+      if (floorEl) {
+        const fr = floorEl.getBoundingClientRect();
+        const sr = seatSlot.getBoundingClientRect();
+        if (fr.width > 0 && fr.height > 0) {
+          a.x = ((sr.left - fr.left) / fr.width) * 100;
+          a.y = ((sr.top - fr.top) / fr.height) * 100;
+        } else { a.x = deskPt.x; a.y = deskPt.y; }
+      } else { a.x = deskPt.x; a.y = deskPt.y; }
+      a.room = deskPt.room;
     } else {
-      const nx = 6 + Math.random() * 82;
-      st.dir = nx >= st.x ? 1 : -1;
-      st.x = nx;
-      wsSyncRoamer(p.id);
+      // Walking / explicit movement: floor overlay with y-sort.
+      if (stage && el.parentElement !== stage) stage.appendChild(el);
+      el.style.left = a.x + "%";
+      el.style.top = a.y + "%";
+      el.style.zIndex = String(100 + Math.round(a.y));
+    }
+
+    el.classList.toggle("walking", walking);
+    el.classList.toggle("working", hasWork || a.state === "WORKING");
+    el.classList.toggle("sitting", !!atDesk);
+    el.classList.toggle("manager", isMgr);
+    el.classList.toggle("on-break", a.state === "BREAK");
+    el.classList.toggle("at-desk", !!atDesk);
+    el.dataset.state = a.state;
+    // flip
+    const img = el.querySelector("img");
+    if (img) {
+      // Office mode seated: stable seated pose (no standing idle/walk-in-place/drift).
+      let seatedPose = "side";
+      if (a.phase === "DONE_CELEBRATE") seatedPose = "happy";
+      else if (a.phase === "NOTICE") seatedPose = "surprised";
+      else if (a.phase === "ACK") seatedPose = "happy";
+      const pose = walking ? (a.pose || "walk1") : seatedPose;
+      a.pose = pose;
+      const src = wsPoseUrl(p.id, pose);
+      if (img.dataset.src !== src) { img.dataset.src = src; img.src = src; }
+      // seated sprites stay front-facing/stable at their workstation
+      if (atDesk) img.style.transform = "scaleX(1)";
+      else img.style.transform = a.dir < 0 ? "scaleX(-1)" : "scaleX(1)";
+    }
+    // tag
+    const tag = el.querySelector(".ws-agent-tag");
+    if (tag) { tag.textContent = (p.name || p.id) + (hasWork ? " · working" : ""); }
+
+    // bubble
+    const bubbleSlot = host.querySelector(`.ws-bubble-slot[data-bubble="${CSS.escape(p.id)}"]`);
+    if (bubbleSlot) {
+      let bText = a.bubble && now <= a.bubbleUntil ? a.bubble : "";
+      let bKind = "say";
+      if (hasWork && !bText) { /* show task bubble as normal thought */ }
+      if (a.phase === "DONE_CELEBRATE") bKind = "done";
+      if (a.phase === "REPORTING") bKind = "report";
+      if (bText) {
+        bubbleSlot.innerHTML = `<div class="ws-float-bubble ${bKind}">${escapeHtml(bText)}</div>`;
+        bubbleSlot.classList.add("show");
+      } else {
+        // show task thought if working
+        if (hasWork) {
+          const task = wsCurrentTask(p.id);
+          const title = wsTruncate(task?.task || a.taskTitle || "Working...", 54);
+          const msg = wsTruncate(task?.message || "", 42);
+          bubbleSlot.innerHTML = `<div class="ws-thought"><span class="ws-thought-dot"></span><span class="ws-thought-text">${escapeHtml(title)}</span>${msg ? `<small>${escapeHtml(msg)}</small>` : ``}</div>`;
+          bubbleSlot.classList.add("show");
+        } else {
+          bubbleSlot.innerHTML = ""; bubbleSlot.classList.remove("show");
+        }
+      }
+      // bubble is anchored to the workstation (seat/desk) by CSS; do not apply floor-% offsets.
+    }
+
+    // desk status
+    const dot = host.querySelector(`.ws-status-dot[data-dot="${CSS.escape(p.id)}"]`);
+    if (dot) { dot.classList.toggle("busy", hasWork); dot.classList.toggle("free", !hasWork); }
+    const mini = host.querySelector(`.ws-task-mini[data-taskmini="${CSS.escape(p.id)}"]`);
+    if (mini) { mini.textContent = hasWork ? wsTruncate(wsCurrentTask(p.id)?.task || a.taskTitle || "working", 28) : ""; mini.classList.toggle("show", hasWork); }
+    const mon = host.querySelector(`[data-desk="${CSS.escape(p.id)}"] .ws-monitor-prop, .ws-mgr-desk-unit[data-desk="${CSS.escape(p.id)}"] .ws-monitor-prop`);
+    if (mon) mon.classList.toggle("on", hasWork || a.seatAction === "type" || a.seatAction === "typing");
+
+    // call icon
+    const callEl = host.querySelector(`.ws-call-icon[data-call="${CSS.escape(p.id)}"]`);
+    if (callEl) {
+      const ws = S.ws || {};
+      const fx = ws.callFx;
+      const isTarget = fx && fx.toId === p.id && (fx.kind === "call");
+      const isCaller = fx && fx.fromId === p.id && fx.kind === "call";
+      const isReport = fx && fx.toId === p.id && fx.kind === "report";
+      callEl.className = "ws-call-icon" + (isTarget ? " ring" : isCaller ? " call" : isReport ? " report" : "");
+      callEl.textContent = isTarget ? "!" : isCaller ? "📞" : isReport ? "✓" : "";
+    }
+  }
+
+  // call fx line
+  const fx = (S.ws || {}).callFx;
+  const svg = host.querySelector("#ws-fx-layer");
+  if (svg) {
+    if (fx && fx.until > now) {
+      const fromA = (S.ws.agents || {})[fx.fromId];
+      const toA = (S.ws.agents || {})[fx.toId];
+      if (fromA && toA) {
+        svg.innerHTML = `<line x1="${fromA.x}" y1="${fromA.y}" x2="${toA.x}" y2="${toA.y}" class="ws-call-line ${fx.kind}" />`;
+        svg.style.opacity = "1";
+      }
+    } else {
+      if (fx && fx.until <= now) S.ws.callFx = null;
+      svg.innerHTML = ""; svg.style.opacity = "0";
     }
   }
 }
+
+function wsDebugMenu() {
+  const workers = (S.personas || []).filter(p => !wsIsManager(p.id));
+  const target = workers[0] || (S.personas || [])[0];
+  if (!target) { toast("No character to delegate to.", "bad"); return; }
+  const name = prompt("Debug delegate to which character?", target.name || target.id);
+  if (!name) return;
+  const who = (S.personas || []).find(p => (p.name || "").toLowerCase() === name.toLowerCase() || p.id === name.toLowerCase());
+  if (!who) { toast("Character not found: " + name, "bad"); return; }
+  const task = prompt("Task title:", "Prepare a quick status summary");
+  if (task === null) return;
+  debugDelegate(who.name || who.id, task || "Test task");
+}
+
+window.debugDelegate = function debugDelegate(name, taskTitle) {
+  const ws = wsInit();
+  const who = (S.personas || []).find(p => (p.name || "").toLowerCase() === String(name).toLowerCase() || p.id === String(name).toLowerCase());
+  if (!who) { console.warn("debugDelegate: character not found", name); return { ok: false, error: "not found" }; }
+  const mgr = wsManager();
+  const fakeId = "dbg-" + Math.random().toString(36).slice(2, 9);
+  const task = {
+    id: fakeId, task: String(taskTitle || "Debug task"), status: "running",
+    target_id: who.id, target_name: who.name, source_id: mgr?.id || "pixi", source_name: mgr?.name || "Pixi",
+    origin_name: mgr?.name || "Pixi",
+    message: "Working on it...", created_at: Date.now()/1000, started_at: Date.now()/1000,
+  };
+  // Use the same event path as real tasks so workspace anim + chat + voice report all work.
+  try { handleCharacterTask({ type: "character.task", event: "started", task: { ...task } }); } catch (e) { console.warn(e); }
+  toast(`Debug: delegated to ${who.name}`, "ok");
+  // auto-complete after a bit unless real system does
+  setTimeout(() => {
+    const t = (S.tasks || []).find(x => x.id === fakeId);
+    if (t && (t.status === "running" || t.status === "queued")) {
+      const doneTask = {
+        ...t,
+        status: "done",
+        finished_at: Date.now()/1000,
+        reply: `${who.name} here. I finished the debug task: ${t.task}. Everything looks good.`,
+      };
+      try { handleCharacterTask({ type: "character.task", event: "done", task: doneTask }); } catch(e) { console.warn(e); }
+    }
+  }, 8000);
+  return { ok: true, taskId: fakeId, target: who.id };
+};
+
+window.wsDebugState = function wsDebugState() { return JSON.parse(JSON.stringify(S.ws || {})); };
+
 
 function renderPersonas() {
   const strip = $("#persona-strip-list");
@@ -1399,12 +2071,25 @@ function renderPersonas() {
       b.appendChild(dot);
     }
     const active = activeTaskFor(p.id);
-    b.title = `${p.name} - ${p.role || "character"}${isMgr ? " (manager)" : ""}${active ? " - working: " + String(active.task || "").slice(0, 60) : ""} (click to select, double-click to edit)`;
+    b.title = p.name || p.id;
     b.onclick = () => selectPersona(p.id);
     b.ondblclick = () => openPersonaEditor(p);
     strip.appendChild(b);
   }
   renderWorkspace();
+  requestAnimationFrame(syncPersonaStripNav);
+  setTimeout(syncPersonaStripNav, 60);
+}
+
+function syncPersonaStripNav() {
+  const list = $("#persona-strip-list");
+  const prev = $("#persona-prev");
+  const next = $("#persona-next");
+  if (!list || !prev || !next) return;
+  if (!list.clientWidth) { requestAnimationFrame(syncPersonaStripNav); return; }
+  const overflow = list.scrollWidth > list.clientWidth + 4;
+  prev.hidden = !overflow;
+  next.hidden = !overflow;
 }
 
 async function selectPersona(id, activate = true) {
@@ -1416,7 +2101,7 @@ async function selectPersona(id, activate = true) {
   }
   S.personaId = id;
   S.typingNodes[id] = [];
-  applyPersona(p, { speak: activate && !activeTaskFor(id) });
+  applyPersona(p, { speak: false, chatIntro: !!activate });
   renderPersonas();
   renderTaskPanel();
   await Promise.allSettled([loadHistory(), loadMemory(), loadNotes(), loadWorld(), loadTasks()]);
@@ -1443,11 +2128,10 @@ async function enterApp(message = "") {
       if (t) el.textContent = taskElapsedText(t);
     }
   }, 1000);
-  clearInterval(S.wsWalkTimer);
-  S.wsWalkTimer = setInterval(wsWalkTick, 170);
-  clearInterval(S.wsRoamTimer);
-  S.wsRoamTimer = setInterval(wsRoamStep, 3200);
+  clearInterval(S.wsWalkTimer); S.wsWalkTimer = null;
+  clearInterval(S.wsRoamTimer); S.wsRoamTimer = null;
   renderWorkspace();
+  wsStartWalkTick();
   if (message) toast(message, "ok");
 }
 
@@ -1724,7 +2408,11 @@ async function loadTasks() {
   if (!S.token && S.appLock) return;
   try {
     const res = await api("/api/tasks?limit=80");
-    if (Array.isArray(res.tasks)) S.tasks = res.tasks;
+    if (Array.isArray(res.tasks)) {
+      const dbg = (S.tasks || []).filter(t => String(t.id || "").startsWith("dbg-") && (t.status === "queued" || t.status === "running"));
+      S.tasks = res.tasks;
+      for (const t of dbg) { if (!S.tasks.find(x => x.id === t.id)) S.tasks.unshift(t); }
+    }
   } catch { /* ignore */ }
   renderPersonas();
   renderTaskPanel();
@@ -2225,6 +2913,9 @@ async function openPersonaEditor(p = null) {
   $("#p-role").value = p?.role || "";
   $("#p-tagline").value = p?.tagline || "";
   $("#p-skillset").value = p?.skillset || "";
+  const monEn = $("#p-monitor-enabled"); if (monEn) monEn.checked = !!(p?.monitor_enabled);
+  const monInt = $("#p-monitor-interval"); if (monInt) monInt.value = String(p?.monitor_interval_min || 30);
+  const monPrompt = $("#p-monitor-prompt"); if (monPrompt) monPrompt.value = p?.monitor_prompt || "";
   $("#p-prompt").value = p?.system_prompt || "";
   $("#p-language").value = p?.language || "auto";
   fillVoiceSelect("p-voice", p?.voice_id || (p?.name || "pixi").toLowerCase());
@@ -2335,18 +3026,22 @@ async function savePersona() {
     $("#p-gender")?.focus();
     return;
   }
+  const monitorEnabled = !!$("#p-monitor-enabled")?.checked;
   const body = {
-    name,
-    avatar: ($("#p-avatar").value || name[0]).toUpperCase(),
+    name: monitorEnabled ? "System Monitor" : name,
+    avatar: ($("#p-avatar").value || (monitorEnabled ? "S" : name[0])).toUpperCase(),
     avatar_img: S.selectedAvatar || "",
     color: $("#p-color").value,
-    role: $("#p-role").value.trim(),
-    tagline: $("#p-tagline").value.trim(),
+    role: ($("#p-role").value.trim() || (monitorEnabled ? "System monitor" : "")),
+    tagline: ($("#p-tagline").value.trim() || (monitorEnabled ? "Watches for critical issues and alerts the manager." : "")),
     skillset: ($("#p-skillset")?.value || "").trim(),
     system_prompt: $("#p-prompt").value.trim(),
     gender,
     language: $("#p-language").value,
     voice_id: $("#p-voice")?.value || "pixi",
+    monitor_enabled: monitorEnabled,
+    monitor_interval_min: Math.max(1, parseInt($("#p-monitor-interval")?.value || "30", 10) || 30),
+    monitor_prompt: ($("#p-monitor-prompt")?.value || "").trim(),
   };
   try {
     if (S.editing) await api(`/api/personas/${S.editing}`, { method: "PUT", body: JSON.stringify(body) });
@@ -2383,8 +3078,10 @@ async function deletePersona() {
     await api(`/api/personas/${S.editing}`, { method: "DELETE" });
     S.personas = await api("/api/personas");
     S.managerId = S.personas.find(p => p.is_manager)?.id || "pixi";
+    if (S.ws) S.ws.roomPage = Math.min(Number(S.ws.roomPage || 0), Math.max(0, wsRoomCount() - 1));
     $("#persona-modal").classList.add("hidden");
     renderPersonas();
+    if (!$("#characters-modal")?.classList.contains("hidden")) openCharacters();
     toast("Character deleted.", "ok");
   } catch (err) { toast(err.message, "bad"); }
 }
@@ -2438,6 +3135,7 @@ function handleCharacterTask(data) {
   renderPersonas();
 
   if (event === "queued" || event === "started" || event === "progress") {
+    try { wsOnTaskEvent(event, task); } catch (e) { console.warn("ws task anim", e); }
     if (S.personaId === targetPid) {
       renderTaskPanel();
       const lead = event === "queued" ? "Queued" : "Working";
@@ -2462,6 +3160,7 @@ function handleCharacterTask(data) {
     const reply = String(task.reply || (ok ? "Task complete." : "I couldn't finish the task."));
     const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     renderTaskPanel();
+    try { wsOnTaskDone(task, ok); } catch (e) { console.warn("ws task done anim", e); }
     logEvent(`${targetName} ${ok ? "finished" : "failed"} task: ${String(task.task || "").slice(0, 60)}`);
     if (S.personaId === targetPid) {
       addMessage("assistant", reply,
@@ -2496,6 +3195,50 @@ function connectWs() {
     try { data = JSON.parse(ev.data); } catch { return; }
     if (data.type === "character.task") {
       handleCharacterTask(data);
+    } else if (data.type === "monitor.alert") {
+      const name = data.persona_name || "System Monitor";
+      const full = String(data.text || "Critical issue detected.");
+      const summary = String(data.summary || "").trim() || (full.replace(/^(CRITICAL|OK)\s*:\s*/i, "").split(/\r?\n/).find(s => s.trim()) || full).trim().slice(0, 220);
+      const sig = String(data.signature || "");
+      const pid = String(data.persona_id || "");
+      toast(name + ": " + summary.slice(0, 160), "bad");
+      const msgEl = addMessage("assistant", summary, "System monitor alert / critical", { id: data.manager_id || S.managerId, name, avatar: "S", color: "#f59e0b" }, "task-notify monitor-alert");
+      if (msgEl) {
+        const body = msgEl.querySelector(".body") || msgEl;
+        const actions = document.createElement("div");
+        actions.className = "monitor-alert-actions";
+        const take = document.createElement("button");
+        take.className = "monitor-alert-btn action";
+        take.textContent = "Take action now";
+        take.onclick = async () => {
+          if (pid) { try { await selectPersona(pid, true); } catch {} }
+          take.disabled = true;
+          take.textContent = "Opened";
+          toast(`Opened ${name}`, "ok");
+        };
+        const ignore = document.createElement("button");
+        ignore.className = "monitor-alert-btn ignore";
+        ignore.textContent = "Ignore";
+        ignore.onclick = async () => {
+          if (!sig) { ignore.disabled = true; ignore.textContent = "Ignored"; return; }
+          ignore.disabled = true;
+          try {
+            const r = await fetch("/api/monitor/ignore", { method: "POST", headers: { "Content-Type": "application/json", "X-Pixi-Token": S.token || "local" }, body: JSON.stringify({ persona_id: pid, signature: sig }) });
+            const d = await r.json().catch(() => ({}));
+            if (!r.ok || d.ok === false) throw new Error(d.detail || d.error || "ignore failed");
+            ignore.textContent = "Ignored";
+            take.disabled = true;
+            msgEl.classList.add("monitor-alert-ignored");
+            toast("Alert ignored. Same flag won’t be reported again.", "ok");
+          } catch (e) {
+            ignore.disabled = false;
+            toast("Could not ignore alert: " + (e?.message || e), "bad");
+          }
+        };
+        actions.append(take, ignore);
+        body.appendChild(actions);
+      }
+      try { speak(summary, { name, voice_id: data.persona_id || "pixi" }); } catch {}
     } else if (data.type === "tool") {
       if (data.status === "start") {
         setTicker(`${data.tool}  /  running...`);
@@ -3673,7 +4416,7 @@ function setMode(classic) {
   if (hint) hint.textContent = classic
     ? "Click any character in the office to chat with them"
     : 'Hold the orb or the mic " or double-press Space " to speak';
-  if (classic) renderWorkspace();
+  if (classic) { renderWorkspace(); wsStartWalkTick(); }
   /* visual is iframe now */
 }
 
@@ -3826,16 +4569,18 @@ function bind() {
     lockOut("Locked. Use your voice or PIN.");
   };
   $("#new-persona").onclick = () => openPersonaEditor();
+  const pPrev = $("#persona-prev");
+  const pNext = $("#persona-next");
+  if (pPrev) pPrev.onclick = () => { const l = $("#persona-strip-list"); if (l) l.scrollBy({left:-152, behavior:"smooth"}); setTimeout(syncPersonaStripNav, 250); };
+  if (pNext) pNext.onclick = () => { const l = $("#persona-strip-list"); if (l) l.scrollBy({left:152, behavior:"smooth"}); setTimeout(syncPersonaStripNav, 250); };
+  const pList = $("#persona-strip-list");
+  if (pList) pList.addEventListener("scroll", () => syncPersonaStripNav(), {passive:true});
+  window.addEventListener("resize", () => syncPersonaStripNav());
   $("#character-new").onclick = () => openPersonaEditor();
   $("#mode-toggle").onclick = () => setMode(!document.body.classList.contains("classic"));
   $("#seg-new").onclick = () => setMode(false);
   $("#seg-classic").onclick = () => setMode(true);
-  $("#float-toggle").onclick = () => {
-    const on = !document.body.classList.contains("floating");
-    document.body.classList.toggle("floating", on);
-    $("#float-toggle").textContent = on ? "Docked" : "Floating";
-    /* visual is iframe now */
-  };
+  /* floating toggle removed: default floating layout */
   $("#awareness-toggle").onclick = toggleAwareness;
 
   /* character workspace: click any character in the office to chat */
