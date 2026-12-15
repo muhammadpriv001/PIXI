@@ -7,6 +7,16 @@ const S = {
   partial: "",
   personaId: null,
   personas: [],
+  managerId: null,
+  tasks: [],
+  wsRoam: {},
+  wsFrame: 0,
+  wsWalkTimer: null,
+  wsRoamTimer: null,
+  pending: {},
+  typingNodes: {},
+  speechQueue: [],
+  speechBusy: false,
   editing: null,
   tts: localStorage.getItem("pixi_tts") !== "0",
   neuralTts: localStorage.getItem("pixi_neural_tts") !== "0",
@@ -34,6 +44,7 @@ const S = {
   hubDragging: null,
   ob: { step: 1, faceShots: [], faceUploaded: false, voiceReady: false, busy: false },
   avatars: [],
+  laptopVoices: [],
   selectedAvatar: "/api/characters/pixi/images/avatar.webp",
 };
 
@@ -47,14 +58,78 @@ const VOICE_CATALOG = [
   { id: "sage",  label: "Sage - neutral, steady",              gender: "neutral",hint: ["alex","davis","mark","guy","male"], rate: 0.98, pitch: 0.96, volume: 1 },
 ];
 
+function laptopVoiceProfile(v) {
+  const rawId = String(v.id || "");
+  const source = v.source || (rawId.startsWith("sapi:") ? "sapi" : rawId.startsWith("browser:") ? "browser" : "onecore");
+  const name = String(v.name || rawId.replace(/^[^:]+:/, ""));
+  return {
+    id: rawId,
+    label: v.label || name,
+    kind: source === "sapi" ? "sapi" : "browser",
+    gender: String(v.gender || "").toLowerCase(),
+    locale: v.culture || "",
+    browserName: name,
+    hint: [name.toLowerCase()],
+    rate: 1, pitch: 1, volume: 1,
+  };
+}
+
+function allLaptopVoices() {
+  const out = (S.laptopVoices || []).map(v => ({ ...v }));
+  const seen = new Set(out.map(v => String(v.name || "").toLowerCase()));
+  const browserVoices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
+  for (const v of browserVoices) {
+    const name = v.name || "";
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    let gender = "";
+    if (/(zira|hazel|susan|aria|jenny|sonia|female|eva|michelle)/i.test(name)) gender = "female";
+    else if (/(david|mark|george|guy|ryan|thomas|christopher|male|roger|eric)/i.test(name)) gender = "male";
+    out.push({
+      id: `browser:${name}`, name,
+      label: `${name}${v.lang ? " - " + v.lang : ""}`,
+      gender, culture: v.lang || "", source: "browser",
+    });
+  }
+  return out;
+}
+
 function voiceProfileFor(persona) {
-  const id = (persona?.voice_id || persona?.id || "pixi").toLowerCase();
-  return VOICE_CATALOG.find(v => v.id === id) || VOICE_CATALOG[0];
+  const rawId = String(persona?.voice_id || persona?.id || "pixi");
+  const id = rawId.toLowerCase();
+  const cat = VOICE_CATALOG.find(v => v.id === id);
+  if (cat) return cat;
+  let lap = (S.laptopVoices || []).find(v => String(v.id).toLowerCase() === id);
+  if (!lap && id.startsWith("browser:")) {
+    const name = rawId.slice(8);
+    const bv = (window.speechSynthesis ? window.speechSynthesis.getVoices() : []).find(v => v.name === name);
+    lap = { id: rawId, name, label: name, gender: "", culture: bv?.lang || "", source: "browser" };
+  }
+  if (!lap && id.startsWith("sapi:")) {
+    const name = rawId.slice(5);
+    lap = {
+      id: rawId, name, label: name,
+      gender: /zira|hazel|susan/i.test(name) ? "female" : "",
+      culture: /hazel|george|susan/i.test(name) ? "en-GB" : "en-US",
+      source: "sapi",
+    };
+  }
+  if (lap) return laptopVoiceProfile(lap);
+  return VOICE_CATALOG[0];
 }
 
 function pickBrowserVoice(profile) {
   const voices = window.speechSynthesis ? window.speechSynthesis.getVoices() : [];
   if (!voices.length) return null;
+  if (profile.browserName) {
+    const wanted = profile.browserName.toLowerCase();
+    const exact = voices.find(v => (v.name || "").toLowerCase() === wanted);
+    if (exact) return exact;
+    if (profile.kind === "browser") {
+      const loose = voices.find(v => (v.name || "").toLowerCase().includes(wanted) || wanted.includes((v.name || "").toLowerCase()));
+      if (loose) return loose;
+    }
+  }
   const target = (LANG_LOCALE[uiLang()] || "en-US").toLowerCase();
   const base = target.slice(0, 2);
   const english = base === "en";
@@ -132,10 +207,53 @@ function wireAvatarGallery(containerId, onPick) {
   };
 }
 
+function voiceOptionsHTML(selectedId) {
+  const sel = String(selectedId || "").toLowerCase();
+  const ids = new Set();
+  const catHtml = VOICE_CATALOG.map(v => {
+    ids.add(v.id);
+    return `<option value="${escapeHtml(v.id)}" ${v.id === sel ? "selected" : ""}>${escapeHtml(v.label)}</option>`;
+  }).join("");
+  const laptops = allLaptopVoices();
+  const lapHtml = laptops.map(v => {
+    const id = String(v.id);
+    ids.add(id.toLowerCase());
+    return `<option value="${escapeHtml(id)}" ${id.toLowerCase() === sel ? "selected" : ""}>${escapeHtml(v.label || v.name || id)}</option>`;
+  }).join("");
+  let html = `<optgroup label="Character voices">${catHtml}</optgroup>`;
+  if (lapHtml) html += `<optgroup label="Voices on this laptop (${laptops.length})">${lapHtml}</optgroup>`;
+  if (sel && !ids.has(sel)) {
+    html = `<option value="${escapeHtml(selectedId)}" selected>${escapeHtml(selectedId)}</option>` + html;
+  }
+  return html;
+}
+
 function fillVoiceSelect(selectId, selectedId) {
   const el = document.getElementById(selectId);
   if (!el) return;
-  el.innerHTML = VOICE_CATALOG.map(v => `<option value="${v.id}" ${v.id===selectedId?"selected":""}>${escapeHtml(v.label)}</option>`).join("");
+  const wanted = selectedId || el.value || "pixi";
+  el.innerHTML = voiceOptionsHTML(wanted);
+}
+
+function refreshVoiceSelects() {
+  ["p-voice", "ob-voice"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) fillVoiceSelect(id, el.value || "pixi");
+  });
+}
+
+async function loadLaptopVoices() {
+  try {
+    const r = await api("/api/voices");
+    S.laptopVoices = Array.isArray(r.voices) ? r.voices : [];
+  } catch { /* browser voices still populate the list */ }
+  refreshVoiceSelects();
+}
+
+function playVoiceDemo(voiceId) {
+  if (!voiceId) return;
+  stopSpeech();
+  speak("Hi! This is how my voice sounds. Nice to meet you.", { voice_id: voiceId }, { force: true });
 }
 
 
@@ -425,11 +543,20 @@ function setSpeaking(on) {
   $("#ob-speaking")?.classList.toggle("on", on);
 }
 
+let _speechFinish = null;
+let _pendingSpeak = null;
+
 function stopSpeech() {
   S.ttsToken++;
+  S.speechQueue = [];
   _pendingSpeak = null;
+  if (S._ttsFetchCtrl) { try { S._ttsFetchCtrl.abort(); } catch { /* noop */ } S._ttsFetchCtrl = null; }
+  const finish = _speechFinish;
+  _speechFinish = null;
+  try { finish?.(); } catch { /* noop */ }
   if (S.ttsAudio) {
     try { S.ttsAudio.pause(); } catch { /* noop */ }
+    try { S.ttsAudio.src = ""; } catch { /* noop */ }
     if (S.ttsAudio.dataset?.url) URL.revokeObjectURL(S.ttsAudio.dataset.url);
     S.ttsAudio = null;
   }
@@ -447,25 +574,38 @@ function normalizeSpeechText(text) {
     .replace(/\bmira\b/g, "Meera");
 }
 
-function browserSpeak(clean, profile) {
-  if (!window.speechSynthesis) return;
-  const u = new SpeechSynthesisUtterance(normalizeSpeechText(clean));
-  u.lang = LANG_LOCALE[uiLang()] || "en-US";
-  const match = pickBrowserVoice(profile);
-  if (match) u.voice = match;
-  let rate = profile.rate ?? 1.0;
-  let pitch = profile.pitch ?? 1.0;
-  const moodLabel = S.mood?.label;
-  if (moodLabel === "tired" || moodLabel === "sad") { rate *= 0.92; pitch -= 0.04; }
-  else if (moodLabel === "stressed" || moodLabel === "anxious" || moodLabel === "angry") { rate *= 0.94; pitch -= 0.03; }
-  else if (moodLabel === "excited" || moodLabel === "happy") { rate *= 1.04; }
-  u.rate = Math.max(0.7, Math.min(1.3, rate));
-  u.pitch = Math.max(0.6, Math.min(1.4, pitch));
-  u.volume = profile.volume ?? 1.0;
-  u.onstart = () => setSpeaking(true);
-  u.onend = () => setSpeaking(false);
-  u.onerror = () => setSpeaking(false);
-  window.speechSynthesis.speak(u);
+function browserSpeak(clean, profile, token = S.ttsToken) {
+  return new Promise((resolve) => {
+    if (!window.speechSynthesis) { resolve(); return; }
+    if (token !== S.ttsToken) { resolve(); return; }
+    const u = new SpeechSynthesisUtterance(normalizeSpeechText(clean));
+    u.lang = LANG_LOCALE[uiLang()] || "en-US";
+    const match = pickBrowserVoice(profile);
+    if (match) u.voice = match;
+    let rate = profile.rate ?? 1.0;
+    let pitch = profile.pitch ?? 1.0;
+    const moodLabel = S.mood?.label;
+    if (moodLabel === "tired" || moodLabel === "sad") { rate *= 0.92; pitch -= 0.04; }
+    else if (moodLabel === "stressed" || moodLabel === "anxious" || moodLabel === "angry") { rate *= 0.94; pitch -= 0.03; }
+    else if (moodLabel === "excited" || moodLabel === "happy") { rate *= 1.04; }
+    u.rate = Math.max(0.7, Math.min(1.3, rate));
+    u.pitch = Math.max(0.6, Math.min(1.4, pitch));
+    u.volume = profile.volume ?? 1.0;
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (_speechFinish === finish) _speechFinish = null;
+      setSpeaking(false);
+      resolve();
+    };
+    _speechFinish = finish;
+    u.onstart = () => setSpeaking(true);
+    u.onend = finish;
+    u.onerror = finish;
+    setSpeaking(true);
+    try { window.speechSynthesis.speak(u); } catch { finish(); }
+  });
 }
 
 function prefetchTts(text, personaOverride = null) {
@@ -478,6 +618,7 @@ function prefetchTts(text, personaOverride = null) {
   if (!clean) return;
   const persona = personaOverride || (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
   const profile = voiceProfileFor(persona);
+  if (profile.kind === "browser" || profile.kind === "sapi") return;
   fetch("/api/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -485,8 +626,86 @@ function prefetchTts(text, personaOverride = null) {
   }).catch(() => {});
 }
 
-async function speak(text, personaOverride = null) {
-  if (!S.tts) return;
+async function _playSpeechItem(item) {
+  const { token, spoken, persona, profile } = item;
+  if (token !== S.ttsToken) return;
+  if (S.neuralTts && profile.kind !== "browser") {
+    const ctrl = new AbortController();
+    S._ttsFetchCtrl = ctrl;
+    const timer = setTimeout(() => ctrl.abort(), 8000);
+    try {
+      const res = await fetch("/api/tts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text: spoken, voice_id: profile.id, lang: uiLang() }),
+        signal: ctrl.signal,
+      });
+      clearTimeout(timer);
+      if (S._ttsFetchCtrl === ctrl) S._ttsFetchCtrl = null;
+      if (!res.ok) throw new Error(`tts ${res.status}`);
+      const blob = await res.blob();
+      if (token !== S.ttsToken) return;
+      const url = URL.createObjectURL(blob);
+      const audio = new Audio(url);
+      audio.dataset.url = url;
+      S.ttsAudio = audio;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (_speechFinish === finish) _speechFinish = null;
+        URL.revokeObjectURL(url);
+        if (S.ttsAudio === audio) S.ttsAudio = null;
+        setSpeaking(false);
+        item._resolve?.();
+      };
+      _speechFinish = finish;
+      let blocked = false;
+      await new Promise((resolve) => {
+        item._resolve = resolve;
+        audio.onended = finish;
+        audio.onerror = finish;
+        audio.onpause = () => { if (token !== S.ttsToken) finish(); };
+        setSpeaking(true);
+        audio.play().catch((err) => {
+          if (err?.name === "NotAllowedError") blocked = true;
+          finish();
+        });
+      });
+      if (blocked) {
+        queueSpeak(spoken, persona);
+        return;
+      }
+      return;
+    } catch (err) {
+      clearTimeout(timer);
+      if (S._ttsFetchCtrl === ctrl) S._ttsFetchCtrl = null;
+      if (token !== S.ttsToken) return;
+      // offline or cloud voice failed: fall through to the local browser voice
+    }
+  }
+  if (token !== S.ttsToken) return;
+  await browserSpeak(spoken, profile, token);
+}
+
+async function _drainSpeechQueue() {
+  if (S.speechBusy) return;
+  S.speechBusy = true;
+  try {
+    while (S.speechQueue.length) {
+      const item = S.speechQueue.shift();
+      if (item.token !== S.ttsToken) continue;
+      try { await _playSpeechItem(item); } catch { /* ignore one utterance failure */ }
+    }
+  } finally {
+    S.speechBusy = false;
+    setSpeaking(false);
+    if (S.speechQueue.length) _drainSpeechQueue();
+  }
+}
+
+function speak(text, personaOverride = null, opts = {}) {
+  if (!S.tts && !opts.force) return;
   const clean = String(text)
     .replace(/```[\s\S]*?```/g, " code block ")
     .replace(/[*_`#>]/g, "")
@@ -496,59 +715,10 @@ async function speak(text, personaOverride = null) {
   const spoken = normalizeSpeechText(clean);
   const persona = personaOverride || (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
   const profile = voiceProfileFor(persona);
-  stopSpeech();
-  const token = S.ttsToken;
-  if (S.neuralTts) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 6000);
-    try {
-      const res = await fetch("/api/tts", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: spoken, voice_id: profile.id, lang: uiLang() }),
-        signal: ctrl.signal,
-      });
-      clearTimeout(timer);
-      if (!res.ok) throw new Error(`tts ${res.status}`);
-      const blob = await res.blob();
-      if (token !== S.ttsToken) return;
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.dataset.url = url;
-      S.ttsAudio = audio;
-      audio.onended = () => {
-        setSpeaking(false);
-        URL.revokeObjectURL(url);
-        if (S.ttsAudio === audio) S.ttsAudio = null;
-      };
-      audio.onerror = () => {
-        setSpeaking(false);
-        URL.revokeObjectURL(url);
-        if (S.ttsAudio === audio) S.ttsAudio = null;
-      };
-      setSpeaking(true);
-      try {
-        await audio.play();
-        return;
-      } catch (err) {
-        setSpeaking(false);
-        URL.revokeObjectURL(url);
-        if (S.ttsAudio === audio) S.ttsAudio = null;
-        // Autoplay blocked (no user gesture yet): queue and retry on first interaction.
-        if (err?.name === "NotAllowedError") {
-          queueSpeak(spoken, persona);
-          return;
-        }
-        // other playback issue - fall through to browser TTS
-      }
-    } catch {
-      clearTimeout(timer);
-      if (token !== S.ttsToken) return;
-      // offline or cloud voice failed: use the local browser voice
-    }
-  }
-  if (token !== S.ttsToken) return;
-  browserSpeak(spoken, profile);
+  // Serialized speech: if someone is already talking, this character waits
+  // their turn and then speaks in their own voice.
+  S.speechQueue.push({ token: S.ttsToken, spoken, persona, profile });
+  _drainSpeechQueue();
 }
 
 /* ------------------------------------------------------------------ */
@@ -774,6 +944,8 @@ async function loadState() {
   const st = await api("/api/state");
   await loadAvatars();
   S.personas = st.personas || [];
+  S.managerId = st.manager_persona_id || (S.personas.find(p => p.is_manager)?.id) || "pixi";
+  if (Array.isArray(st.tasks)) S.tasks = st.tasks;
   S.needsSetup = !!st.needs_setup;
   S.faceEnrolled = !!st.face_enrolled;
   S.faceRequired = !!st.settings?.face_required;
@@ -801,6 +973,7 @@ async function loadState() {
   $("#node-memory-count").textContent = st.stats?.memories ?? 0;
 
   renderPersonas();
+  renderTaskPanel();
   if (active) applyPersona(active);
   return st;
 }
@@ -829,6 +1002,13 @@ function setCharacterPose(pose="idle", text="") {
 async function loadCharacterGreeting(speakIt = false) {
   const p = (S.personas||[]).find(x=>x.id===S.personaId) || {};
   if (!p.id) return "";
+  const active = activeTaskFor(p.id);
+  if (active) {
+    const lead = active.status === "queued" ? "Queued" : "Working";
+    const line = `${lead}: ${String(active.task || "").slice(0, 90)} - ${active.message || ""}`;
+    setCharacterPose("idle", line);
+    return line;
+  }
   let line = p.tagline || "Ready.";
   try {
     const r = await api(`/api/characters/${encodeURIComponent(p.id)}/greeting`);
@@ -898,22 +1078,333 @@ function applyPersona(p, opts = {}) {
   setTimeout(() => loadCharacterGreeting(!!opts.speak), 800);
 }
 
+function activeTasksFor(pid) {
+  return (S.tasks || []).filter(t => t.target_id === pid && (t.status === "queued" || t.status === "running"));
+}
+
+function activeTaskFor(pid) {
+  const list = activeTasksFor(pid);
+  if (!list.length) return null;
+  return list.find(t => t.status === "running") || list[0];
+}
+
+function taskElapsedText(task) {
+  const started = Number(task.started_at || task.created_at || 0);
+  if (!started) return "";
+  const end = task.finished_at ? Number(task.finished_at) : (Date.now() / 1000);
+  const secs = Math.max(0, Math.round(end - started));
+  return secs >= 60 ? `${Math.floor(secs / 60)}m ${secs % 60}s` : `${secs}s`;
+}
+
+function renderTaskPanel() {
+  const panel = $("#task-panel");
+  if (!panel) return;
+  const tasks = activeTasksFor(S.personaId).slice().sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+  if (!tasks.length) {
+    panel.classList.add("hidden");
+    panel.innerHTML = "";
+    return;
+  }
+  panel.classList.remove("hidden");
+  panel.innerHTML = tasks.map(t => {
+    const queued = t.status === "queued";
+    const steps = (t.steps || []).slice(-3).map(s => `<span>${escapeHtml(s.text || "")}</span>`).join("");
+    return `<div class="task-card ${queued ? "queued" : "running"}" data-task="${escapeHtml(t.id || "")}">
+      <div class="task-card-top">
+        <span class="task-pulse"></span>
+        <b>${queued ? "Queued" : "Working on a task"}</b>
+        <span class="task-elapsed" data-task-elapsed="${escapeHtml(t.id || "")}">${escapeHtml(taskElapsedText(t))}</span>
+      </div>
+      <div class="task-desc">${escapeHtml(t.task || "")}</div>
+      <div class="task-msg">${escapeHtml(t.message || "")}</div>
+      ${steps ? `<div class="task-steps">${steps}</div>` : ""}
+      <div class="task-origin">assigned by ${escapeHtml(t.origin_name || "manager")}${t.model ? ` / ${escapeHtml(t.model)}` : ""}</div>
+    </div>`;
+  }).join("");
+}
+
+/* ------------------------------------------------------------------ */
+/* Character Workspace (classic view office scene)                     */
+/* ------------------------------------------------------------------ */
+const WS_WALK_FRAMES = ["walk1", "walk2", "walk3", "walk4"];
+const WS_SIT_POSES = ["sleep", "happy", "idle"];
+
+function wsHash(pid) {
+  let h = 0;
+  for (const c of String(pid || "")) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return h;
+}
+
+function wsColor(p) {
+  const c = String(p?.color || "").trim();
+  return /^#[0-9a-f]{3,8}$/i.test(c) ? c : "#7dd3fc";
+}
+
+function wsPoseUrl(pid, pose) {
+  return `/api/characters/${encodeURIComponent(pid)}/poses/${encodeURIComponent(pose)}.webp`;
+}
+
+function wsTruncate(text, n) {
+  const s = String(text || "").replace(/\s+/g, " ").trim();
+  return s.length > n ? s.slice(0, Math.max(1, n - 1)).trimEnd() + "…" : s;
+}
+
+function wsStateFor(pid) {
+  S.wsRoam = S.wsRoam || {};
+  if (!S.wsRoam[pid]) {
+    const h = wsHash(pid);
+    S.wsRoam[pid] = {
+      roam: false,
+      x: 8 + (h % 76),
+      dir: (h % 2) ? 1 : -1,
+      sit: WS_SIT_POSES[h % WS_SIT_POSES.length],
+    };
+  }
+  return S.wsRoam[pid];
+}
+
+function wsManager() {
+  const people = S.personas || [];
+  const mid = S.managerId || people.find(p => p.is_manager)?.id || people[0]?.id || "";
+  return people.find(p => p.id === mid) || people[0] || null;
+}
+
+/* Thought bubble built from the character's real live task record. */
+function wsThoughtHTML(pid) {
+  const list = activeTasksFor(pid);
+  if (!list.length) return "";
+  const task = activeTaskFor(pid) || list[0];
+  const queued = task.status === "queued";
+  const taskText = String(task.task || "").replace(/\s+/g, " ").trim() || "Working on a task";
+  const msg = String(task.message || "").replace(/\s+/g, " ").trim();
+  const extra = list.length > 1 ? ` +${list.length - 1} more` : "";
+  const tip = `${taskText}${msg && msg !== taskText ? " — " + msg : ""}${extra}`;
+  return `<div class="ws-bubble ${queued ? "queued" : "working"}" title="${escapeHtml(tip)}">
+    <span class="ws-bubble-tag">
+      <span>${queued ? "Queued" : "Thinking"}</span>
+      <i class="ws-dots" aria-hidden="true"><b></b><b></b><b></b></i>
+      ${extra ? `<em>${escapeHtml(extra.trim())}</em>` : ""}
+    </span>
+    <span class="ws-bubble-task">${escapeHtml(taskText)}</span>
+    ${msg && msg !== taskText ? `<span class="ws-bubble-msg">${escapeHtml(msg)}</span>` : ""}
+  </div>`;
+}
+
+function wsWorkerHTML(p, managerId) {
+  const pid = String(p.id);
+  const name = p.name || pid;
+  const color = wsColor(p);
+  const working = activeTasksFor(pid).length > 0;
+  const selected = pid === S.personaId;
+  const st = wsStateFor(pid);
+  const roaming = !working && !!st.roam;
+  const sitPose = working ? "side" : st.sit;
+  const colorAttr = `style="--c:${escapeHtml(color)}"`;
+  const personTitle = `${name}${working ? " — working on a task" : (roaming ? " — roaming the office" : " — free")} (click to chat)`;
+  const bubble = wsThoughtHTML(pid);
+  const station = `<div class="ws-station ${working ? "working" : "free"}${selected ? " selected" : ""}${roaming ? " roaming" : ""}" data-station="${escapeHtml(pid)}" ${colorAttr}>
+    ${bubble}
+    <div class="ws-desk-wrap">
+      <div class="ws-chair" aria-hidden="true"></div>
+      <button type="button" class="ws-person ${working ? "is-working" : "is-free"}${selected ? " selected" : ""}${roaming ? " hidden" : ""}" data-char="${escapeHtml(pid)}" title="${escapeHtml(personTitle)}" aria-label="${escapeHtml(personTitle)}">
+        <img src="${wsPoseUrl(pid, sitPose)}" alt="" draggable="false" />
+      </button>
+      <div class="ws-monitor ${working ? "on" : ""}" aria-hidden="true">
+        <span class="ws-screen"><i></i><i></i><i></i></span>
+        <b class="ws-mon-stand"></b>
+      </div>
+      <div class="ws-desk" aria-hidden="true">
+        <span class="ws-desk-top"></span>
+        <span class="ws-keyboard"></span>
+        <span class="ws-mug"></span>
+        <span class="ws-desk-name"><i class="ws-status-dot ${working ? "busy" : "free"}"></i>${escapeHtml(name)}</span>
+      </div>
+    </div>
+  </div>`;
+  const roamer = `<button type="button" class="ws-roamer${roaming ? "" : " hidden"}" data-roam="${escapeHtml(pid)}" data-char="${escapeHtml(pid)}" style="left:${Number(st.x) || 20}%" title="${escapeHtml(personTitle)}" aria-label="${escapeHtml(personTitle)}">
+    <span class="ws-name">${escapeHtml(name)}</span>
+    <img src="${wsPoseUrl(pid, "walk1")}" data-char="${escapeHtml(pid)}" alt="" draggable="false" style="transform:scaleX(${st.dir < 0 ? -1 : 1})" />
+  </button>`;
+  return { station, roamer, working, roaming };
+}
+
+function wsManagerHTML(manager) {
+  if (!manager) return "";
+  const pid = String(manager.id);
+  const name = manager.name || pid;
+  const color = wsColor(manager);
+  const working = activeTasksFor(pid).length > 0;
+  const selected = pid === S.personaId;
+  const colorAttr = `style="--c:${escapeHtml(color)}"`;
+  const title = `${name} — manager${working ? " (working)" : " (in the manager room)"} (click to chat)`;
+  return `<section class="ws-zone ws-manager" aria-label="Manager room">
+    <div class="ws-zone-head"><span class="ws-zone-title">Manager Room</span><span class="ws-zone-sub">${working ? "working" : "free · available"}</span></div>
+    <div class="ws-mgr-window" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="ws-lamp" aria-hidden="true"><i></i></div>
+    <div class="ws-plant ws-plant-mgr" aria-hidden="true"><i></i><i></i><i></i><b></b></div>
+    <div class="ws-mgr-stage">
+      ${wsThoughtHTML(pid)}
+      <button type="button" class="ws-person ws-mgr-person ${working ? "is-working" : "is-free"}${selected ? " selected" : ""}" data-char="${escapeHtml(pid)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(title)}" ${colorAttr}>
+        <span class="ws-crown" aria-hidden="true">★</span>
+        <img src="${wsPoseUrl(pid, working ? "side" : "idle")}" alt="" draggable="false" />
+      </button>
+      <div class="ws-mgr-desk" aria-hidden="true">
+        <div class="ws-monitor ws-monitor-lg ${working ? "on" : ""}">
+          <span class="ws-screen"><i></i><i></i><i></i><i></i></span>
+          <b class="ws-mon-stand"></b>
+        </div>
+        <div class="ws-desk">
+          <span class="ws-desk-top"></span>
+          <span class="ws-keyboard"></span>
+          <span class="ws-mug"></span>
+          <span class="ws-desk-name"><i class="ws-status-dot ${working ? "busy" : "free"}"></i>${escapeHtml(name)} · Manager</span>
+        </div>
+      </div>
+    </div>
+  </section>`;
+}
+
+function wsLoungeHTML() {
+  return `<section class="ws-zone ws-lounge" aria-label="Lounge">
+    <div class="ws-zone-head"><span class="ws-zone-title">Lounge</span><span class="ws-zone-sub">break area</span></div>
+    <div class="ws-lounge-decor" aria-hidden="true">
+      <div class="ws-art"><i></i><i></i></div>
+      <div class="ws-plant ws-plant-lounge"><i></i><i></i><i></i><b></b></div>
+      <div class="ws-cooler"><i></i><b></b></div>
+      <div class="ws-rug"></div>
+      <div class="ws-sofa"><i></i><i></i><i></i></div>
+      <div class="ws-coffee"><i></i></div>
+    </div>
+  </section>`;
+}
+
+function renderWorkspace() {
+  const host = $("#workspace-scene");
+  if (!host) return;
+  const people = S.personas || [];
+  const manager = wsManager();
+  const workers = people.filter(p => !manager || p.id !== manager.id);
+  const built = workers.map(p => ({ p, ...wsWorkerHTML(p, manager?.id || "") }));
+  const workingCount = built.filter(x => x.working).length;
+  const freeCount = workers.length - workingCount;
+  const stations = built.map(x => x.station).join("");
+  const roamers = built.map(x => x.roamer).join("");
+  const empty = `<div class="ws-empty">No teammates yet. Add a character with <b>+</b> and they will get a desk here.</div>`;
+  host.innerHTML = `
+    <div class="ws-topbar">
+      <div class="ws-brand">
+        <span class="ws-brand-dot" aria-hidden="true"></span>
+        <b>Character Workspace</b>
+        <em>${workingCount} working · ${freeCount} free</em>
+      </div>
+      <div class="ws-legend" aria-hidden="true">
+        <span><i class="ws-lg working"></i>Working</span>
+        <span><i class="ws-lg free"></i>Free</span>
+      </div>
+    </div>
+    <div class="ws-floor">
+      <section class="ws-zone ws-open" aria-label="Open workspace">
+        <div class="ws-zone-head"><span class="ws-zone-title">Open Workspace</span><span class="ws-zone-sub">${workers.length ? `${workingCount} working · ${freeCount} free` : "empty"}</span></div>
+        <div class="ws-desks">${stations || empty}</div>
+        <div class="ws-walkway">
+          <span class="ws-walkway-label" aria-hidden="true">Hallway</span>
+          ${roamers}
+        </div>
+      </section>
+      ${wsManagerHTML(manager)}
+      ${wsLoungeHTML()}
+    </div>`;
+}
+
+function wsSyncRoamer(pid) {
+  const st = S.wsRoam?.[pid];
+  if (!st) return;
+  const working = activeTasksFor(pid).length > 0;
+  const roaming = !working && !!st.roam;
+  const station = document.querySelector(`.ws-station[data-station="${CSS.escape(pid)}"]`);
+  const person = station?.querySelector(".ws-person");
+  const roamer = document.querySelector(`.ws-roamer[data-roam="${CSS.escape(pid)}"]`);
+  if (station) station.classList.toggle("roaming", roaming);
+  if (person) person.classList.toggle("hidden", roaming);
+  if (!roamer) return;
+  roamer.classList.toggle("hidden", !roaming);
+  if (roaming) {
+    roamer.style.left = `${Math.max(4, Math.min(90, Number(st.x) || 20))}%`;
+    const img = roamer.querySelector("img");
+    if (img) img.style.transform = `scaleX(${st.dir < 0 ? -1 : 1})`;
+  }
+}
+
+function wsWalkTick() {
+  if (!document.body.classList.contains("classic")) return;
+  const imgs = $$(".ws-roamer:not(.hidden) img");
+  if (!imgs.length) return;
+  S.wsFrame = ((S.wsFrame || 0) + 1) % WS_WALK_FRAMES.length;
+  const pose = WS_WALK_FRAMES[S.wsFrame];
+  for (const img of imgs) img.src = wsPoseUrl(img.dataset.char, pose);
+}
+
+function wsRoamStep() {
+  if (!document.body.classList.contains("classic")) return;
+  const manager = wsManager();
+  if (!manager) return;
+  for (const p of (S.personas || [])) {
+    if (p.id === manager.id) continue;
+    if (activeTasksFor(p.id).length) continue;
+    const st = wsStateFor(p.id);
+    const roll = Math.random();
+    if (!st.roam) {
+      if (roll < 0.35) {
+        st.roam = true;
+        st.x = 6 + Math.random() * 82;
+        st.dir = (Math.random() < 0.5) ? -1 : 1;
+        wsSyncRoamer(p.id);
+      }
+    } else if (roll < 0.3) {
+      st.roam = false;
+      wsSyncRoamer(p.id);
+    } else {
+      const nx = 6 + Math.random() * 82;
+      st.dir = nx >= st.x ? 1 : -1;
+      st.x = nx;
+      wsSyncRoamer(p.id);
+    }
+  }
+}
+
 function renderPersonas() {
   const strip = $("#persona-strip-list");
   if (!strip) return;
   strip.innerHTML = "";
   for (const p of S.personas) {
     const b = document.createElement("button");
-    b.className = "persona" + (p.id === S.personaId ? " active" : "") + (p.avatar_img ? " has-img" : "");
+    const working = activeTasksFor(p.id).length > 0;
+    const isMgr = p.id === S.managerId || !!p.is_manager;
+    b.className = "persona" + (p.id === S.personaId ? " active" : "") + (p.avatar_img ? " has-img" : "")
+      + (working ? " working" : "") + (isMgr ? " manager" : "");
     b.style.setProperty("--persona-color", p.color || "#22d3ee");
     b.style.color = p.color || "#22d3ee";
     if (p.avatar_img) b.innerHTML = avatarImg(avatarFace(p.avatar_img), "avatar-img");
     else b.textContent = p.avatar || (p.name || "?")[0];
-    b.title = `${p.name} - ${p.role || "character"} (click to select, double-click to edit)`;
+    if (isMgr) {
+      const crown = document.createElement("span");
+      crown.className = "persona-crown";
+      crown.textContent = "★";
+      crown.title = "Manager";
+      b.appendChild(crown);
+    }
+    if (working) {
+      const dot = document.createElement("span");
+      dot.className = "persona-working-dot";
+      b.appendChild(dot);
+    }
+    const active = activeTaskFor(p.id);
+    b.title = `${p.name} - ${p.role || "character"}${isMgr ? " (manager)" : ""}${active ? " - working: " + String(active.task || "").slice(0, 60) : ""} (click to select, double-click to edit)`;
     b.onclick = () => selectPersona(p.id);
     b.ondblclick = () => openPersonaEditor(p);
     strip.appendChild(b);
   }
+  renderWorkspace();
 }
 
 async function selectPersona(id, activate = true) {
@@ -924,9 +1415,11 @@ async function selectPersona(id, activate = true) {
     S.personas.forEach(x => { x.is_active = x.id === id ? 1 : 0; });
   }
   S.personaId = id;
-  applyPersona(p, { speak: activate });
+  S.typingNodes[id] = [];
+  applyPersona(p, { speak: activate && !activeTaskFor(id) });
   renderPersonas();
-  await Promise.allSettled([loadHistory(), loadMemory(), loadNotes(), loadWorld()]);
+  renderTaskPanel();
+  await Promise.allSettled([loadHistory(), loadMemory(), loadNotes(), loadWorld(), loadTasks()]);
 }
 
 async function enterApp(message = "") {
@@ -939,26 +1432,52 @@ async function enterApp(message = "") {
   } catch { /* state is best-effort */ }
   if (!S.token && !S.appLock) S.token = sessionStorage.getItem("pixi_token") || "local";
   applyPersona(S.personas.find(p => p.id === S.personaId));
-  await Promise.allSettled([loadHistory(), loadWorld(), loadSkills(), loadNotes(), loadTools()]);
+  await Promise.allSettled([loadHistory(), loadWorld(), loadSkills(), loadNotes(), loadTools(), loadTasks()]);
   connectWs();
   startClock();
+  clearInterval(S.taskTimer);
+  S.taskTimer = setInterval(() => {
+    if (activeTasksFor(S.personaId).length) renderTaskPanel();
+    for (const el of $$("[data-task-elapsed]")) {
+      const t = (S.tasks || []).find(x => x.id === el.dataset.taskElapsed);
+      if (t) el.textContent = taskElapsedText(t);
+    }
+  }, 1000);
+  clearInterval(S.wsWalkTimer);
+  S.wsWalkTimer = setInterval(wsWalkTick, 170);
+  clearInterval(S.wsRoamTimer);
+  S.wsRoamTimer = setInterval(wsRoamStep, 3200);
+  renderWorkspace();
   if (message) toast(message, "ok");
 }
 
 /* ------------------------------------------------------------------ */
 /* chat */
 /* ------------------------------------------------------------------ */
-function addMessage(role, text, meta = "") {
-  $("#messages .welcome")?.remove();
+function addMessage(role, text, meta = "", personaOverride = null, extraClass = "") {
+  const box = $("#messages");
+  if (!box) return null;
+  box.querySelector(".welcome")?.remove();
   const wrap = document.createElement("div");
-  wrap.className = "msg " + role;
-  const p = S.personas.find(x => x.id === S.personaId);
+  wrap.className = "msg " + role + (extraClass ? " " + extraClass : "");
+  const p = personaOverride || S.personas.find(x => x.id === S.personaId);
+  wrap.dataset.personaId = p?.id || S.personaId || "";
   const badge = document.createElement("div");
   badge.className = "badge" + (role !== "user" && p?.avatar_img ? " has-img" : "");
   if (role === "user") badge.textContent = "YOU";
-  else badge.innerHTML = p?.avatar_img ? avatarImg(avatarFace(p.avatar_img), "avatar-img") : escapeHtml(p?.avatar || "P");
+  else {
+    badge.innerHTML = p?.avatar_img ? avatarImg(avatarFace(p.avatar_img), "avatar-img") : escapeHtml(p?.avatar || p?.name?.[0] || "P");
+    if (p?.color && role !== "user") badge.style.color = p.color;
+  }
   const body = document.createElement("div");
   body.className = "body";
+  if (extraClass.includes("task-notify")) {
+    const label = document.createElement("div");
+    label.className = "task-note-label";
+    label.textContent = `${p?.name || "Character"} - task update`;
+    label.style.color = p?.color || "var(--accent)";
+    body.appendChild(label);
+  }
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   bubble.textContent = text;
@@ -970,19 +1489,60 @@ function addMessage(role, text, meta = "") {
     body.appendChild(m);
   }
   wrap.append(badge, body);
-  $("#messages").appendChild(wrap);
+  box.appendChild(wrap);
   scrollBottom();
   return wrap;
 }
 
-function addTyping() {
-  $("#messages .welcome")?.remove();
+function ensureTypingBadge(wrap, pid) {
+  const badge = wrap.querySelector(".badge");
+  const p = (S.personas || []).find(x => x.id === pid);
+  if (!badge || !p) return;
+  badge.classList.toggle("has-img", !!p.avatar_img);
+  if (p.avatar_img) badge.innerHTML = avatarImg(avatarFace(p.avatar_img), "avatar-img");
+  else badge.textContent = p.avatar || (p.name || "P")[0];
+  badge.style.color = p.color || "var(--accent)";
+  wrap.dataset.personaId = pid;
+}
+
+function addTyping(pid = S.personaId) {
+  if (S.personaId !== pid) return null;
+  const box = $("#messages");
+  if (!box) return null;
+  box.querySelector(".welcome")?.remove();
   const wrap = document.createElement("div");
   wrap.className = "msg assistant typing-wrap";
   wrap.innerHTML = `<div class="badge">...</div><div class="body"><div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div></div>`;
-  $("#messages").appendChild(wrap);
+  ensureTypingBadge(wrap, pid);
+  box.appendChild(wrap);
   scrollBottom();
   return wrap;
+}
+
+function renderPendingTyping() {
+  const pid = S.personaId;
+  const count = S.pending?.[pid] || 0;
+  if (!count) return;
+  S.typingNodes[pid] = S.typingNodes[pid] || [];
+  const have = S.typingNodes[pid].filter(n => n && n.isConnected).length;
+  for (let i = have; i < count; i++) {
+    const node = addTyping(pid);
+    if (node) S.typingNodes[pid].push(node);
+  }
+}
+
+function finishPendingTyping(pid) {
+  if (S.pending) {
+    S.pending[pid] = Math.max(0, (S.pending[pid] || 0) - 1);
+    if (!S.pending[pid]) delete S.pending[pid];
+  }
+  const list = S.typingNodes?.[pid] || [];
+  const node = list.shift();
+  if (node && node.isConnected) node.remove();
+  else if (S.personaId === pid) {
+    const candidates = $$("#messages .typing-wrap").filter(el => el.dataset.personaId === pid);
+    candidates[candidates.length - 1]?.remove();
+  }
 }
 
 function scrollBottom() {
@@ -999,56 +1559,83 @@ function autosize() {
 async function sendText(text, voiceMood = null) {
   text = (text || "").trim();
   if (!text) return;
+  const pid = S.personaId;
+  const senderPersona = S.personas.find(x => x.id === pid) || null;
   addMessage("user", text);
   $("#text").value = "";
   autosize();
-  const typing = addTyping();
+  S.pending[pid] = (S.pending[pid] || 0) + 1;
+  const typing = addTyping(pid);
+  if (typing) (S.typingNodes[pid] = S.typingNodes[pid] || []).push(typing);
+  let pendingDone = false;
+  const finishPending = () => {
+    if (pendingDone) return;
+    pendingDone = true;
+    finishPendingTyping(pid);
+  };
   $("#orb").classList.add("listening");
   try {
     // Decider: route visual-like requests from upper chat to visual session.
     try {
       const routeRes = await api("/api/route", { method: "POST", body: JSON.stringify({ text }) });
       if (routeRes.route === "visual") {
-        typing.remove();
-        addMessage("assistant", "Sending this to the Visual session...");
+        finishPending();
+        if (S.personaId === pid) addMessage("assistant", "Sending this to the Visual session...", "", senderPersona);
         await loadVisual(text);
         return;
       }
     } catch (_) { /* fall back to normal chat */ }
     const res = await api("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, persona_id: S.personaId, lang: S.lang, voice_mood: voiceMood || undefined }),
+      body: JSON.stringify({ text, persona_id: pid, lang: S.lang, voice_mood: voiceMood || undefined }),
     });
-    typing.remove();
-    if (res.tools?.length) {
-      for (const t of res.tools.slice(-3)) {
-        const ok = t.result?.ok !== false;
-        setTicker(`${t.tool}  /  ${ok ? "done" : "failed"}`);
-        logEvent(`${t.tool} ${ok ? "done" : "failed"}`);
+    finishPending();
+    const resPid = res.persona_id || pid;
+    const resPersona = S.personas.find(x => x.id === resPid) || res.persona || senderPersona;
+    if (S.personaId === resPid) {
+      if (res.tools?.length) {
+        for (const t of res.tools.slice(-3)) {
+          const ok = t.result?.ok !== false;
+          setTicker(`${t.tool}  /  ${ok ? "done" : "failed"}`);
+          logEvent(`${t.tool} ${ok ? "done" : "failed"}`);
+        }
       }
+      const assigned = res.assigned_to
+        ? (S.personas.find(x => x.id === res.assigned_to)?.name || res.assigned_to)
+        : "";
+      const metaParts = [res.model || "offline"];
+      if (assigned) metaParts.push(`assigned / ${assigned}${res.task_status === "queued" ? " queued" : ""}`);
+      metaParts.push(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
+      addMessage("assistant", res.reply || "(no reply)", metaParts.join(" / "), resPersona);
+      if (res.error) toast(`OpenCode: ${res.error}`, "bad");
+      if (res.mood) setMood(res.mood);
+      const moodPose = {
+        happy: "happy", excited: "happy", playful: "happy",
+        sad: "sad", tired: "sleep",
+        stressed: "side", anxious: "side", frustrated: "side",
+        angry: "surprised", curious: "surprised",
+      }[res.mood?.label];
+      const replyText = (res.reply || "").toLowerCase();
+      const pose = moodPose || (/error|failed|sorry|cannot|can't/.test(replyText) ? "sad" : /done|ready|great|success|nice|good|happy|perfect/.test(replyText) ? "happy" : /wow|surpris|whoa|oh!/.test(replyText) ? "surprised" : /checking|looking|let me|working|hmm/.test(replyText) ? "side" : "idle");
+      setCharacterPose(pose, (res.reply || "").split(/[.!?\n]/)[0].slice(0, 70));
+    } else {
+      // The user switched to another character while this reply was pending.
+      // Notify without disturbing the current chat, and speak in this character's voice when their turn comes.
+      toast(`${resPersona?.name || "Character"}: ${(res.reply || "").slice(0, 140)}`, "ok");
     }
-    addMessage("assistant", res.reply || "(no reply)", `${res.model || "offline"} / ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`);
-    if (res.error) toast(`Grok: ${res.error}`, "bad");
-    if (res.mood) setMood(res.mood);
-    const moodPose = {
-      happy: "happy", excited: "happy", playful: "happy",
-      sad: "sad", tired: "sleep",
-      stressed: "side", anxious: "side", frustrated: "side",
-      angry: "surprised", curious: "surprised",
-    }[res.mood?.label];
-    const replyText = (res.reply || "").toLowerCase();
-    const pose = moodPose || (/error|failed|sorry|cannot|can't/.test(replyText) ? "sad" : /done|ready|great|success|nice|good|happy|perfect/.test(replyText) ? "happy" : /wow|surpris|whoa|oh!/.test(replyText) ? "surprised" : /checking|looking|let me|working|hmm/.test(replyText) ? "side" : "idle");
-    setCharacterPose(pose, (res.reply||"").split(/[.!?\n]/)[0].slice(0,70));
-    speak(res.reply || "");
+    if (res.reply) speak(res.reply, resPersona);
     loadMemory();
     loadNotes();
     loadWorld();
     loadTools();
   } catch (err) {
-    typing.remove();
-    addMessage("assistant", "I hit an error: " + err.message);
+    finishPending();
+    if (S.personaId === pid) {
+      addMessage("assistant", "I hit an error: " + err.message, "", senderPersona);
+    }
     toast(err.message, "bad");
   } finally {
+    finishPending();
     $("#orb").classList.remove("listening");
   }
 }
@@ -1114,18 +1701,33 @@ async function talk(button, mode = "hold") {
 }
 
 async function loadHistory() {
-  if (!S.personaId) return;
+  const pid = S.personaId;
+  if (!pid) return;
   try {
-    const res = await api(`/api/history?persona_id=${encodeURIComponent(S.personaId)}&limit=40`);
+    const res = await api(`/api/history?persona_id=${encodeURIComponent(pid)}&limit=40`);
+    if (S.personaId !== pid) return;
     const msgs = res.messages || [];
     const box = $("#messages");
     box.innerHTML = "";
+    S.typingNodes[pid] = [];
     if (!msgs.length) {
       box.innerHTML = `<div class="welcome"><div class="hello">Hey.</div><p class="muted">I'm here. Ask me anything, or just say "open Chrome".</p></div>`;
-      return;
+    } else {
+      const p = S.personas.find(x => x.id === pid) || null;
+      for (const m of msgs) addMessage(m.role === "assistant" ? "assistant" : "user", m.text, "", p);
     }
-    for (const m of msgs) addMessage(m.role === "assistant" ? "assistant" : "user", m.text);
+    renderPendingTyping();
   } catch { /* ignore */ }
+}
+
+async function loadTasks() {
+  if (!S.token && S.appLock) return;
+  try {
+    const res = await api("/api/tasks?limit=80");
+    if (Array.isArray(res.tasks)) S.tasks = res.tasks;
+  } catch { /* ignore */ }
+  renderPersonas();
+  renderTaskPanel();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1317,6 +1919,10 @@ async function loadTools() {
 /* ------------------------------------------------------------------ */
 /* visual hub (Three.js via OpenCode secondary session) */
 /* ------------------------------------------------------------------ */
+S.visualItems = S.visualItems || [];
+S.visualIndex = Number.isFinite(S.visualIndex) ? S.visualIndex : -1;
+S.visualPending = S.visualPending || 0;
+
 function renderVisualHtml(html) {
   const frame = $("#visual-frame");
   const empty = $("#hub-empty");
@@ -1332,33 +1938,103 @@ function renderVisualHtml(html) {
   }
 }
 
+function updateVisualNav() {
+  const items = S.visualItems || [];
+  const n = items.length;
+  const idx = S.visualIndex;
+  const counter = $("#hub-counter");
+  const prev = $("#hub-prev");
+  const next = $("#hub-next");
+  if (counter) {
+    const item = n > 0 && idx >= 0 ? items[idx] : null;
+    counter.textContent = item ? `#${String(item.id || "").slice(0, 6)}  ·  ${idx + 1} / ${n}` : "";
+    counter.classList.toggle("show", !!item);
+  }
+  if (prev) prev.classList.toggle("show", n > 1 && idx > 0);
+  if (next) next.classList.toggle("show", n > 1 && idx >= 0 && idx < n - 1);
+}
+
+function showVisualIndex(idx) {
+  const items = S.visualItems || [];
+  if (!items.length) {
+    S.visualIndex = -1;
+    renderVisualHtml("");
+    updateVisualNav();
+    return;
+  }
+  const clamped = Math.max(0, Math.min(idx, items.length - 1));
+  S.visualIndex = clamped;
+  const item = items[clamped];
+  renderVisualHtml(item?.html || "");
+  const vid = item?.id ? `#${String(item.id).slice(0, 6)}` : "";
+  $("#hub-title").textContent = item?.html ? `Visual ${vid}` : "Visual sandbox";
+  $("#hub-caption").textContent = item?.prompt || "Ask Vega below for a Three.js visual; select any visual and ask for changes to edit that one.";
+  $("#hub-engine").textContent = item?.html ? "vega / three.js" : "ready";
+  updateVisualNav();
+}
+
+async function refreshVisualGallery(select = null) {
+  try {
+    const res = await api("/api/visual/list");
+    S.visualItems = Array.isArray(res.items) ? res.items : [];
+    if (!S.visualItems.length) {
+      S.visualIndex = -1;
+      renderVisualHtml("");
+      updateVisualNav();
+      return;
+    }
+    if (select === true) {
+      S.visualIndex = S.visualItems.length - 1;
+    } else if (typeof select === "string" && select) {
+      const found = S.visualItems.findIndex(it => String(it.id) === select);
+      S.visualIndex = found >= 0 ? found : S.visualIndex;
+      if (S.visualIndex < 0) S.visualIndex = S.visualItems.length - 1;
+    } else if (S.visualIndex < 0) {
+      S.visualIndex = S.visualItems.length - 1;
+    } else if (S.visualIndex >= S.visualItems.length) {
+      S.visualIndex = S.visualItems.length - 1;
+    }
+    showVisualIndex(S.visualIndex);
+  } catch (e) {
+    // ignore gallery refresh errors
+  }
+}
+
 async function loadVisual(prompt) {
   prompt = (prompt || "").trim();
   if (!prompt) return;
+  const activeId = S.visualItems?.[S.visualIndex]?.id || "";
+  S.visualPending = (S.visualPending || 0) + 1;
   $("#hub-engine").textContent = "generating...";
   $("#hub-caption").textContent = prompt;
-  $("#hub-result").textContent = "Generating 3D visual with OpenCode...";
+  $("#hub-result").textContent = S.visualPending > 1 ? `Queued (${S.visualPending} pending)...` : "Vega is working on the visual...";
   try {
-    const start = await api("/api/visual", { method: "POST", body: JSON.stringify({ prompt }) });
+    const start = await api("/api/visual", { method: "POST", body: JSON.stringify({ prompt, visual_id: activeId }) });
     if (start.html) { // backward compat
-      renderVisualHtml(start.html || "");
-      $("#hub-title").textContent = "Visual ready";
-      $("#hub-caption").textContent = "Same session: send another prompt to edit this visual.";
-      $("#hub-engine").textContent = "opencode / three.js";
+      await refreshVisualGallery(true);
+      $("#hub-result").textContent = "";
       return;
     }
     const jobId = start.job_id;
     if (!jobId) throw new Error("No visual job started.");
-    const deadline = Date.now() + 180000;
+    const deadline = Date.now() + 360000;
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 1500));
       const st = await api(`/api/visual/status?job_id=${encodeURIComponent(jobId)}`);
+      if (st.status === "queued") {
+        $("#hub-result").textContent = "Queued for Vega...";
+        $("#hub-engine").textContent = "queued";
+        continue;
+      }
+      if (st.status === "running") {
+        $("#hub-result").textContent = "Vega is working on the visual...";
+        $("#hub-engine").textContent = "generating...";
+        continue;
+      }
       if (st.status === "done") {
-        renderVisualHtml(st.html || "");
-        $("#hub-title").textContent = "Visual ready";
-        $("#hub-caption").textContent = "Send another prompt to edit this visual, or Discard to start fresh.";
-        $("#hub-engine").textContent = "opencode / three.js";
-        $("#hub-result").textContent = "";
+        S.visualPending = Math.max(0, (S.visualPending || 1) - 1);
+        await refreshVisualGallery(st.item_id || true);
+        $("#hub-result").textContent = S.visualPending > 0 ? `Still generating ${S.visualPending} more...` : "";
         setTicker(`visual  /  ${prompt.slice(0, 48)}`);
         logEvent(`visual  /  ${prompt.slice(0, 48)}`);
         return;
@@ -1366,11 +2042,11 @@ async function loadVisual(prompt) {
       if (st.status === "error") {
         throw new Error(st.error || "Visual generation failed.");
       }
-      $("#hub-result").textContent = "Generating 3D visual with OpenCode...";
     }
     throw new Error("Visual generation timed out.");
   } catch (err) {
-    $("#hub-engine").textContent = "error";
+    S.visualPending = Math.max(0, (S.visualPending || 1) - 1);
+    $("#hub-engine").textContent = S.visualItems?.length ? "vega / three.js" : "error";
     $("#hub-result").textContent = err.message || "Visual generation failed.";
     toast(err.message, "bad");
   }
@@ -1380,12 +2056,16 @@ async function discardVisual() {
   try {
     await api("/api/visual", { method: "POST", body: JSON.stringify({ reset: true, prompt: "" }) });
   } catch (e) { /* ignore */ }
+  S.visualItems = [];
+  S.visualIndex = -1;
+  S.visualPending = 0;
   renderVisualHtml("");
   $("#hub-title").textContent = "Visual sandbox";
-  $("#hub-caption").textContent = "Prompt below uses a dedicated OpenCode session to generate/edit a Three.js graphic.";
+  $("#hub-caption").textContent = "Ask Vega below for a Three.js visual; select any visual and ask for changes to edit that one.";
   $("#hub-result").textContent = "";
   $("#hub-engine").textContent = "ready";
   $("#hub-input").value = "";
+  updateVisualNav();
   setTicker("visual  /  cleared");
 }
 
@@ -1456,16 +2136,31 @@ async function saveSettings() {
   } catch (err) { toast(err.message, "bad"); }
 }
 
+async function setManagerPersona(id) {
+  const p = S.personas.find(x => x.id === id);
+  try {
+    const res = await api(`/api/personas/${id}/manager`, { method: "POST" });
+    S.managerId = res.manager_persona_id || id;
+    S.personas.forEach(x => { x.is_manager = x.id === S.managerId; });
+    renderPersonas();
+    openCharacters();
+    toast(`${p?.name || "Character"} is now the manager - directs tasks to everyone else.`, "ok");
+  } catch (err) { toast(err.message, "bad"); }
+}
+
 function openCharacters() {
   const list = $("#characters-list");
   list.innerHTML = "";
   for (const p of S.personas) {
     const row = document.createElement("div");
-    row.className = "character-row";
+    const isMgr = p.id === S.managerId || !!p.is_manager;
+    row.className = "character-row" + (isMgr ? " is-manager" : "");
     row.innerHTML = `<div class="avatar ${p.avatar_img ? "has-img":""}" style="color:${escapeHtml(p.color || "#22d3ee")};background:${escapeHtml(p.color || "#22d3ee")}18">${p.avatar_img ? avatarImg(avatarFace(p.avatar_img),"avatar-img") : escapeHtml(p.avatar || p.name[0])}</div>
       <div class="info"><b>${escapeHtml(p.name)}${p.is_active ? " / active" : ""}</b><span>${escapeHtml(p.role || "character")} - ${escapeHtml(p.tagline || "")}</span></div>
+      <button class="manager-badge${isMgr ? " selected" : ""}" data-manager title="${isMgr ? "This character is the manager and directs tasks to everyone else." : "Select this character as the manager who directs tasks to everyone else."}">${isMgr ? "★ Manager" : "☆ Set manager"}</button>
       <button class="btn ghost tiny" data-activate>Use</button>
       <button class="btn ghost tiny" data-edit>Edit</button>`;
+    row.querySelector("[data-manager]").onclick = () => { if (!isMgr) setManagerPersona(p.id); };
     row.querySelector("[data-activate]").onclick = async () => { await selectPersona(p.id); openCharacters(); };
     row.querySelector("[data-edit]").onclick = () => openPersonaEditor(p);
     list.appendChild(row);
@@ -1473,22 +2168,84 @@ function openCharacters() {
   $("#characters-modal").classList.remove("hidden");
 }
 
-function openPersonaEditor(p = null) {
+function setCapturedPhotoRow(url, assetId) {
+  const row = $("#p-captured-photo");
+  const img = $("#p-captured-thumb");
+  if (!row || !img) return;
+  if (url) {
+    img.src = url;
+    row.dataset.assetId = assetId || "";
+    row.classList.remove("hidden");
+  } else {
+    img.removeAttribute("src");
+    row.dataset.assetId = "";
+    row.classList.add("hidden");
+  }
+}
+
+async function deleteCapturedPhoto() {
+  const row = $("#p-captured-photo");
+  const assetId = row?.dataset.assetId || S.photoAssetId || "";
+  try {
+    if (assetId) await api(`/api/characters/${encodeURIComponent(assetId)}/photo`, { method: "DELETE" });
+  } catch (e) {
+    toast(e.message, "bad");
+    return;
+  }
+  if (S.photoPreviewUrl) {
+    try { URL.revokeObjectURL(S.photoPreviewUrl); } catch { /* ignore */ }
+    S.photoPreviewUrl = "";
+  }
+  S.photoAssetId = "";
+  S.photoSpec = null;
+  setCapturedPhotoRow("", "");
+  const st = $("#p-avatar-status");
+  if (st) st.textContent = "Captured photo deleted.";
+  toast("Captured photo deleted.", "ok");
+}
+
+async function openPersonaEditor(p = null) {
+  if (S.photoPreviewUrl) {
+    try { URL.revokeObjectURL(S.photoPreviewUrl); } catch { /* ignore */ }
+  }
+  S.photoPreviewUrl = "";
   S.editing = p?.id || null;
+  S.photoAssetId = "";
+  S.photoSpec = null;
+  S.photoLoadSeq = (S.photoLoadSeq || 0) + 1;
+  const loadSeq = S.photoLoadSeq;
+  setCapturedPhotoRow("", "");
   S.selectedAvatar = p?.avatar_img || (S.avatars[0]?.url || "/api/characters/pixi/images/avatar.webp");
   $("#persona-modal-title").textContent = p ? `Edit ${p.name}` : "New character";
   const pid = $("#p-id"); if (pid) pid.value = p?.id || "";
   $("#p-name").value = p?.name || "";
   $("#p-avatar").value = p?.avatar || "";
   $("#p-color").value = p?.color || "#7dd3fc";
+  const genderSel = $("#p-gender"); if (genderSel) genderSel.value = p?.gender || "";
   $("#p-role").value = p?.role || "";
   $("#p-tagline").value = p?.tagline || "";
+  $("#p-skillset").value = p?.skillset || "";
   $("#p-prompt").value = p?.system_prompt || "";
   $("#p-language").value = p?.language || "auto";
   fillVoiceSelect("p-voice", p?.voice_id || (p?.name || "pixi").toLowerCase());
   renderAvatarGallery("p-avatar-gallery", S.selectedAvatar);
   wireAvatarGallery("p-avatar-gallery", (url) => { S.selectedAvatar = url; const st=$("#p-avatar-status"); if(st) st.textContent = "Avatar selected."; });
   const st=$("#p-avatar-status"); if(st) st.textContent = "Pick a game-style avatar, or upload/capture a photo to stylize it into the same 2D style.";
+  $("#p-captured-delete").onclick = deleteCapturedPhoto;
+  if (p?.id) {
+    api(`/api/characters/${encodeURIComponent(p.id)}/manifest`).then((m) => {
+      if (loadSeq !== S.photoLoadSeq) return;
+      const ch = m.character || {};
+      if (genderSel && !genderSel.value) {
+        const g = String(ch.gender || ch.spec?.gender || "").toLowerCase();
+        if (["male", "female", "neutral"].includes(g)) genderSel.value = g;
+      }
+      if (ch.photo) {
+        S.capturedPhotoUrl = ch.photo + "?t=" + Date.now();
+        setCapturedPhotoRow(S.capturedPhotoUrl, p.id);
+      }
+    }).catch(() => {});
+  }
   $("#p-delete").classList.toggle("hidden", !p || !!p.is_active);
   $("#p-delete").onclick = () => deletePersona(p.id);
   $("#persona-modal").classList.remove("hidden");
@@ -1497,31 +2254,72 @@ function openPersonaEditor(p = null) {
 async function stylizeAvatarFile(file) {
   if (!file) return;
   const st = $("#p-avatar-status");
-  if (st) st.textContent = "Stylizing photo into a 2D game character...";
+  if (st) st.textContent = "Reading key features from the photo and drawing the pixel-art character...";
   const fd = new FormData();
   fd.append("image", file, file.name || "photo.png");
+  fd.append("name", ($("#p-name")?.value || "").trim());
+  fd.append("persona_id", S.editing || "");
+  fd.append("role", ($("#p-role")?.value || "").trim());
+  fd.append("tagline", ($("#p-tagline")?.value || "").trim());
+  fd.append("persona", ($("#p-prompt")?.value || "").trim());
+  fd.append("looks", ($("#p-looks")?.value || "").trim());
+  fd.append("skillset", ($("#p-skillset")?.value || "").trim());
+  fd.append("gender", $("#p-gender")?.value || "");
+  fd.append("voice_id", $("#p-voice")?.value || "");
+  fd.append("color", ($("#p-color")?.value || "").trim());
   try {
-    const r = await apiForm("/api/avatar/stylize", fd);
-    if (!r.ok) throw new Error(r.error || "Stylize failed");
-    S.selectedAvatar = r.url;
-    if (!S.avatars.find(a => a.url === r.url)) S.avatars.unshift({id:"custom-"+Date.now(),name:"Custom",url:r.url});
+    const r = await apiForm("/api/characters/photo", fd);
+    if (!r.httpOk || r.ok === false) throw new Error(r.detail || r.error || "Character photo creation failed");
+    if (r.detail && typeof r.detail === "string") throw new Error(r.detail);
+    const avatarUrl = r.avatar_img || r.avatar_face || r.url || "";
+    S.selectedAvatar = avatarUrl;
+    S.photoAssetId = r.asset_id || "";
+    S.photoSpec = r.spec || null;
+    const spec = r.spec || {};
+    // Fill any empty fields from the features extracted from the photo.
+    const fill = (sel, val) => { const el = $(sel); if (el && !el.value.trim() && val) el.value = val; };
+    fill("#p-name", spec.name);
+    fill("#p-role", spec.role);
+    fill("#p-tagline", spec.tagline);
+    fill("#p-prompt", spec.persona);
+    fill("#p-looks", spec.looks);
+    if ($("#p-gender") && !$("#p-gender").value && spec.gender) $("#p-gender").value = spec.gender;
+    if ($("#p-color") && spec.color) $("#p-color").value = spec.color;
+    if (S.photoPreviewUrl) {
+      try { URL.revokeObjectURL(S.photoPreviewUrl); } catch { /* ignore */ }
+    }
+    try { S.photoPreviewUrl = URL.createObjectURL(file); } catch { S.photoPreviewUrl = ""; }
+    setCapturedPhotoRow(S.photoPreviewUrl || avatarUrl, r.asset_id || "");
     renderAvatarGallery("p-avatar-gallery", S.selectedAvatar);
     wireAvatarGallery("p-avatar-gallery", (url) => { S.selectedAvatar = url; if(st) st.textContent = "Avatar selected."; });
-    if (st) st.textContent = "Custom 2D avatar created.";
-    toast("Avatar created.", "ok");
-  } catch (e) { if(st) st.textContent = e.message; toast(e.message, "bad"); }
+    if (st) st.textContent = "Character created from photo: 13 poses + avatar saved.";
+    toast("Character created from photo.", "ok");
+  } catch (e) {
+    if (st) st.textContent = e.message;
+    toast(e.message, "bad");
+  }
 }
 
 async function captureAvatarPhoto() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user" }, audio: false });
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 } },
+      audio: false,
+    });
     const video = document.createElement("video");
     video.srcObject = stream; video.muted = true; await video.play();
     await new Promise(r => setTimeout(r, 600));
-    const c = document.createElement("canvas"); c.width = 512; c.height = 512;
+    // Capture at the camera's native (square-cropped) resolution instead of a
+    // tiny 512px canvas, so the reference photo stays clear and detailed.
+    const vw = video.videoWidth || 1280;
+    const vh = video.videoHeight || 720;
+    const side = Math.max(1, Math.min(vw, vh));
+    const out = Math.min(2048, Math.max(512, side));
+    const c = document.createElement("canvas"); c.width = out; c.height = out;
     const ctx = c.getContext("2d");
-    const side = Math.min(video.videoWidth, video.videoHeight);
-    ctx.drawImage(video, (video.videoWidth-side)/2, (video.videoHeight-side)/2, side, side, 0, 0, 512, 512);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(video, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, out, out);
     stream.getTracks().forEach(t => t.stop());
     const blob = await new Promise(r => c.toBlob(r, "image/png"));
     await stylizeAvatarFile(new File([blob], "capture.png", {type:"image/png"}));
@@ -1531,6 +2329,12 @@ async function captureAvatarPhoto() {
 async function savePersona() {
   const name = $("#p-name").value.trim();
   if (!name) return toast("Name is required.", "bad");
+  const gender = ($("#p-gender")?.value || "").trim();
+  if (!gender) {
+    toast("Choose the character's gender.", "bad");
+    $("#p-gender")?.focus();
+    return;
+  }
   const body = {
     name,
     avatar: ($("#p-avatar").value || name[0]).toUpperCase(),
@@ -1538,7 +2342,9 @@ async function savePersona() {
     color: $("#p-color").value,
     role: $("#p-role").value.trim(),
     tagline: $("#p-tagline").value.trim(),
+    skillset: ($("#p-skillset")?.value || "").trim(),
     system_prompt: $("#p-prompt").value.trim(),
+    gender,
     language: $("#p-language").value,
     voice_id: $("#p-voice")?.value || "pixi",
   };
@@ -1553,8 +2359,11 @@ async function savePersona() {
         persona: body.system_prompt || body.tagline || "friendly companion",
         role: body.role,
         tagline: body.tagline,
+        skillset: body.skillset || "",
+        gender: body.gender,
         voice_id: body.voice_id,
         color: body.color,
+        asset_id: S.photoAssetId || "",
       };
       toast("Creating character...", "");
       const created = await api("/api/characters/create", { method: "POST", body: JSON.stringify(brief) });
@@ -1573,6 +2382,7 @@ async function deletePersona() {
   try {
     await api(`/api/personas/${S.editing}`, { method: "DELETE" });
     S.personas = await api("/api/personas");
+    S.managerId = S.personas.find(p => p.is_manager)?.id || "pixi";
     $("#persona-modal").classList.add("hidden");
     renderPersonas();
     toast("Character deleted.", "ok");
@@ -1605,16 +2415,88 @@ async function decideApproval(id, approved, card) {
   } catch (err) { toast(err.message, "bad"); }
 }
 
+function upsertTask(task) {
+  if (!task || !task.id) return null;
+  S.tasks = S.tasks || [];
+  const idx = S.tasks.findIndex(t => t.id === task.id);
+  if (idx >= 0) S.tasks[idx] = task;
+  else S.tasks.unshift(task);
+  if (S.tasks.length > 100) S.tasks.length = 100;
+  return task;
+}
+
+function handleCharacterTask(data) {
+  const event = String(data.event || "");
+  const task = upsertTask(data.task);
+  if (!task) return;
+  const targetPid = task.target_id;
+  const targetPersona = (S.personas || []).find(x => x.id === targetPid) || {
+    id: targetPid, name: task.target_name || targetPid, avatar: (task.target_name || "?")[0], voice_id: targetPid,
+  };
+  const targetName = targetPersona.name || task.target_name || targetPid;
+  const originName = task.origin_name || "manager";
+  renderPersonas();
+
+  if (event === "queued" || event === "started" || event === "progress") {
+    if (S.personaId === targetPid) {
+      renderTaskPanel();
+      const lead = event === "queued" ? "Queued" : "Working";
+      setCharacterPose("idle", `${lead}: ${String(task.task || "").slice(0, 70)} - ${task.message || ""}`);
+    }
+    if (event === "started") {
+      logEvent(`${targetName} started task: ${String(task.task || "").slice(0, 70)}`);
+      setTicker(`${targetName}  /  working on ${String(task.task || "").slice(0, 40)}...`);
+    }
+    return;
+  }
+
+  if (event === "done") {
+    // Only process the final completion once per task.
+    S.seenTaskDone = S.seenTaskDone || new Set();
+    if (S.seenTaskDone.has(task.id)) {
+      if (S.personaId === targetPid) renderTaskPanel();
+      return;
+    }
+    S.seenTaskDone.add(task.id);
+    const ok = task.status === "done";
+    const reply = String(task.reply || (ok ? "Task complete." : "I couldn't finish the task."));
+    const time = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    renderTaskPanel();
+    logEvent(`${targetName} ${ok ? "finished" : "failed"} task: ${String(task.task || "").slice(0, 60)}`);
+    if (S.personaId === targetPid) {
+      addMessage("assistant", reply,
+        `Task ${ok ? "complete" : "failed"} / assigned by ${originName} / ${time}`,
+        targetPersona, "task-done");
+      setCharacterPose(ok ? "happy" : "sad", reply.split(/[.!?\n]/)[0].slice(0, 70));
+    } else {
+      toast(`${targetName}: ${ok ? "task done" : "task failed"} - ${reply.slice(0, 140)}`, ok ? "ok" : "bad");
+      addMessage("assistant", reply,
+        `Task ${ok ? "complete" : "failed"} / ${originName} asked ${targetName} to: ${String(task.task || "").slice(0, 120)}`,
+        targetPersona, "task-notify");
+    }
+    // The working character is the only one who speaks about this task, in
+    // their own voice. Speech is serialized so it waits for whoever is talking.
+    speak(reply, targetPersona);
+    loadMemory();
+    loadNotes();
+    loadWorld();
+    loadTools();
+  }
+}
+
 function connectWs() {
   if (S.ws && S.ws.readyState <= 1) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   try {
     S.ws = new WebSocket(`${proto}//${location.host}/ws`);
   } catch { return; }
+  S.ws.onopen = () => { loadTasks(); };
   S.ws.onmessage = (ev) => {
     let data = {};
     try { data = JSON.parse(ev.data); } catch { return; }
-    if (data.type === "tool") {
+    if (data.type === "character.task") {
+      handleCharacterTask(data);
+    } else if (data.type === "tool") {
       if (data.status === "start") {
         setTicker(`${data.tool}  /  running...`);
         logEvent(`${data.tool} running`);
@@ -2484,7 +3366,6 @@ function voiceSentences() {
 let voiceRecActive = null;
 let voiceRecCancel = null;
 
-let _pendingSpeak = null;
 function queueSpeak(text, persona) { _pendingSpeak = { text, persona }; }
 function flushPendingSpeak() {
   if (!_pendingSpeak) return;
@@ -2784,9 +3665,15 @@ function setTtsUi() {
 
 function setMode(classic) {
   document.body.classList.toggle("classic", classic);
-  $("#mode-toggle").textContent = classic ? "Classic mode" : "New mode";
+  $("#mode-toggle").textContent = classic ? "Character Workspace" : "New mode";
+  $("#mode-toggle").title = classic ? "Back to the new bridge" : "Open the Character Workspace office";
   $("#seg-new").classList.toggle("active", !classic);
   $("#seg-classic").classList.toggle("active", classic);
+  const hint = $("#stage-hint");
+  if (hint) hint.textContent = classic
+    ? "Click any character in the office to chat with them"
+    : 'Hold the orb or the mic " or double-press Space " to speak';
+  if (classic) renderWorkspace();
   /* visual is iframe now */
 }
 
@@ -2830,6 +3717,9 @@ function bind() {
     const btn = e.target.closest(".ob-preset");
     if (btn) obApplyPreset(btn.dataset.preset);
   });
+  $("#ob-voice")?.addEventListener("change", (e) => { playVoiceDemo(e.target.value); });
+  $("#p-voice")?.addEventListener("change", (e) => { playVoiceDemo(e.target.value); });
+  window.speechSynthesis?.addEventListener?.("voiceschanged", refreshVoiceSelects);
   ["#ob-persona-name", "#ob-role", "#ob-tagline", "#ob-color", "#ob-voice"].forEach((sel) => {
     const el = $(sel);
     if (el) el.addEventListener(sel === "#ob-voice" ? "change" : "input", obUpdatePreview);
@@ -2948,6 +3838,17 @@ function bind() {
   };
   $("#awareness-toggle").onclick = toggleAwareness;
 
+  /* character workspace: click any character in the office to chat */
+  const wsHost = $("#workspace-scene");
+  if (wsHost) {
+    wsHost.addEventListener("click", (e) => {
+      const el = e.target.closest("[data-char]");
+      if (!el) return;
+      const pid = el.dataset.char;
+      if (pid && pid !== S.personaId) selectPersona(pid);
+    });
+  }
+
   /* node chips */
   $$(".node").forEach(btn => btn.onclick = () => {
     const node = btn.dataset.node;
@@ -2976,6 +3877,9 @@ function bind() {
   $("#hub-go").onclick = () => loadVisual($("#hub-input").value);
   $("#hub-discard").onclick = () => discardVisual();
   $("#hub-input").addEventListener("keydown", (e) => { if (e.key === "Enter") loadVisual($("#hub-input").value); });
+  $("#hub-prev").onclick = () => { if ((S.visualIndex || 0) > 0) showVisualIndex(S.visualIndex - 1); };
+  $("#hub-next").onclick = () => { if (S.visualIndex < (S.visualItems?.length || 0) - 1) showVisualIndex(S.visualIndex + 1); };
+  refreshVisualGallery().catch(() => {});
 
   /* world */
   $("#world-refresh").onclick = loadWorld;
@@ -3292,6 +4196,7 @@ function initOrb() {
 async function boot() {
   bind();
   initOrb();
+  loadLaptopVoices();
   S.token = sessionStorage.getItem("pixi_token") || "";
   try {
     const st = await loadState();

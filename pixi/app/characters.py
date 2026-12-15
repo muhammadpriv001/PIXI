@@ -111,6 +111,186 @@ def _fallback_spec(brief: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+PHOTO_ART_DIRECTION = """You are designing a tiny 2D chibi character for a retro pixel-art indie game, using the attached photo as reference.
+Keep the person's key features: skin tone, hair colour and style, facial hair or glasses, clothing colours and silhouette, and distinctive accessories.
+Style rules: authentic 16-bit pixel art, large expressive head, tiny body, short arms and legs, clean dark outline, limited harmonious palette with subtle shading, cute and charming. No realism, no 3D, no painterly textures.
+The same character is drawn in 13 animation poses (idle, 4 walk frames, run, jump, happy, sad, sleep, surprised, side, back), so the palette and outfit must stay identical across poses.
+Reply with ONLY JSON using these keys:
+{"name":"a short cute name if the user gave none","gender":"male|female|neutral",
+ "skin":"#rrggbb","hair_color":"#rrggbb","hair_style":"short|bob|long|spiky",
+ "outfit":"hoodie|jacket|armor|robe|suit|dress","bottom_color":"#rrggbb","boot_color":"#rrggbb",
+ "accessory":"antenna|headset|star|visor|earring|glasses|none","color":"#rrggbb",
+ "looks":"one short sentence describing the character","role":"short role","tagline":"one short line","persona":"two short sentences of personality"}
+Use approximate hex colours sampled from the photo."""
+
+_HAIR_STYLES = ("short", "bob", "long", "spiky")
+_OUTFITS = ("hoodie", "jacket", "armor", "robe", "suit", "dress")
+_ACCESSORIES = ("antenna", "headset", "star", "visor", "earring", "glasses", "none")
+
+
+def _hex_or_empty(value: Any) -> str:
+    v = str(value or "").strip()
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", v):
+        return v.lower()
+    return ""
+
+
+def _lighten(hex_color: str, k: float = 1.35) -> str:
+    r, g, b, _ = _rgba(hex_color)
+    def adj(v: int) -> int:
+        return min(255, int(v + (255 - v) * (k - 1)))
+    return f"#{adj(r):02x}{adj(g):02x}{adj(b):02x}"
+
+
+async def spec_from_photo(image_path: str | Path, brief: dict[str, Any]) -> dict[str, Any]:
+    """Extract the person's key visual features from a photo and build a sprite spec."""
+    spec = _fallback_spec(brief)
+    notes = []
+    for k in ("name", "role", "type", "looks", "persona", "tagline", "gender"):
+        if (brief.get(k) or "").strip():
+            notes.append(f"{k}: {brief[k]}")
+    prompt = PHOTO_ART_DIRECTION
+    if notes:
+        prompt += "\n\nExtra notes from the user:\n" + "\n".join(notes)
+    features: dict[str, Any] = {}
+    try:
+        from . import agent as agent_mod
+        features = await agent_mod.vision_json(str(image_path), prompt, timeout=150)
+    except Exception:
+        features = {}
+    if not features:
+        # Fallback: keep the user's brief only; assets still generate locally.
+        return spec
+
+    for key in ("looks", "role", "tagline", "persona"):
+        if (features.get(key) or "").strip() and not (brief.get(key) or "").strip():
+            spec[key] = str(features[key]).strip()
+    name = (brief.get("name") or "").strip() or str(features.get("name") or "").strip()
+    if name:
+        spec["name"] = name
+
+    # An explicit gender chosen by the user always wins over the AI's guess.
+    explicit_gender = str(brief.get("gender") or "").strip().lower()
+    explicit_gender = explicit_gender if explicit_gender in ("male", "female", "neutral") else ""
+    gender = str(features.get("gender") or "").strip().lower()
+    if explicit_gender:
+        spec["gender"] = explicit_gender
+    elif gender in ("male", "female", "neutral"):
+        spec["gender"] = gender
+    hair_style = str(features.get("hair_style") or "").strip().lower()
+    if hair_style in _HAIR_STYLES:
+        spec["hair_style"] = hair_style
+        if explicit_gender == "male" and not (brief.get("hair_style") or "").strip() and hair_style == "bob":
+            spec["hair_style"] = "short"
+    outfit = str(features.get("outfit") or "").strip().lower()
+    if outfit in _OUTFITS:
+        spec["outfit"] = outfit
+        if explicit_gender == "male" and not (brief.get("outfit") or "").strip() and outfit == "dress":
+            spec["outfit"] = "suit"
+    if explicit_gender == "male" and not (brief.get("outfit") or "").strip():
+        spec["skirt"] = False
+    accessory = str(features.get("accessory") or "").strip().lower()
+    if accessory in _ACCESSORIES:
+        spec["accessory"] = accessory
+
+    for key in ("skin", "hair_color", "bottom_color", "boot_color", "color"):
+        value = _hex_or_empty(features.get(key))
+        if value:
+            spec[key] = value
+
+    palette = dict(_pick_palette(str(features.get("color") or brief.get("color") or spec.get("color", "")), spec["name"]))
+    accent = _hex_or_empty(features.get("color"))
+    if accent:
+        palette["accent"] = accent
+        palette["soft"] = _lighten(accent, 1.45)
+        spec["color"] = accent
+    spec["palette"] = palette
+    spec["photo_based"] = True
+    return spec
+
+
+async def create_from_photo(image_path: str | Path, brief: dict[str, Any], char_id: str = "") -> dict[str, Any]:
+    """Create the full 13-pose sprite folder (and avatar) from an uploaded photo."""
+    spec = await spec_from_photo(image_path, brief)
+    name = (brief.get("name") or spec.get("name") or "Pixel").strip()
+    spec["name"] = name
+    if not char_id:
+        char_id = slug(name)
+        base = char_id
+        n = 2
+        while (config.AVATARS / char_id / "manifest.json").exists():
+            existing = load_manifest(char_id)
+            if existing and str(existing.get("name", "")).lower() == name.lower():
+                break
+            char_id = f"{base}-{n}"
+            n += 1
+    d = char_dir(char_id)
+    photo_url = ""
+    try:
+        with Image.open(image_path) as im:
+            im = im.convert("RGB")
+            # Reference photo: keep it clear and detailed (no pixelation, no
+            # aggressive downscale) because it drives the character's features.
+            resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", 1)
+            if max(im.size) > 2048:
+                im.thumbnail((2048, 2048), resample)
+            im.save(d / "images" / "photo.webp", "WEBP", quality=96, method=6)
+        photo_url = f"/api/characters/{char_id}/images/photo.webp"
+    except Exception:
+        photo_url = ""
+    manifest = generate_assets(char_id, spec)
+    if photo_url:
+        manifest["photo"] = photo_url
+        try:
+            manifest["source_photo"] = Path(image_path).name
+        except Exception:
+            manifest["source_photo"] = ""
+        try:
+            (d / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+    manifest["persona_id"] = char_id
+    return manifest
+
+
+def delete_photo(char_id: str) -> bool:
+    """Delete a character's captured/uploaded source photo. Returns True if anything was removed."""
+    d = config.AVATARS / char_id
+    removed = False
+    manifest_path = d / "manifest.json"
+    source_name = ""
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+        source_name = str(manifest.get("source_photo") or "")
+        if manifest.get("photo") or manifest.get("source_photo"):
+            manifest.pop("photo", None)
+            manifest.pop("source_photo", None)
+            try:
+                manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+                removed = True
+            except Exception:
+                pass
+    photo_file = d / "images" / "photo.webp"
+    if photo_file.exists():
+        try:
+            photo_file.unlink()
+            removed = True
+        except Exception:
+            pass
+    if source_name:
+        upload = (config.UPLOADS / "photos" / Path(source_name).name)
+        if upload.exists():
+            try:
+                upload.unlink()
+                removed = True
+            except Exception:
+                pass
+    return removed
+
+
 async def enrich_spec(brief: dict[str, Any]) -> dict[str, Any]:
     spec = _fallback_spec(brief)
     if not grok.has_key():
@@ -301,6 +481,13 @@ def _draw_pose(spec: dict[str, Any], pose: str, size: int = 32) -> Image.Image:
         for (x,y) in [(20,4),(19,5),(20,5),(21,5),(20,6)]: P(x+ox,y+oy,(255,230,120,255))
     elif acs=="earring":
         P(11+ox,11+oy,acc3); P(20+ox,11+oy,acc3)
+    elif acs=="glasses":
+        gf=(52,58,74,235)
+        R(11+ox,9+oy,20+ox,9+oy,gf)
+        R(11+ox,12+oy,20+ox,12+oy,gf)
+        P(11+ox,10+oy,gf); P(11+ox,11+oy,gf)
+        P(20+ox,10+oy,gf); P(20+ox,11+oy,gf)
+        P(15+ox,10+oy,gf); P(16+ox,10+oy,gf)
 
     # outline
     out=Image.new('RGBA',(W,H),(0,0,0,0))
@@ -365,6 +552,7 @@ def generate_assets(char_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         "greetings": spec.get("greetings",[]),
         "thoughts": spec.get("thoughts",[]),
         "mood_lines": spec.get("mood_lines",{}),
+        "spec": spec,
         "poses": pose_files,
         "sheet": f"/api/characters/{char_id}/images/sheet.webp",
         "profile": f"/api/characters/{char_id}/images/profile.webp",
@@ -394,7 +582,63 @@ def mood_pose(text: str) -> str:
     return "idle"
 
 
+def _upsert_persona(char_id: str, spec: dict[str, Any], manifest: dict[str, Any], skillset: str) -> None:
+    with db.connect() as conn:
+        existing = conn.execute("select id from personas where id=?", (char_id,)).fetchone()
+        ts = db.now()
+        gender = str(spec.get("gender") or "").strip().lower()
+        if existing:
+            conn.execute("""update personas set name=?, role=?, tagline=?, system_prompt=?, voice_id=?, gender=?, language=?,
+                avatar=?, avatar_img=?, color=?, skillset=?, updated_at=? where id=?""",
+                (spec["name"], spec.get("role","Companion"), spec.get("tagline",""), spec.get("persona",""),
+                 spec.get("voice_id","pixi"), gender, "auto", (spec["name"][:1] or "C").upper(),
+                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, ts, char_id))
+        else:
+            conn.execute("""insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (char_id, spec["name"], spec.get("role","Companion"), spec.get("tagline",""), spec.get("persona",""),
+                 "", spec.get("voice_id","pixi"), gender, "auto", (spec["name"][:1] or "C").upper(),
+                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, 0, ts, ts))
+
+
 async def create_from_brief(brief: dict[str, Any]) -> dict[str, Any]:
+    asset_id = str(brief.get("asset_id") or "").strip()
+    skillset = (brief.get("skillset") or "").strip()
+    if asset_id and load_manifest(asset_id):
+        # Reuse the sprite folder already generated from a photo; fill in details and re-render.
+        old = load_manifest(asset_id) or {}
+        spec = dict(old.get("spec") or {})
+        if not spec:
+            spec = await enrich_spec(brief)
+        for key in ("name", "role", "tagline", "persona", "looks", "type", "color", "voice_id",
+                    "gender", "hair_style", "outfit", "accessory"):
+            value = (brief.get(key) or "").strip() if isinstance(brief.get(key), str) else brief.get(key)
+            if value:
+                spec[key] = value
+        if not (spec.get("name") or "").strip():
+            spec["name"] = "Pixel"
+        chosen_gender = str(brief.get("gender") or "").strip().lower()
+        if chosen_gender in ("male", "female", "neutral"):
+            spec["gender"] = chosen_gender
+            if chosen_gender == "male":
+                spec["skirt"] = False
+                if str(spec.get("outfit") or "").lower() == "dress":
+                    spec["outfit"] = "suit"
+        if not (brief.get("skillset") or "").strip():
+            skillset = (old.get("skillset") or spec.get("skillset") or "").strip()
+        manifest = generate_assets(asset_id, spec)
+        if old.get("photo"):
+            manifest["photo"] = old["photo"]
+            try:
+                (char_dir(asset_id) / "manifest.json").write_text(
+                    json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
+        _upsert_persona(asset_id, spec, manifest, skillset)
+        manifest["persona_id"] = asset_id
+        manifest["skillset"] = skillset
+        return manifest
+
     spec = await enrich_spec(brief)
     char_id = slug(spec.get("name") or "character")
     # avoid collisions
@@ -410,20 +654,8 @@ async def create_from_brief(brief: dict[str, Any]) -> dict[str, Any]:
     manifest = generate_assets(char_id, spec)
 
     # create persona in DB
-    with db.connect() as conn:
-        existing = conn.execute("select id from personas where id=?", (char_id,)).fetchone()
-        ts = db.now()
-        if existing:
-            conn.execute("""update personas set name=?, role=?, tagline=?, system_prompt=?, voice_id=?, language=?,
-                avatar=?, avatar_img=?, color=?, updated_at=? where id=?""",
-                (spec["name"], spec.get("role","Companion"), spec.get("tagline",""), spec.get("persona",""),
-                 spec.get("voice_id","pixi"), "auto", (spec["name"][:1] or "C").upper(),
-                 manifest["avatar_img"], spec.get("color","#7dd3fc"), ts, char_id))
-        else:
-            conn.execute("""insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,is_active,created_at,updated_at)
-                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                (char_id, spec["name"], spec.get("role","Companion"), spec.get("tagline",""), spec.get("persona",""),
-                 "", spec.get("voice_id","pixi"), "auto", (spec["name"][:1] or "C").upper(),
-                 manifest["avatar_img"], spec.get("color","#7dd3fc"), 0, ts, ts))
+    skillset = (spec.get("skillset") or brief.get("skillset") or skillset or "").strip()
+    _upsert_persona(char_id, spec, manifest, skillset)
     manifest["persona_id"] = char_id
+    manifest["skillset"] = skillset
     return manifest

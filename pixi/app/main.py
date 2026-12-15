@@ -17,6 +17,7 @@ import platform
 import random
 import re
 import shutil
+import socket
 import subprocess
 import time
 
@@ -109,7 +110,7 @@ def gated(tok: str | None) -> None:
 
 
 @app.on_event("startup")
-def _startup() -> None:
+async def _startup() -> None:
     db.init()
     # Load pixi/.env. Real environment variables win, but an empty/blank one
     # (a common `set XAI_API_KEY=` accident) is treated as unset so the file
@@ -129,6 +130,21 @@ def _startup() -> None:
         voice.import_packages()
     except Exception:
         pass
+    # Prime the tertiary decider OpenCode session with routing rules (background).
+    try:
+        import asyncio as _asyncio
+        _asyncio.create_task(agent.ensure_decider_session())
+    except Exception:
+        pass
+    try:
+        _ensure_visual_worker()
+    except Exception:
+        pass
+    # Keep the system snapshot warm; the world satellite UI reads it from cache.
+    try:
+        _asyncio.create_task(_system_cache_loop())
+    except Exception:
+        pass
 
 
 # --------------------------------------------------------------------------- #
@@ -138,9 +154,12 @@ def _startup() -> None:
 def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     """Everything the shell needs after unlock: identity, persona and settings."""
     s = db.all_settings()
+    manager_id = agent.manager_persona_id()
     with db.connect() as conn:
         personas = [dict(r) for r in conn.execute(
             "select * from personas order by is_active desc, created_at").fetchall()]
+    for p in personas:
+        p["is_manager"] = bool(str(p.get("id") or "") == manager_id)
     active = next((p for p in personas if p.get("is_active")), personas[0] if personas else None)
     # An explicit onboarding flag always wins (so "run setup again" works).
     # A legacy install with a name/voice but no flag is treated as set up.
@@ -155,6 +174,8 @@ def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
         "app": config.APP_NAME,
         "personas": personas,
         "active": active,
+        "manager_persona_id": manager_id,
+        "tasks": agent.list_tasks(limit=60),
         "settings": {
             "user_name": s.get("user_name", ""),
             "user_gender": s.get("user_gender", ""),
@@ -356,6 +377,197 @@ async def world(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]
             "google": google.status()}
 
 
+# --------------------------------------------------------------------------- #
+# world satellites — summaries from Gmail, Calendar and the local machine
+# --------------------------------------------------------------------------- #
+_WORLD_DATA_CACHE: dict[str, dict[str, Any]] = {}
+_WORLD_DATA_TTL = 45.0
+_SYSTEM_CACHE: dict[str, Any] = {"ts": 0.0, "data": None}
+_SYSTEM_REFRESH_SECONDS = 60.0
+
+
+def _human_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    days, rem = divmod(seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = rem // 60
+    if days:
+        return f"{days}d {hours}h"
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m"
+
+
+def _build_system_snapshot() -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "time": time.strftime("%H:%M:%S"),
+        "date": time.strftime("%a, %d %b %Y"),
+        "hostname": platform.node() or "",
+        "os": f"{platform.system()} {platform.release()}".strip(),
+        "machine": platform.machine(),
+        "user": os.environ.get("USERNAME") or os.environ.get("USER") or "",
+        "cpu_count": os.cpu_count() or 0,
+        "opencode": bool(shutil.which("opencode")),
+    }
+    try:
+        import psutil
+
+        out["cpu"] = round(float(psutil.cpu_percent(interval=0.1)), 1)
+        mem = psutil.virtual_memory()
+        out["memory"] = round(float(mem.percent), 1)
+        out["memory_used_gb"] = round(mem.used / 1e9, 1)
+        out["memory_total_gb"] = round(mem.total / 1e9, 1)
+        try:
+            out["uptime"] = _human_duration(time.time() - psutil.boot_time())
+        except Exception:
+            pass
+        try:
+            out["processes"] = len(psutil.pids())
+        except Exception:
+            pass
+        try:
+            bat = psutil.sensors_battery()
+            if bat is not None:
+                out["battery"] = round(float(bat.percent))
+                out["plugged"] = bool(bat.power_plugged)
+                try:
+                    if bat.secsleft not in (psutil.POWER_TIME_UNLIMITED, psutil.POWER_TIME_UNKNOWN) and bat.secsleft > 0:
+                        out["battery_time"] = _human_duration(bat.secsleft)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        try:
+            net = psutil.net_io_counters()
+            out["net_sent_gb"] = round(net.bytes_sent / 1e9, 2)
+            out["net_recv_gb"] = round(net.bytes_recv / 1e9, 2)
+        except Exception:
+            pass
+        try:
+            top: list[tuple[float, str]] = []
+            for proc in psutil.process_iter(["name", "memory_percent"]):
+                try:
+                    info = proc.info
+                    top.append((float(info.get("memory_percent") or 0.0), info.get("name") or "?"))
+                except Exception:
+                    continue
+            top.sort(reverse=True)
+            if top:
+                out["top_process"] = {"name": top[0][1], "mem": round(top[0][0], 1)}
+        except Exception:
+            pass
+    except Exception as exc:
+        out["psutil_error"] = str(exc)[:120]
+    try:
+        home = str(Path.home())
+        root = (os.path.splitdrive(home)[0] + os.sep) if os.name == "nt" else "/"
+        usage = shutil.disk_usage(root)
+        out["disk_root"] = root
+        out["disk"] = round(usage.used / usage.total * 100, 1)
+        out["disk_used_gb"] = round(usage.used / 1e9, 1)
+        out["disk_total_gb"] = round(usage.total / 1e9, 1)
+        out["disk_free_gb"] = round(usage.free / 1e9, 1)
+    except Exception:
+        pass
+    try:
+        out["ip"] = socket.gethostbyname(socket.gethostname())
+    except Exception:
+        out["ip"] = ""
+    return out
+
+
+def _refresh_system_cache() -> dict[str, Any]:
+    data = _build_system_snapshot()
+    _SYSTEM_CACHE["ts"] = time.time()
+    _SYSTEM_CACHE["data"] = data
+    return data
+
+
+async def _system_cache_loop() -> None:
+    while True:
+        try:
+            await asyncio.to_thread(_refresh_system_cache)
+        except Exception:
+            log.exception("system snapshot refresh failed")
+        await asyncio.sleep(_SYSTEM_REFRESH_SECONDS)
+
+
+async def _world_google(kind: str, max_items: int = 8) -> dict[str, Any]:
+    """Cached Gmail / Calendar summary for the world satellites."""
+    now = time.time()
+    cached = _WORLD_DATA_CACHE.get(kind)
+    if cached and now - cached["ts"] < _WORLD_DATA_TTL:
+        payload = dict(cached["payload"])
+        payload["items"] = [dict(x) for x in cached["payload"].get("items", [])[:max_items]]
+        payload["cached"] = True
+        payload["age"] = int(now - cached["ts"])
+        return payload
+    account = google.status().get("email", "")
+    if not google.connected():
+        payload = {
+            "ok": True, "connected": False, "account": "", "items": [],
+            "message": "Google account not connected. Connect it in Settings.",
+            "ts": int(now),
+        }
+    else:
+        try:
+            if kind == "gmail":
+                items = await google.list_recent_emails(8)
+                for it in items:
+                    it["link"] = f"https://mail.google.com/mail/u/0/#inbox/{it.get('id', '')}"
+            else:
+                items = await google.list_upcoming_events(8)
+            payload = {"ok": True, "connected": True, "account": account, "items": items, "ts": int(now)}
+        except Exception as exc:
+            err_text = (str(exc) or exc.__class__.__name__)[:200]
+            if cached:
+                payload = dict(cached["payload"])
+                payload["items"] = [dict(x) for x in payload.get("items", [])[:max_items]]
+                payload["stale"] = True
+                payload["error"] = err_text
+                payload["cached"] = True
+                payload["age"] = int(now - cached["ts"])
+                return payload
+            payload = {
+                "ok": False, "connected": True, "account": account, "items": [],
+                "error": err_text, "ts": int(now),
+            }
+    _WORLD_DATA_CACHE[kind] = {"ts": now, "payload": payload}
+    out = dict(payload)
+    out["items"] = [dict(x) for x in payload.get("items", [])[:max_items]]
+    out["cached"] = False
+    out["age"] = 0
+    return out
+
+
+@app.get("/api/world/gmail")
+async def world_gmail(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return await _world_google("gmail", 8)
+
+
+@app.get("/api/world/calendar")
+async def world_calendar(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return await _world_google("calendar", 8)
+
+
+@app.get("/api/world/system")
+def world_system(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    data = _SYSTEM_CACHE.get("data")
+    age_raw = time.time() - float(_SYSTEM_CACHE.get("ts") or 0)
+    if not data or age_raw > _SYSTEM_REFRESH_SECONDS * 3:
+        try:
+            data = _refresh_system_cache()
+        except Exception as exc:
+            if not data:
+                return {"ok": False, "error": str(exc)[:200]}
+    age = max(0, int(time.time() - float(_SYSTEM_CACHE.get("ts") or time.time())))
+    return {"ok": True, "cached": True, "age": age,
+            "refreshed_at": int(_SYSTEM_CACHE.get("ts") or 0), **data}
+
+
 @app.get("/api/skills")
 def skills(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     """The editable skillset.md, split into sections for the Skills node."""
@@ -385,48 +597,177 @@ def skills(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
 
 import uuid
 _VISUAL_JOBS: dict[str, dict[str, Any]] = {}
+_VISUAL_QUEUE: asyncio.Queue[dict[str, str]] | None = None
+_VISUAL_WORKER_STARTED = False
+_VISUAL_EPOCH = 0
 
 class VisualIn(BaseModel):
     prompt: str = ""
     reset: bool = False
     job_id: str = ""
+    visual_id: str = ""
+
+
+def _visual_manifest_path() -> Path:
+    return config.VISUALS / "manifest.json"
+
+
+def _visual_load_manifest() -> list[dict[str, Any]]:
+    p = _visual_manifest_path()
+    if not p.exists():
+        return []
+    try:
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _visual_save_manifest(items: list[dict[str, Any]]) -> None:
+    _visual_manifest_path().write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _visual_next_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _visual_file_path(item_id: str) -> Path:
+    return config.VISUALS / f"{item_id}.html"
+
+
+def _visual_gallery_with_html() -> list[dict[str, Any]]:
+    """Manifest items plus their HTML, for Vega to reason about and edit."""
+    out: list[dict[str, Any]] = []
+    for it in _visual_load_manifest():
+        item = dict(it)
+        fp = config.VISUALS / (it.get("file") or "")
+        try:
+            item["html"] = fp.read_text(encoding="utf-8", errors="replace") if fp.exists() else ""
+        except Exception:
+            item["html"] = ""
+        out.append(item)
+    return out
 
 
 def _cleanup_visual_jobs() -> None:
     now = time.time()
-    stale = [k for k, v in _VISUAL_JOBS.items() if now - float(v.get("ts", now)) > 1800]
+    stale = [k for k, v in _VISUAL_JOBS.items() if now - float(v.get("ts", now)) > 7200]
     for k in stale:
         _VISUAL_JOBS.pop(k, None)
 
 
-async def _run_visual_job(job_id: str, prompt: str) -> None:
-    try:
-        result = await agent.visual_generate(prompt, reset=False)
-        if not result.get("ok"):
-            _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": result.get("error") or "Visual generation failed.", "ts": time.time()}
-            return
-        db.log_event("visual.make", {"prompt": prompt[:300], "session_id": result.get("session_id", "")})
-        _VISUAL_JOBS[job_id] = {"ok": True, "status": "done", "html": result.get("html", ""), "prompt": prompt, "session_id": result.get("session_id", ""), "engine": "opencode", "ts": time.time()}
-    except Exception as exc:
-        _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": str(exc), "ts": time.time()}
+async def _visual_worker() -> None:
+    global _VISUAL_QUEUE
+    assert _VISUAL_QUEUE is not None
+    while True:
+        job = await _VISUAL_QUEUE.get()
+        job_id = job["job_id"]
+        prompt = job["prompt"]
+        selected_id = str(job.get("selected_id") or "")
+        try:
+            _VISUAL_JOBS[job_id] = {"ok": True, "status": "running", "prompt": prompt, "ts": time.time()}
+            gallery = _visual_gallery_with_html()
+            result = await agent.visual_generate(prompt, reset=False, gallery=gallery, selected_id=selected_id)
+            if int(job.get("epoch", 0)) != _VISUAL_EPOCH:
+                # Gallery was discarded while this was generating; throw the result away.
+                _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": "Discarded.", "prompt": prompt, "ts": time.time()}
+            elif not result.get("ok"):
+                _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": result.get("error") or "Visual generation failed.", "prompt": prompt, "ts": time.time()}
+            else:
+                html = result.get("html", "")
+                mode = str(result.get("mode") or "new")
+                target_id = str(result.get("target_id") or "")
+                items = _visual_load_manifest()
+                existing = {str(it.get("id")): it for it in items}
+                if mode == "edit" and target_id in existing:
+                    item_id = target_id
+                    _visual_file_path(item_id).write_text(html, encoding="utf-8", errors="replace")
+                    item = existing[item_id]
+                    item["origin_prompt"] = item.get("origin_prompt") or item.get("prompt", "")
+                    item["prompt"] = prompt
+                    item["revision"] = int(item.get("revision") or 1) + 1
+                    item["updated_at"] = int(time.time())
+                else:
+                    mode = "new"
+                    item_id = _visual_next_id()
+                    _visual_file_path(item_id).write_text(html, encoding="utf-8", errors="replace")
+                    item = {"id": item_id, "prompt": prompt, "file": f"{item_id}.html",
+                            "created_at": int(time.time()), "revision": 1}
+                    items.append(item)
+                _visual_save_manifest(items)
+                db.log_event("visual.make", {"prompt": prompt[:300], "session_id": result.get("session_id", ""),
+                                             "id": item_id, "mode": mode})
+                _VISUAL_JOBS[job_id] = {"ok": True, "status": "done", "html": html, "prompt": prompt,
+                                        "session_id": result.get("session_id", ""), "engine": "vega",
+                                        "mode": mode, "ts": time.time(), "item_id": item_id}
+        except Exception as exc:
+            _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": str(exc), "prompt": prompt, "ts": time.time()}
+        finally:
+            _VISUAL_QUEUE.task_done()
+
+
+def _ensure_visual_worker() -> None:
+    global _VISUAL_QUEUE, _VISUAL_WORKER_STARTED
+    if _VISUAL_QUEUE is None:
+        _VISUAL_QUEUE = asyncio.Queue()
+    if not _VISUAL_WORKER_STARTED:
+        _VISUAL_WORKER_STARTED = True
+        asyncio.create_task(_visual_worker())
 
 
 @app.post("/api/visual")
 async def visual(body: VisualIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
-    """Generate/update a Three.js visual via OpenCode (async job)."""
+    """Generate/update a Three.js visual via OpenCode (async queued job)."""
     gated(token)
     prompt = (body.prompt or "").strip()
     if body.reset:
+        # Discard: clear visuals folder/files and reset session state.
+        global _VISUAL_EPOCH
+        _VISUAL_EPOCH += 1
+        items = _visual_load_manifest()
+        for it in items:
+            try:
+                fp = config.VISUALS / (it.get("file") or "")
+                if fp.exists() and fp.parent == config.VISUALS:
+                    fp.unlink()
+            except Exception:
+                pass
+        try:
+            _visual_save_manifest([])
+        except Exception:
+            pass
+        # also remove any stray html files in visuals dir
+        try:
+            for p in config.VISUALS.glob("*.html"):
+                p.unlink()
+        except Exception:
+            pass
+        # Drop queued jobs so nothing regenerates into the cleared gallery.
+        if _VISUAL_QUEUE is not None:
+            while not _VISUAL_QUEUE.empty():
+                try:
+                    pending = _VISUAL_QUEUE.get_nowait()
+                    _VISUAL_JOBS[pending.get("job_id", "")] = {
+                        "ok": False, "status": "error", "error": "Discarded.",
+                        "prompt": pending.get("prompt", ""), "ts": time.time()}
+                    _VISUAL_QUEUE.task_done()
+                except Exception:
+                    break
+        _VISUAL_JOBS.clear()
         sid = agent.reset_visual_session()
         db.log_event("visual.reset", {"session_id": sid})
-        return {"ok": True, "reset": True, "session_id": sid, "html": "", "prompt": prompt}
+        return {"ok": True, "reset": True, "session_id": sid, "html": "", "prompt": prompt, "items": []}
     if not prompt:
         raise HTTPException(400, "Describe what to visualise.")
     _cleanup_visual_jobs()
+    _ensure_visual_worker()
     job_id = (body.job_id or "").strip() or uuid.uuid4().hex[:12]
-    _VISUAL_JOBS[job_id] = {"ok": True, "status": "running", "prompt": prompt, "ts": time.time()}
-    asyncio.create_task(_run_visual_job(job_id, prompt))
-    return {"ok": True, "status": "running", "job_id": job_id, "prompt": prompt}
+    selected_id = (body.visual_id or "").strip()
+    _VISUAL_JOBS[job_id] = {"ok": True, "status": "queued", "prompt": prompt, "visual_id": selected_id, "ts": time.time()}
+    assert _VISUAL_QUEUE is not None
+    await _VISUAL_QUEUE.put({"job_id": job_id, "prompt": prompt, "selected_id": selected_id, "epoch": str(_VISUAL_EPOCH)})
+    qpos = max(0, _VISUAL_QUEUE.qsize())
+    return {"ok": True, "status": "queued", "job_id": job_id, "prompt": prompt, "queue_position": qpos}
 
 
 @app.get("/api/visual/status")
@@ -436,6 +777,25 @@ async def visual_status(job_id: str, token: str = Header("", alias="X-Pixi-Token
     if not job:
         raise HTTPException(404, "Visual job not found.")
     return job
+
+
+@app.get("/api/visual/list")
+async def visual_list(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    items = _visual_load_manifest()
+    out = []
+    for it in items:
+        item = dict(it)
+        fp = config.VISUALS / (it.get("file") or "")
+        if fp.exists():
+            try:
+                item["html"] = fp.read_text(encoding="utf-8", errors="replace")
+            except Exception:
+                item["html"] = ""
+        else:
+            item["html"] = ""
+        out.append(item)
+    return {"ok": True, "items": out}
 
 
 @app.get("/api/awareness")
@@ -623,23 +983,19 @@ async def face_verify(image: UploadFile = File(...), token: str = Header("", ali
 
 @app.get("/api/avatars")
 def list_avatars() -> dict[str, Any]:
-    """Avatar gallery from all characters (no default/custom distinction)."""
+    """Avatar gallery: only characters that actually exist as personas."""
+    with db.connect() as conn:
+        persona_ids = {r["id"] for r in conn.execute("select id from personas").fetchall()}
     items = []
-    seen = set()
     if config.AVATARS.exists():
         for d in sorted(config.AVATARS.iterdir()):
-            if not d.is_dir(): continue
+            if not d.is_dir() or d.name not in persona_ids:
+                continue
             face = d / "images" / "face.webp"
             avatar = d / "images" / "avatar.webp"
             img = face if face.exists() else avatar
             if img.exists():
                 items.append({"id": d.name, "name": d.name.replace('-', ' ').title(), "url": f"/api/characters/{d.name}/images/{img.name}"})
-                seen.add(d.name)
-    root = Path(config.ROOT) / "static" / "avatars"
-    if root.exists():
-        for p in sorted(root.glob("*.webp")):
-            if p.stem in seen or p.stem.endswith("-face"): continue
-            items.append({"id": p.stem, "name": p.stem.title(), "url": f"/static/avatars/{p.name}"})
     return {"ok": True, "avatars": items}
 
 
@@ -717,17 +1073,24 @@ class PersonaIn(BaseModel):
     system_prompt: str = ""
     voice: str = ""
     voice_id: str = ""
+    gender: str = ""
     language: str = "auto"
     avatar: str = ""
     avatar_img: str = ""
     color: str = "#7dd3fc"
+    skillset: str = ""
+
+
+def _with_manager_flag(row: dict[str, Any]) -> dict[str, Any]:
+    row["is_manager"] = bool(str(row.get("id") or "") == agent.manager_persona_id())
+    return row
 
 
 @app.get("/api/personas")
 def list_personas() -> list[dict[str, Any]]:
     with db.connect() as conn:
         rows = conn.execute("select * from personas order by is_active desc, created_at").fetchall()
-    return [dict(r) for r in rows]
+    return [_with_manager_flag(dict(r)) for r in rows]
 
 
 @app.get("/api/personas/{persona_id}")
@@ -736,7 +1099,7 @@ def get_persona(persona_id: str) -> dict[str, Any]:
         row = conn.execute("select * from personas where id=?", (persona_id,)).fetchone()
     if not row:
         raise HTTPException(404, "No such persona.")
-    return dict(row)
+    return _with_manager_flag(dict(row))
 
 
 @app.post("/api/personas")
@@ -746,11 +1109,12 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
     ts = db.now()
     with db.connect() as conn:
         conn.execute(
-            """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,is_active,created_at,updated_at)
-               values(?,?,?,?,?,?,?,?,?,?,0,?,?)""",
+            """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
+               values(?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
             (pid, body.name or "New character", body.role, body.tagline, body.system_prompt,
-             body.voice, body.voice_id, body.language, (body.avatar or (body.name or "A")[:1]).upper(),
-             body.avatar_img, body.color, ts, ts),
+             body.voice, body.voice_id, (body.gender or "").strip().lower(), body.language,
+             (body.avatar or (body.name or "A")[:1]).upper(),
+             body.avatar_img, body.color, body.skillset, ts, ts),
         )
     return get_persona(pid)
 
@@ -760,10 +1124,11 @@ def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", ali
     gated(token)
     with db.connect() as conn:
         conn.execute(
-            """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?, voice_id=?,
-               language=?, avatar=?, avatar_img=?, color=?, updated_at=? where id=?""",
+            """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?, voice_id=?, gender=?,
+               language=?, avatar=?, avatar_img=?, color=?, skillset=?, updated_at=? where id=?""",
             (body.name, body.role, body.tagline, body.system_prompt, body.voice, body.voice_id,
-             body.language, body.avatar, body.avatar_img, body.color, db.now(), persona_id),
+             (body.gender or "").strip().lower(),
+             body.language, body.avatar, body.avatar_img, body.color, body.skillset, db.now(), persona_id),
         )
     return get_persona(persona_id)
 
@@ -773,6 +1138,9 @@ def delete_persona(persona_id: str, token: str = Header("", alias="X-Pixi-Token"
     gated(token)
     with db.connect() as conn:
         conn.execute("delete from personas where id=? and is_active=0", (persona_id,))
+        if (db.get_setting("manager_persona_id", "") or "") == persona_id:
+            db.set_setting(conn, "manager_persona_id", "")
+        conn.commit()
     return {"ok": True}
 
 
@@ -785,6 +1153,29 @@ def activate_persona(persona_id: str, token: str = Header("", alias="X-Pixi-Toke
     return {"ok": True, "active": persona_id}
 
 
+@app.post("/api/personas/{persona_id}/manager")
+def set_manager_persona(persona_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Choose which character is the manager that directs tasks to everyone else."""
+    gated(token)
+    with db.connect() as conn:
+        row = conn.execute("select id, name from personas where id=?", (persona_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "No such persona.")
+        db.set_setting(conn, "manager_persona_id", persona_id)
+        conn.commit()
+    db.log_event("character.manager", {"persona_id": persona_id, "name": row["name"]})
+    return {"ok": True, "manager_persona_id": persona_id}
+
+
+@app.get("/api/tasks")
+def get_tasks(persona_id: str | None = None, active_only: bool = False, limit: int = 80,
+              token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "tasks": agent.list_tasks(persona_id, active_only, limit),
+            "busy": {pid: agent.is_character_busy(pid) for pid in
+                     [str(p.get("id")) for p in agent.all_personas()]}}
+
+
 # --------------------------------------------------------------------------- #
 # chat
 # --------------------------------------------------------------------------- #
@@ -792,6 +1183,8 @@ class ChatIn(BaseModel):
     text: str
     persona_id: str | None = None
     lang: str = "auto"
+    allow_tools: bool = True
+    voice_mood: dict[str, Any] | None = None
 
 class RouteIn(BaseModel):
     text: str
@@ -891,6 +1284,140 @@ TTS_PROFILES: dict[str, dict[str, Any]] = {
 TTS_PROFILES["ember"] = TTS_PROFILES["nova"]
 TTS_PROFILES["sage"] = TTS_PROFILES["kai"]
 
+# --------------------------------------------------------------------------- #
+# voices installed on this laptop (Windows SAPI Desktop + OneCore)
+# --------------------------------------------------------------------------- #
+_LAPTOP_VOICES_CACHE: dict[str, Any] = {"ts": 0.0, "voices": []}
+_LAPTOP_VOICES_TTL = 300.0
+
+
+def _run_powershell_encoded(script: str, timeout: float = 25.0) -> str:
+    import base64
+
+    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=timeout, creationflags=flags,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError((proc.stderr or proc.stdout or "PowerShell failed")[:200])
+    return (proc.stdout or "").strip()
+
+
+def _list_laptop_voices() -> list[dict[str, Any]]:
+    """Enumerate speech voices actually installed on this Windows machine."""
+    script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+$out = New-Object System.Collections.ArrayList
+$seen = @{}
+try {
+  Add-Type -AssemblyName System.Speech
+  $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+  foreach ($iv in $s.GetInstalledVoices()) {
+    if (-not $iv.Enabled) { continue }
+    $v = $iv.VoiceInfo
+    $seen[$v.Name.ToLower()] = $true
+    [void]$out.Add([PSCustomObject]@{ id = ('sapi:' + $v.Name); name = $v.Name; gender = $v.Gender.ToString(); culture = $v.Culture.Name; source = 'sapi' })
+  }
+  $s.Dispose()
+} catch {}
+foreach ($p in @('HKLM:\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens')) {
+  if (Test-Path $p) {
+    foreach ($k in Get-ChildItem $p) {
+      $name = (Get-ItemProperty $k.PSPath).'(default)'
+      if (-not $name) { continue }
+      if ($seen.ContainsKey($name.ToLower())) { continue }
+      $seen[$name.ToLower()] = $true
+      $gender = ''; $culture = ''
+      $attr = Join-Path $k.PSPath 'Attributes'
+      if (Test-Path $attr) {
+        $props = Get-ItemProperty $attr
+        $gender = [string]$props.Gender
+        try { $lcid = [int]$props.Language; if ($lcid -gt 0) { $culture = [System.Globalization.CultureInfo]::GetCultureInfo($lcid).Name } } catch {}
+      }
+      [void]$out.Add([PSCustomObject]@{ id = ('onecore:' + $name); name = $name; gender = $gender; culture = $culture; source = 'onecore' })
+    }
+  }
+}
+if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }
+"""
+    text = _run_powershell_encoded(script, timeout=15.0)
+    data = json.loads(text) if text else []
+    if isinstance(data, dict):
+        data = [data]
+    voices: list[dict[str, Any]] = []
+    for v in data or []:
+        name = str(v.get("name") or "").strip()
+        if not name:
+            continue
+        source = str(v.get("source") or "sapi")
+        gender = str(v.get("gender") or "").strip().lower()
+        culture = str(v.get("culture") or "").strip()
+        bits = [x for x in (gender.capitalize() if gender else "", culture) if x]
+        label = f"{name} - {' / '.join(bits)}" if bits else name
+        voices.append({
+            "id": str(v.get("id") or f"{source}:{name}"),
+            "name": name,
+            "label": label,
+            "gender": gender,
+            "culture": culture,
+            "source": source,
+        })
+    return voices
+
+
+def _laptop_voices(force: bool = False) -> list[dict[str, Any]]:
+    now = time.time()
+    cached = _LAPTOP_VOICES_CACHE.get("voices") or []
+    if not force and cached and now - float(_LAPTOP_VOICES_CACHE.get("ts") or 0) < _LAPTOP_VOICES_TTL:
+        return [dict(v) for v in cached]
+    try:
+        voices = _list_laptop_voices()
+        _LAPTOP_VOICES_CACHE["ts"] = now
+        _LAPTOP_VOICES_CACHE["voices"] = voices
+        return [dict(v) for v in voices]
+    except Exception:
+        log.exception("laptop voice enumeration failed")
+        return [dict(v) for v in cached]
+
+
+def _render_sapi_wav(text: str, voice_name: str, out: Path) -> None:
+    """Render speech with an installed Windows SAPI voice into a WAV file."""
+    import base64
+
+    b64_text = base64.b64encode(text.encode("utf-8")).decode("ascii")
+    q_voice = voice_name.replace("'", "''")
+    q_out = str(out).replace("'", "''")
+    script = (
+        "Add-Type -AssemblyName System.Speech;"
+        "$ErrorActionPreference = 'Stop';"
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
+        f"$s.SelectVoice('{q_voice}');"
+        f"$s.SetOutputToWaveFile('{q_out}');"
+        f"$t = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64_text}'));"
+        "$s.Speak($t);"
+        "$s.Dispose();"
+    )
+    try:
+        _run_powershell_encoded(script, timeout=35.0)
+    except Exception:
+        try:
+            out.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if not out.exists() or out.stat().st_size < 128:
+        raise RuntimeError("SAPI voice produced no audio")
+
+
+@app.get("/api/voices")
+def list_voices(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """All speech voices installed on this laptop."""
+    voices = _laptop_voices()
+    return {"ok": True, "voices": voices, "count": len(voices)}
+
 
 def _speech_text(text: str) -> str:
     """Normalize names/terms for clearer TTS pronunciation without changing UI text."""
@@ -919,7 +1446,21 @@ async def tts(body: TTSIn) -> FileResponse:
         raise HTTPException(400, "Empty text.")
     text = text[:900]
     lang = body.lang if body.lang in ("en", "hi", "ur", "roman") else "en"
-    key = (body.voice_id or "pixi").strip().lower()
+    raw_voice_id = (body.voice_id or "pixi").strip()
+    key = raw_voice_id.lower()
+    # Installed laptop voice (Windows SAPI Desktop): render locally with System.Speech.
+    if key.startswith("sapi:"):
+        voice_name = raw_voice_id[5:].strip()
+        if not voice_name:
+            raise HTTPException(400, "Missing voice name.")
+        digest = hashlib.sha1(f"sapi|{voice_name.lower()}|{text}".encode("utf-8")).hexdigest()
+        out = config.TTS_CACHE / f"sapi-{digest}.wav"
+        if not out.exists():
+            try:
+                await asyncio.to_thread(_render_sapi_wav, text, voice_name, out)
+            except Exception as exc:
+                raise HTTPException(502, f"Laptop voice failed: {exc}") from exc
+        return FileResponse(out, media_type="audio/wav", filename="reply.wav")
     prof = TTS_PROFILES.get(key) or TTS_PROFILES["pixi"]
     voice = prof["voices"].get(lang) or prof["voices"]["en"]
 
@@ -1285,11 +1826,14 @@ class CharacterCreateIn(BaseModel):
     persona: str = ""
     role: str = ""
     tagline: str = ""
+    skillset: str = ""
+    gender: str = ""
     voice_id: str = "pixi"
     color: str = "#7dd3fc"
     hair_style: str = ""
     outfit: str = ""
     accessory: str = ""
+    asset_id: str = ""
 
 
 @app.post("/api/characters/create")
@@ -1300,12 +1844,114 @@ async def create_character(body: CharacterCreateIn, token: str = Header("", alia
     return {"ok": True, "character": manifest}
 
 
+@app.post("/api/characters/photo")
+async def create_character_from_photo(
+    image: UploadFile = File(...),
+    name: str = Form(""),
+    persona_id: str = Form(""),
+    role: str = Form(""),
+    tagline: str = Form(""),
+    persona: str = Form(""),
+    looks: str = Form(""),
+    skillset: str = Form(""),
+    gender: str = Form(""),
+    voice_id: str = Form(""),
+    color: str = Form(""),
+    token: str = Header("", alias="X-Pixi-Token"),
+) -> dict[str, Any]:
+    """Extract key features from an uploaded photo and create the full 13-pose
+    pixel-art character folder (avatar, face, poses, sheet) in the same style as
+    every other character. When persona_id is given, that character is updated
+    in place and its avatar is replaced with the new sprite."""
+    gated(token)
+    raw = await image.read()
+    if not raw:
+        raise HTTPException(400, "No image received.")
+    if len(raw) > 12 * 1024 * 1024:
+        raise HTTPException(400, "Image is too large (max 12 MB).")
+    photos_dir = config.UPLOADS / "photos"
+    photos_dir.mkdir(parents=True, exist_ok=True)
+    # Keep the uploaded/captured reference photo untouched (no downscaling or
+    # recompression) so the character's key features stay clear.
+    orig_name = Path(image.filename or "").name
+    suffix = Path(orig_name).suffix.lower()
+    if suffix not in (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"):
+        suffix = ".png"
+    photo_path = photos_dir / f"photo-{int(time.time())}-{os.urandom(4).hex()}{suffix}"
+    try:
+        from PIL import Image as _PILImage
+        import io as _io
+        with _PILImage.open(_io.BytesIO(raw)) as _im:
+            _im.verify()
+        _PILImage.open(_io.BytesIO(raw)).load()
+        photo_path.write_bytes(raw)
+    except Exception as exc:
+        raise HTTPException(400, f"Could not read image: {exc}")
+
+    brief: dict[str, Any] = {}
+    existing = None
+    pid = (persona_id or "").strip()
+    if pid:
+        with db.connect() as conn:
+            existing = conn.execute("select * from personas where id=?", (pid,)).fetchone()
+        if existing:
+            brief = {
+                "name": existing["name"], "type": "companion", "role": existing["role"],
+                "tagline": existing["tagline"], "persona": existing["system_prompt"],
+                "skillset": existing["skillset"], "voice_id": existing["voice_id"],
+                "color": existing["color"], "gender": existing["gender"] if "gender" in existing.keys() else "",
+            }
+        else:
+            pid = ""
+    for key, value in {
+        "name": name, "role": role, "tagline": tagline, "persona": persona,
+        "looks": looks, "skillset": skillset, "gender": gender, "voice_id": voice_id, "color": color,
+    }.items():
+        if (value or "").strip():
+            brief[key] = value.strip()
+
+    try:
+        manifest = await characters.create_from_photo(photo_path, brief, char_id=pid)
+    except Exception as exc:
+        log.exception("character photo creation failed")
+        raise HTTPException(400, f"Could not create character: {exc}")
+
+    if existing:
+        # Keep the edited character's avatar/visual identity in sync with the new sprite.
+        spec = manifest.get("spec") or {}
+        new_color = spec.get("color") or manifest.get("color") or existing["color"]
+        avatar = (manifest.get("name") or existing["name"] or "C")[:1].upper()
+        avatar_img = manifest.get("avatar_img") or ""
+        manifest["skillset"] = brief.get("skillset") or existing["skillset"] or ""
+        new_gender = (brief.get("gender") or spec.get("gender") or "").strip().lower()
+        with db.connect() as conn:
+            conn.execute(
+                "update personas set avatar=?, avatar_img=?, color=?, gender=?, updated_at=? where id=?",
+                (avatar, avatar_img, new_color, new_gender or (existing["gender"] if "gender" in existing.keys() else ""), db.now(), pid),
+            )
+        manifest["persona_id"] = pid
+    return {"ok": True, "character": manifest, "avatar_img": manifest.get("avatar_img", ""),
+            "avatar_face": manifest.get("avatar_face", ""), "url": manifest.get("avatar_img", ""),
+            "asset_id": manifest.get("id", ""), "spec": manifest.get("spec") or {}}
+
+
 @app.get("/api/characters/{char_id}/manifest")
 def character_manifest(char_id: str) -> dict[str, Any]:
     m = characters.load_manifest(char_id)
     if not m:
         raise HTTPException(404, "Character not found")
     return {"ok": True, "character": m}
+
+
+@app.delete("/api/characters/{char_id}/photo")
+def character_delete_photo(char_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Delete the captured/uploaded source photo kept for a character."""
+    gated(token)
+    safe = re.sub(r"[^a-z0-9_-]", "", char_id.lower())
+    if not safe or safe != char_id:
+        raise HTTPException(400, "Invalid character id")
+    removed = characters.delete_photo(safe)
+    return {"ok": True, "removed": removed}
 
 
 @app.get("/api/characters/{char_id}/greeting")

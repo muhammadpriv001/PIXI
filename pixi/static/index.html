@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
-<link rel="stylesheet" href="/static/style.css?v=3.14" />
+<link rel="stylesheet" href="/static/style.css?v=3.16" />
 </head>
 <body>
 
@@ -308,15 +308,8 @@
         </div>
       </header>
 
-      <div class="globe-wrap" aria-hidden="true">
-        <div class="globe">
-          <div class="globe-grid"></div>
-          <div class="globe-glow"></div>
-          <span class="globe-pin p1"></span>
-          <span class="globe-pin p2"></span>
-          <span class="globe-pin p3"></span>
-        </div>
-        <div class="globe-orbit"></div>
+      <div class="globe-wrap">
+        <div class="world-globe" id="world-globe"></div>
       </div>
 
       <div class="world-date" id="world-date">Today</div>
@@ -337,12 +330,13 @@
     <section class="panel stage-panel">
       <div class="stage-toolbar">
         <button class="seg active" id="seg-new">New</button>
-        <button class="seg" id="seg-classic">Classic</button>
+        <button class="seg" id="seg-classic">Character Workspace</button>
         <span class="stage-spacer"></span>
         <span class="muted small" id="stage-hint">Hold the orb or the mic " or double-press Space " to speak</span>
       </div>
 
       <div class="orb-scene" id="orb-scene">
+        <div class="workspace-scene" id="workspace-scene" aria-label="Character Workspace office"></div>
         <div class="node-col" id="node-col">
           <button class="node" data-node="memory"><i class="node-icon"></i><span>Memory</span><b id="node-memory-count">0</b></button>
           <button class="node" data-node="skills"><i class="node-icon"></i><span>Skills</span><b id="node-skills-count">0</b></button>
@@ -393,6 +387,7 @@
           <div class="voice-title" id="voice-title">SYSTEM READY</div>
           <p id="voice-sub">PIXI is awake. Speak or type " I can open apps, run PowerShell, read files, take screenshots and delegate bigger jobs to opencode.</p>
         </div>
+        <div id="task-panel" class="task-panel hidden"></div>
         <div class="messages" id="messages">
           <div class="welcome">
             <div class="hello" id="welcome-hello">Hey.</div>
@@ -439,13 +434,16 @@
 
       <div class="hub-body">
         <div class="hub-canvas" id="hub-canvas" data-tab="visual">
+          <button class="hub-nav hub-nav-prev" id="hub-prev" aria-label="Previous visual">&#8249;</button>
           <iframe id="visual-frame" class="visual-frame" title="Visual" sandbox="allow-scripts allow-same-origin"></iframe>
-          <div class="hub-empty" id="hub-empty">Describe something below and PIXI will generate a Three.js visual here.</div>
+          <button class="hub-nav hub-nav-next" id="hub-next" aria-label="Next visual">&#8250;</button>
+          <div class="hub-counter" id="hub-counter"></div>
+          <div class="hub-empty" id="hub-empty">Describe something below and Vega will generate a Three.js visual here.</div>
         </div>
 
         <div class="hub-copy">
           <h2 id="hub-title">Visual sandbox</h2>
-          <p class="muted" id="hub-caption">Prompt below uses a dedicated OpenCode session to generate/edit a Three.js graphic.</p>
+          <p class="muted" id="hub-caption">Vega builds a Three.js visual. Select a visual with the arrows and ask for changes to edit that one.</p>
           <ol class="hub-suggestions" id="hub-suggestions">
             <li data-prompt="Create a 3D solar system with orbiting planets">Create a 3D solar system with orbiting planets</li>
             <li data-prompt="Create a 3D rotating DNA helix">Create a 3D rotating DNA helix</li>
@@ -453,7 +451,7 @@
             <li data-prompt="Create a 3D rocket launch scene">Create a 3D rocket launch scene</li>
           </ol>
           <div class="hub-ask">
-            <input id="hub-input" placeholder="Describe a 3D visual to generate or edit..." />
+            <input id="hub-input" placeholder="Describe a new visual, or ask Vega to edit the one you are viewing..." />
             <button class="btn primary tiny" id="hub-go">Generate</button>
             <button class="btn ghost tiny" id="hub-discard" title="Discard visual and start a new session">Discard</button>
           </div>
@@ -643,9 +641,20 @@
         <label class="field" style="width:92px"><span>Badge</span><input id="p-avatar" maxlength="2" placeholder="N" /></label>
         <label class="field" style="width:92px"><span>Color</span><input id="p-color" type="color" value="#7dd3fc" /></label>
       </div>
-      <label class="field"><span>Role</span><input id="p-role" placeholder="e.g. Creative spark" /></label>
+      <div class="row">
+        <label class="field grow"><span>Role</span><input id="p-role" placeholder="e.g. Creative spark" /></label>
+        <label class="field" style="width:158px"><span>Character gender</span>
+          <select id="p-gender">
+            <option value="">Select gender...</option>
+            <option value="female">Female</option>
+            <option value="male">Male</option>
+            <option value="neutral">Neutral</option>
+          </select>
+        </label>
+      </div>
       <label class="field"><span>Tagline</span><input id="p-tagline" placeholder="One line that captures them." /></label>
       <label class="field"><span>Looks (for AI creation)</span><input id="p-looks" placeholder="e.g. teal hair, hoodie, antenna, cute cyber friend" /></label>
+      <label class="field"><span>Skillset (what this character can do)</span><textarea id="p-skillset" rows="3" placeholder="e.g. Windows control, apps, files, PowerShell commands, troubleshooting"></textarea></label>
       <label class="field"><span>Personality / type</span><textarea id="p-prompt" rows="4" placeholder="Basic persona or type. AI will build the full character."></textarea></label>
       <div class="row">
         <label class="field grow"><span>Language</span>
@@ -655,7 +664,7 @@
             <option value="roman">Roman Hindi / Urdu</option>
           </select>
         </label>
-        <label class="field grow"><span>Voice</span>
+        <label class="field grow"><span>Voice <em class="muted">(plays a demo on selection)</em></span>
           <select id="p-voice"></select>
         </label>
       </div>
@@ -669,6 +678,11 @@
           </div>
         </div>
         <div class="avatar-gallery" id="p-avatar-gallery"></div>
+        <div class="captured-photo hidden" id="p-captured-photo">
+          <img id="p-captured-thumb" alt="Captured photo" />
+          <span class="captured-meta"><b>Reference photo (clear)</b><small>Kept sharp and un-pixelated to extract this character's main features</small></span>
+          <button class="btn ghost tiny" id="p-captured-delete" type="button">Delete photo</button>
+        </div>
         <p class="muted small" id="p-avatar-status">Pick a game-style avatar, or upload/capture a photo to stylize it into the same 2D style.</p>
       </div>
       <div class="row end">
@@ -716,7 +730,8 @@
 
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
-<script src="/static/app.js?v=3.14"></script>
+<script type="module" src="/static/world-globe.js?v=12"></script>
+<script src="/static/app.js?v=3.18"></script>
 </body>
 </html>
 
