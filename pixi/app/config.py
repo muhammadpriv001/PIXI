@@ -64,7 +64,7 @@ HOST = os.environ.get("PIXI_HOST") or os.environ.get("AURA_HOST") or "127.0.0.1"
 
 # LLM provider (Groq by default; OpenAI-compatible). XAI_* env vars are accepted as fallbacks.
 GROQ_BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.8-27b")
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 
 XAI_BASE_URL = os.environ.get("XAI_BASE_URL", GROQ_BASE_URL).rstrip("/")
@@ -73,13 +73,20 @@ XAI_API_KEY = os.environ.get("XAI_API_KEY", "").strip()
 
 # Main brain: opencode CLI. OPENCODE_MODEL is the preferred model; OPENCODE_MODELS is the
 # automatic fallback chain (first one that works wins, quotas are handled silently).
-OPENCODE_MODEL = os.environ.get("OPENCODE_MODEL", "opencode/deepseek-v4.1-flash-free").strip()
+OPENCODE_MODEL = os.environ.get("OPENCODE_MODEL", "groq/openai/gpt-oss-20b").strip()
 OPENCODE_MODELS = [
     m.strip()
     for m in os.environ.get(
         "OPENCODE_MODELS",
         ",".join([
-            "opencode/deepseek-v4.1-flash-free",      # priority: free + vision
+            # Groq (connected via opencode auth import). Fast and reliable; gpt-oss-20b
+            # handles the largest context within Groq's free-tier TPM limits.
+            "groq/openai/gpt-oss-20b",
+            "groq/openai/gpt-oss-120b",
+            "groq/qwen/qwen3.8-27b",
+            # DeepSeek models from opencode namespace itself
+            "opencode/deepseek-v4.1-flash-free",
+            # Existing chain
             "opencode/iceman-free",
             "opencode/nemotron-3.5-super-vl-free",
             "opencode/flint-v1.1-free",
@@ -89,6 +96,23 @@ OPENCODE_MODELS = [
             "opencode/subq-savant-1.4-free",
             "opencode/nemotron-3.5-lightning-free",
             "opencode/tidepool-alpha-free",
+            # OpenRouter free models (added for fallback when primary models hit limits)
+            "openrouter/google/gemma-4-26b-a4b-it:free",
+            "openrouter/google/gemma-4-31b-it:free",
+            "openrouter/liquid/lfm-3-1.7b:free",
+            "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
+            "openrouter/scaledown/toolcall-fast:free",
+            "openrouter/scaledown/toolcall:free",
+            "openrouter/z-ai/glm-5.3:free",
+            "openrouter/recursive/flint-v1.1:free",
+            "openrouter/z-ai/glm-latest:free",
+            "openrouter/openrouter/free",
+            # KILO gateway free models
+            "kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
+            "kilo/nvidia/nemotron-3-super-120b-a12b",
+            "kilo/nvidia/nemotron-3-nano-30b-a3b",
         ]),
     ).split(",")
     if m.strip()
@@ -104,6 +128,16 @@ TOOL_TIMEOUT = int(os.environ.get("PIXI_TOOL_TIMEOUT") or os.environ.get("AURA_T
 VOICE_THRESHOLD = float(os.environ.get("PIXI_VOICE_THRESHOLD") or os.environ.get("AURA_VOICE_THRESHOLD") or "2.5")
 FACE_THRESHOLD = float(os.environ.get("PIXI_FACE_THRESHOLD") or os.environ.get("AURA_FACE_THRESHOLD") or "0.363")
 FACE_REQUIRED = (os.environ.get("PIXI_FACE_REQUIRED") or os.environ.get("AURA_FACE_REQUIRED") or "0") == "1"
+
+# Freefall whole-PC control runtime (vendored upstream v0.3.0 in freefall_runtime/).
+FREEFALL_DIR = ROOT / "freefall_runtime"
+FREEFALL_PROVIDER = os.environ.get(
+    "FREEFALL_PROVIDER", "openrouter:google/gemini-3.1-flash-lite"
+).strip()
+FREEFALL_MAX_TURNS = int(os.environ.get("FREEFALL_MAX_TURNS", "10") or "10")
+FREEFALL_TIMEOUT = int(os.environ.get("FREEFALL_TIMEOUT", "360") or "360")
+# WhatsApp contact number (with country code) that receives PIXI/Freefall updates.
+WHATSAPP_NUMBER = os.environ.get("WHATSAPP_NUMBER", "").strip()
 
 HOME = Path.home()
 SAFE_ROOTS = [HOME, ROOT]

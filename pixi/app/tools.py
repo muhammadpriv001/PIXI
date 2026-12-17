@@ -295,6 +295,18 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "pc_control",
+            "description": "Control the whole Windows PC through Freefall: see the real screen, move/click the mouse, type, press keys, open apps and operate windows. Shows PIXI's breathing teal control border and Drop cursor while active.",
+            "parameters": {
+                "type": "object",
+                "properties": {"task": {"type": "string", "description": "Complete natural-language instruction for what to do on the PC."}},
+                "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_opencode",
             "description": "Delegate a larger coding/PC/app task to the local opencode coding agent. Use for multi-step work, coding, or controlling apps on the PC (including mail/WhatsApp/browser tasks) when direct tools are not enough. It runs in the background and the user is notified when it finishes.",
             "parameters": {
@@ -345,6 +357,8 @@ async def execute(name: str, args: dict[str, Any], persona_id: str = "pixi",
     decision, reason = "allow", ""
     if name == "run_powershell":
         decision, reason = classify(str(args.get("command", "")))
+    elif name == "pc_control":
+        decision, reason = "allow", ""
     elif name == "run_opencode":
         decision, reason = "ask", "This hands a multi-step task to the coding agent."
     elif name == "send_keys":
@@ -426,6 +440,17 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
         return await asyncio.to_thread(_send_keys, str(args.get("keys", "")))
     if name == "system_info":
         return await asyncio.to_thread(_system_info)
+    if name == "pc_control":
+        from . import freefall
+
+        res = await freefall.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}")
+        return {
+            "ok": bool(res.get("ok")),
+            "result": res.get("result", ""),
+            "error": res.get("error", ""),
+            "steps": res.get("steps", []),
+            "provider": res.get("provider", ""),
+        }
     if name == "run_opencode":
         return await _run_opencode(args)
     if name == "remember":

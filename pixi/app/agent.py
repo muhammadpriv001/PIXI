@@ -6,16 +6,21 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, db, events, google, memory, tools
+from . import config, db, events, freefall, google, grok, memory, tools
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
+# Timeout per model attempt when walking the chain (fail fast, move to next model).
+MODEL_ATTEMPT_TIMEOUT = 25
+# Short timeout used only for availability probes (concurrent ping).
+PING_TIMEOUT = 12
 
 
 def persona(persona_id: str | None = None) -> dict[str, Any]:
@@ -74,6 +79,133 @@ async def _add(role: str, text: str, persona_id: str) -> None:
 
 
 _MODEL_COOLDOWN: dict[str, float] = {}
+
+
+_PING_CACHE: dict[str, tuple[float, list[str]]] = {}
+_PING_CACHE_TTL = 900  # cache ping results for 15 minutes
+_LAST_OK_MODEL: str = ""
+_PING_LOCK: asyncio.Lock | None = None
+
+
+def _ping_lock() -> asyncio.Lock:
+    global _PING_LOCK
+    if _PING_LOCK is None:
+        _PING_LOCK = asyncio.Lock()
+    return _PING_LOCK
+
+
+async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    """Kill an opencode process AND its child processes (npm .cmd wrapper spawns node)."""
+    if proc.returncode is not None:
+        return
+    try:
+        if os.name == "nt":
+            await asyncio.to_thread(
+                subprocess.run,
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+async def _ping_model(model: str, timeout: int = PING_TIMEOUT) -> tuple[str, bool]:
+    """Send a minimal test prompt to check if a model is responsive."""
+    if not model:
+        return model, False
+    try:
+        result = await _run_opencode_attempt(
+            "Reply with exactly: PONG",
+            model=model,
+            timeout=timeout,
+            auto=False,
+        )
+        return model, bool(result.get("ok"))
+    except Exception:
+        return model, False
+
+
+async def _ping_all_models(chain: list[str], force: bool = False) -> list[str]:
+    """Ping all models concurrently (bounded) and cache which ones are available.
+
+    Groq models are intentionally NOT pinged: they are at the front of the chain
+    (tried directly) and pinging them through opencode burns the free-tier TPM
+    budget that real chat requests need.
+    """
+    models = [m for m in chain if m]
+    if not models:
+        return []
+    ping_models = [m for m in models if not m.startswith("groq/")]
+    if not ping_models:
+        return []
+    cache_key = ",".join(models)
+    async with _ping_lock():
+        now = time.time()
+        if not force and cache_key in _PING_CACHE:
+            cached_at, cached_order = _PING_CACHE[cache_key]
+            if now - cached_at < _PING_CACHE_TTL:
+                return cached_order
+        sem = asyncio.Semaphore(4)
+
+        async def _one(m: str) -> tuple[str, bool]:
+            async with sem:
+                try:
+                    return await _ping_model(m)
+                except Exception:
+                    return m, False
+
+        results = await asyncio.gather(*(_one(m) for m in ping_models))
+        available = [m for m, ok in results if ok]
+        if _LAST_OK_MODEL and _LAST_OK_MODEL not in available and _LAST_OK_MODEL in models:
+            available.insert(0, _LAST_OK_MODEL)
+        _PING_CACHE[cache_key] = (time.time(), available)
+        log.info("model ping: %d/%d available: %s", len(available), len(ping_models), ", ".join(available) or "none")
+        return available
+
+
+def _note_model_ok(model: str) -> None:
+    """Record a successful model in the availability cache (front of list)."""
+    if not model:
+        return
+    chain = _model_chain() or []
+    if not chain:
+        return
+    cache_key = ",".join(chain)
+    _, cached = _PING_CACHE.get(cache_key, (0.0, []))
+    new_order = [model] + [m for m in cached if m != model]
+    _PING_CACHE[cache_key] = (time.time(), new_order)
+
+
+async def _prewarm_models() -> None:
+    """Ping fallback models shortly after startup in the background so later
+    requests are fast without competing with the very first chat request."""
+    try:
+        await asyncio.sleep(10)
+        chain = _model_chain() or [""]
+        log.info("prewarming %d models at startup...", len(chain))
+        await _ping_all_models(chain)
+    except Exception as exc:
+        log.warning("model prewarm failed: %s", exc)
+
+
+async def _model_refresh_loop() -> None:
+    """Background loop: re-ping all models every 15 minutes to keep the
+    available model list fresh (newly available models added, dead ones dropped)."""
+    while True:
+        await asyncio.sleep(_PING_CACHE_TTL)
+        try:
+            chain = _model_chain() or [""]
+            log.debug("refreshing model availability cache (%d models)", len(chain))
+            await _ping_all_models(chain)
+        except Exception as exc:
+            log.warning("model refresh loop failed: %s", exc)
 
 
 def _model_chain() -> list[str]:
@@ -157,22 +289,339 @@ def _drop_session(key: str) -> None:
     _CHAR_SESSIONS.pop(key.replace("opencode_session_", ""), None)
 
 
-async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool = True, session_id: str = "", continue_last: bool = False, timeout: int | None = None, session_key: str = "", extra_files: list[str] | None = None) -> dict[str, Any]:
+
+def _session_context_dir(key: str) -> Path:
+    safe = re.sub(r"[^a-zA-Z0-9._-]+", "_", (key or "").strip()).strip("_") or "session"
+    p = config.DATA / "session_context" / safe
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _write_text_file(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text((text or "").strip() + "\n", encoding="utf-8")
+
+
+def _session_rules_path(key: str) -> Path:
+    return _session_context_dir(key) / "rules.md"
+
+
+def _session_context_path(key: str) -> Path:
+    return _session_context_dir(key) / "context.md"
+
+
+def load_session_bundle(key: str) -> str:
+    # Load rules/context markdown for a logical opencode session key.
+    parts: list[str] = []
+    for label, p in (("Rules", _session_rules_path(key)), ("Context", _session_context_path(key))):
+        try:
+            if p.exists():
+                txt = p.read_text(encoding="utf-8", errors="replace").strip()
+                if txt:
+                    parts.append(f"## {label}\n{txt}")
+        except Exception:
+            pass
+    return "\n\n".join(parts).strip()
+
+
+def _character_rules_md(p: dict[str, Any]) -> str:
+    name = str(p.get("name") or p.get("id") or "Character")
+    pid = str(p.get("id") or "")
+    return "\n".join([
+        f"# Rules for {name}",
+        "",
+        "## Character creation / identity (locked rule)",
+        f"- id: {pid}",
+        f"- name: {name}",
+        f"- role: {p.get('role','')}",
+        f"- tagline: {p.get('tagline','')}",
+        f"- system_prompt: {p.get('system_prompt','')}",
+        f"- skillset: {p.get('skillset','')}",
+        f"- voice: {p.get('voice_id','')}",
+        f"- accent_color: {p.get('color','')}",
+        f"- avatar: {p.get('avatar','')}",
+        "",
+        "## Task behavior rules",
+        "- You are a PIXI character on the user's Windows PC.",
+        "- Complete assigned tasks yourself using available tools/commands when needed.",
+        "- Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.",
+        "- When finished, report back in your own voice: what you did (step by step) and the concrete result.",
+        "- Be concise, clear, and persona-consistent.",
+        "- If a task is interrupted by timeout, continue from where you left off and do not repeat completed work.",
+    ]).strip()
+
+
+def _character_context_md(p: dict[str, Any]) -> str:
+    pid = str(p.get("id") or "pixi")
+    name = str(p.get("name") or pid)
+    lines = [f"# Context for {name}", "", "Fresh session. Use this context as prior memory.", ""]
+    try:
+        mems = memory.list_memories(pid, limit=30)
+        if mems:
+            lines.append("## Durable memories")
+            for m in mems[:30]:
+                txt = str(m.get("text") or m.get("summary") or "").strip()
+                if txt:
+                    lines.append(f"- {txt}")
+            lines.append("")
+    except Exception:
+        pass
+    try:
+        turns = memory.history(pid, limit=20)
+        if turns:
+            lines.append("## Recent conversation (from previous session)")
+            for t in turns[-20:]:
+                role = str(t.get("role") or "")
+                txt = str(t.get("text") or "").strip().replace("\n", " ")
+                if txt:
+                    lines.append(f"- {role}: {txt[:300]}")
+            lines.append("")
+    except Exception:
+        pass
+    if len(lines) <= 4:
+        lines.append("- No previous context found.")
+    return "\n".join(lines).strip()
+
+
+def _system_rules_context(key: str) -> tuple[str, str]:
+    if key == "decider":
+        rules = "# Rules for Decider session\n\n" + _DECIDER_RULES + "\n\n- Return only TASK, CHAT, or VISUAL."
+        ctx = "# Context for Decider session\n\nFresh session. Classify messages using rules only."
+        return rules, ctx
+    if key == "visual":
+        rules = "# Rules for Visual session\n\n" + _VISUAL_RULES
+        ctx = "# Context for Visual session\n\nFresh session. No previous visual conversation context loaded."
+        return rules, ctx
+    if key.startswith("director:"):
+        pid = key.split(":", 1)[1]
+        p = persona(pid) or {"id": pid, "name": pid}
+        name = p.get("name", pid)
+        rules = "\n".join([
+            f"# Rules for Director session ({name})",
+            "",
+            f"- You are {name}, the manager character in PIXI.",
+            "- Direct/assign action tasks to the most suitable free character on the team.",
+            "- Do NOT do delegated action tasks yourself.",
+            "- If the user is just chatting/asking a normal question, reply yourself briefly.",
+            "- If the user requests an action/task, assign it to the best character based on skillset and availability.",
+            "- If a specific character is explicitly requested by name, assign to that character.",
+            "- Return ONLY JSON with keys: action ('reply' or 'assign'), target (character id or empty), task (short task text), reply (short user-facing message).",
+            "- For assign, reply must clearly say which character is doing the task. Keep reply concise.",
+        ])
+        ctx = f"# Context for Director session ({name})\n\nFresh session. Use team roster provided at runtime."
+        return rules, ctx
+    return (f"# Rules for {key}\n\n- Follow PIXI system rules.", f"# Context for {key}\n\nFresh session.")
+
+
+def _all_known_session_keys() -> list[str]:
+    keys = {"decider", "visual"}
+    try:
+        for p in all_personas():
+            pid = str(p.get("id") or "").strip()
+            if pid:
+                keys.add(f"character:{pid}")
+                keys.add(f"director:{pid}")
+    except Exception:
+        pass
+    try:
+        with db.connect() as conn:
+            rows = conn.execute("select key from settings where key like 'opencode_%session%'").fetchall()
+        for r in rows:
+            k = str(r["key"] or "")
+            if k.startswith("opencode_session_"):
+                pid = k.replace("opencode_session_", "", 1)
+                if pid:
+                    keys.add(f"character:{pid}")
+            elif k.startswith("opencode_director_session_"):
+                pid = k.replace("opencode_director_session_", "", 1)
+                if pid:
+                    keys.add(f"director:{pid}")
+            elif k == "opencode_decider_session_id":
+                keys.add("decider")
+            elif k in ("opencode_visual_session_id", "opencode_visual_session"):
+                keys.add("visual")
+    except Exception:
+        pass
+    return sorted(keys)
+
+
+def sync_persona_session_files(persona_id: str, clear_session: bool = False, stop_running: bool = False) -> dict[str, Any]:
+    # Write/update rules.md and context.md for a character (and its director session).
+    # Optionally clear stored session IDs so the next run starts fresh with new rules.
+    pid = (persona_id or "").strip()
+    if not pid:
+        return {"ok": False, "error": "missing persona_id"}
+    p = persona(pid) or {"id": pid, "name": pid}
+    _write_text_file(_session_rules_path(f"character:{pid}"), _character_rules_md(p))
+    _write_text_file(_session_context_path(f"character:{pid}"), _character_context_md(p))
+    drules, dctx = _system_rules_context(f"director:{pid}")
+    _write_text_file(_session_rules_path(f"director:{pid}"), drules)
+    _write_text_file(_session_context_path(f"director:{pid}"), dctx)
+    cleared = []
+    if stop_running:
+        clear_character_runtime(pid)
+    if clear_session:
+        try:
+            with db.connect() as conn:
+                for k in (f"opencode_session_{pid}", f"opencode_director_session_{pid}"):
+                    db.set_setting(conn, k, "")
+                    cleared.append(k)
+                conn.commit()
+        except Exception:
+            pass
+        _CHAR_SESSIONS.pop(pid, None)
+    return {"ok": True, "persona_id": pid, "cleared": cleared,
+            "rules": str(_session_rules_path(f"character:{pid}")),
+            "context": str(_session_context_path(f"character:{pid}"))}
+
+
+def refresh_opencode_sessions(clear_existing: bool = True) -> dict[str, Any]:
+    # Build rules/context md files for each session and (optionally) reset session IDs to start fresh.
+    created = []
+    for key in _all_known_session_keys():
+        if key.startswith("character:"):
+            pid = key.split(":", 1)[1]
+            p = persona(pid) or {"id": pid, "name": pid}
+            rules = _character_rules_md(p)
+            ctx = _character_context_md(p)
+        else:
+            rules, ctx = _system_rules_context(key)
+        _write_text_file(_session_rules_path(key), rules)
+        _write_text_file(_session_context_path(key), ctx)
+        created.append(key)
+
+    cleared = []
+    if clear_existing:
+        try:
+            _CHAR_SESSIONS.clear()
+        except Exception:
+            pass
+        try:
+            with db.connect() as conn:
+                rows = conn.execute("select key from settings where key like 'opencode_%session%'").fetchall()
+                for r in rows:
+                    k = str(r["key"] or "")
+                    if k:
+                        db.set_setting(conn, k, "")
+                        cleared.append(k)
+                db.set_setting(conn, VISUAL_HTML_KEY, "")
+                conn.commit()
+        except Exception:
+            log.warning("failed clearing opencode session settings", exc_info=True)
+        global _DECIDER_PRIMED
+        _DECIDER_PRIMED = False
+    return {"ok": True, "created": created, "cleared": cleared, "context_dir": str(config.DATA / "session_context")}
+
+def _opencode_db_path() -> Path:
+    candidates = []
+    xdg = os.environ.get("XDG_DATA_HOME", "").strip()
+    if xdg:
+        candidates.append(Path(xdg) / "opencode" / "opencode.db")
+    candidates.extend([
+        Path.home() / ".local" / "share" / "opencode" / "opencode.db",
+        Path.home() / ".config" / "opencode" / "opencode.db",
+    ])
+    for env in ("APPDATA", "LOCALAPPDATA"):
+        base = os.environ.get(env, "").strip()
+        if base:
+            candidates.append(Path(base) / "opencode" / "opencode.db")
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    return candidates[0]
+
+
+def _is_session_dir_error(text: str) -> bool:
+    low = (text or "").lower()
+    return "directory not found" in low or "directorynotfound" in low
+
+
+def _missing_session_dir(text: str) -> str:
+    match = re.search(r"directory\s+not\s+found\s*[:=]\s*([^\r\n\"'}]+)", text or "", re.IGNORECASE)
+    return match.group(1).strip().strip('"\'') if match else ""
+
+
+def _fallback_session_dir(target_dir: str, old_dir: str = "") -> str:
+    """Map a renamed project's stale session directory onto the current checkout."""
+    root = Path(target_dir).expanduser()
+    try:
+        root = root.resolve()
+    except Exception:
+        pass
+    root_s = str(root).replace("\\", "/").rstrip("/")
+    old_s = (old_dir or "").replace("\\", "/").rstrip("/")
+    if old_s and "/AR-Map" in old_s:
+        suffix = old_s.split("/AR-Map", 1)[1].lstrip("/")
+        if suffix:
+            candidate = root / suffix
+            if candidate.is_dir():
+                return str(candidate.resolve()).replace("\\", "/")
+    return root_s
+
+
+def _repair_opencode_session_directory(session_id: str, target_dir: str, old_dir: str = "") -> bool:
+    """Fallback modifier: repoint an OpenCode session to an existing directory."""
+    sid = (session_id or "").strip()
+    if not _is_real_session(sid):
+        return False
+    desired = _fallback_session_dir(target_dir, old_dir)
+    if not desired or not Path(desired).is_dir():
+        return False
+    db_path = _opencode_db_path()
+    if not db_path.exists():
+        return False
+    try:
+        conn = sqlite3.connect(str(db_path), timeout=15)
+        try:
+            changed = 0
+            with conn:
+                for table in ("session", "session_v2"):
+                    try:
+                        cur = conn.execute(
+                            f"update {table} set directory = ? where id = ?",
+                            (desired, sid),
+                        )
+                        changed += cur.rowcount
+                    except sqlite3.Error:
+                        pass
+            return changed > 0
+        finally:
+            conn.close()
+    except Exception as exc:
+        log.warning("could not repair opencode session directory: %s", exc)
+        return False
+
+
+async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool = True, session_id: str = "", continue_last: bool = False, timeout: int | None = None, session_key: str = "", extra_files: list[str] | None = None, direct_fallback: bool = False, prefer_direct: bool = False) -> dict[str, Any]:
     """Run the opencode CLI, transparently falling back through the free model chain.
 
     Sessions are always created by opencode itself (fabricated ids are rejected by the
     free tier), then remembered in the DB so each character keeps its own context.
+
+    Model selection:
+      1. Try last-known-good model first (fast path, no ping).
+      2. Then try cached available models from startup prewarm / 15-min refresh.
+      3. If nothing cached yet, probe chain models one at a time.
+      Walks through models until one works — only gives up when all fail.
     """
+    global _LAST_OK_MODEL
     if session_id and not _is_real_session(session_id):
         session_id = ""
     chain = _model_chain() or [""]
+    fast_model = _LAST_OK_MODEL if _LAST_OK_MODEL in chain else ""
+    cache_key = ",".join(chain)
+    now = time.time()
+    cached_available: list[str] = []
+    if cache_key in _PING_CACHE:
+        cached_at, cached_order = _PING_CACHE[cache_key]
+        if now - cached_at < _PING_CACHE_TTL:
+            cached_available = cached_order
     last: dict[str, Any] = {"ok": False, "error": "opencode produced no usable response."}
 
     async def _attempt(model: str, sid: str) -> tuple[dict[str, Any], str]:
         result = await _run_opencode_attempt(prompt, model=model, cwd=cwd, auto=auto,
                                              session_id=sid, continue_last=continue_last, timeout=timeout,
                                              extra_files=extra_files)
-        # A free-tier/session quota can exhaust this session. Rotate and retry same model once.
         if (not result.get("ok") and session_key
                 and _is_session_limit(str(result.get("error") or result.get("stderr") or ""))):
             _drop_session(session_key)
@@ -186,33 +635,113 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
             sid = str(result["session_id"])
         return result, sid
 
-    max_rounds = 3
-    for round_no in range(max_rounds):
-        if round_no > 0:
-            # loop back to the top of the chain; clear cooldowns so we actually retry from first
-            _MODEL_COOLDOWN.clear()
-            log.warning("opencode model chain exhausted, restarting from top (round %s/%s)", round_no + 1, max_rounds)
-            await asyncio.sleep(2)
-        for model in chain:
-            if model and _model_is_cooling(model):
+    tried: set[str] = set()
+
+    def _ordered(models: list[str], include_fast: bool = True) -> list[str]:
+        pool: list[str] = []
+        if include_fast and fast_model:
+            pool.append(fast_model)
+        pool.extend(m for m in models if m)
+        pool.extend(m for m in cached_available if m)
+        seen: set[str] = set()
+        out: list[str] = []
+        for m in pool:
+            if m and m not in seen:
+                seen.add(m)
+                out.append(m)
+        return out
+
+    async def _direct_groq() -> dict[str, Any] | None:
+        """Last-resort direct Groq API call (no opencode session/tools) for
+        plain text/JSON responses — keeps chat working even if opencode is
+        down or its CLI request overhead exceeds the free-tier TPM limit."""
+        try:
+            text = await grok.complete_text(
+                "You are PIXI's helpful AI assistant running locally on Windows. "
+                "Follow the instructions in the user message exactly and keep answers concise.",
+                prompt,
+                temperature=0.5,
+                max_tokens=1200,
+            )
+            if text:
+                log.info("using direct Groq fallback")
+                return {
+                    "ok": True,
+                    "output": text,
+                    "stderr": "",
+                    "code": 0,
+                    "model": f"groq-direct/{grok.credentials()[1]}",
+                    "session_id": "",
+                    "seconds": 0.0,
+                }
+        except Exception as exc:
+            log.warning("direct groq fallback failed: %s", exc)
+        return None
+
+    async def _try_order(order: list[str], limit: int) -> dict[str, Any] | None:
+        nonlocal session_id, last
+        count = 0
+        for model in order:
+            if model in tried:
                 continue
+            if limit and count >= limit:
+                break
+            tried.add(model)
+            count += 1
             result, session_id = await _attempt(model, session_id)
             if result.get("ok"):
+                _LAST_OK_MODEL = model
+                _note_model_ok(model)
                 return result
             last = result
             detail = str(result.get("error") or result.get("stderr") or "")
-            if not _is_switchable_error(detail):
-                return result
+            if detail and "opencode is not installed" in detail.lower():
+                break
             if model:
                 _mark_model_limited(model)
-                log.warning("opencode model %s unavailable, switching to next free model", model)
-        # if we got here, everything in chain failed with switchable errors or was cooling
-        if chain and all(_model_is_cooling(m) for m in chain if m):
-            _MODEL_COOLDOWN.clear()
+                log.warning("opencode model %s unavailable, switching to next model", model)
+        return None
+
+    # Fast path: direct Groq HTTP API (plain text/JSON only, no tools). ~1-2s vs
+    # ~10-15s through the opencode CLI, and avoids opencode's token overhead.
+    if prefer_direct:
+        direct = await _direct_groq()
+        if direct:
+            return direct
+
+    # First pass: last-known-good / cached available, then the first few chain entries.
+    # Groq models are at the front of the chain, so the common case is one fast attempt.
+    first_pass = _ordered(chain[:5])
+    result = await _try_order(first_pass, limit=5)
+    if result:
+        return result
+
+    # Second pass: try other cached-available models (populated by the background
+    # prewarm / 15-minute refresh). If the cache is empty we trigger a background
+    # refresh and fail fast instead of blocking the request on a full probe.
+    remaining_cached = [m for m in cached_available if m not in tried]
+    if remaining_cached:
+        result = await _try_order(remaining_cached, limit=3)
+        if result:
+            return result
+
+    if direct_fallback:
+        direct = await _direct_groq()
+        if direct:
+            return direct
+
+    # Nothing worked. Make sure the availability cache gets refreshed for next time
+    # (non-blocking), then return the best error we have.
+    if not cached_available:
+        try:
+            asyncio.create_task(_ping_all_models(chain, force=True))
+        except Exception:
+            pass
+    log.warning("no working opencode model found (%d in chain)", len(chain))
     return last
 
 
-async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = None, auto: bool = True, session_id: str = "", continue_last: bool = False, timeout: int | None = None, extra_files: list[str] | None = None) -> dict[str, Any]:
+async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = None, auto: bool = True, session_id: str = "", continue_last: bool = False, timeout: int | None = None, extra_files: list[str] | None = None, _dir_retry: bool = True) -> dict[str, Any]:
     exe = shutil.which("opencode")
     if not exe:
         return {"ok": False, "error": "opencode is not installed or not on PATH."}
@@ -237,16 +766,27 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
             cmd += ["--file", extra]
     started = time.time()
     try:
-        proc = await asyncio.to_thread(
-            subprocess.run,
-            cmd,
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
             cwd=cwd or str(config.ROOT.parent),
-            capture_output=True,
-            timeout=timeout or OPENCODE_TIMEOUT,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        out = proc.stdout.decode("utf-8", errors="replace").strip()
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
+        try:
+            stdout, stderr = await asyncio.wait_for(
+                proc.communicate(), timeout=timeout or MODEL_ATTEMPT_TIMEOUT
+            )
+        except asyncio.TimeoutError:
+            await _kill_process_tree(proc)
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=2)
+            except Exception:
+                pass
+            result = {"ok": False, "error": "opencode timed out.", "model": model, "seconds": round(time.time() - started, 2)}
+            return result
+        out = stdout.decode("utf-8", errors="replace").strip()
+        err = stderr.decode("utf-8", errors="replace").strip()
         text = out
         api_err = ""
         server_sid = ""
@@ -285,8 +825,6 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
         }
         if api_err and not result["ok"]:
             result["error"] = api_err
-    except subprocess.TimeoutExpired:
-        result = {"ok": False, "error": "opencode timed out.", "model": model, "seconds": round(time.time() - started, 2)}
     except Exception as exc:
         result = {"ok": False, "error": str(exc), "model": model, "seconds": round(time.time() - started, 2)}
     finally:
@@ -295,6 +833,22 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
                 os.remove(prompt_file)
             except Exception:
                 pass
+    detail = " ".join(
+        str(x or "") for x in (
+            result.get("error"), result.get("stderr"), result.get("output")
+        )
+    )
+    if (not result.get("ok") and _dir_retry and session_id
+            and _is_real_session(session_id) and _is_session_dir_error(detail)):
+        old_dir = _missing_session_dir(detail)
+        target_dir = cwd or str(config.ROOT.parent)
+        if _repair_opencode_session_directory(session_id, target_dir, old_dir):
+            log.warning("repaired opencode session %s directory -> %s", session_id, target_dir)
+            return await _run_opencode_attempt(
+                prompt, model=model, cwd=cwd, auto=auto,
+                session_id=session_id, continue_last=continue_last,
+                timeout=timeout, extra_files=extra_files, _dir_retry=False,
+            )
     return result
 
 
@@ -340,8 +894,86 @@ def list_tasks(persona_id: str | None = None, active_only: bool = False, limit: 
     return [_task_snapshot(r) for r in recs[:max(1, min(int(limit or 80), 200))]]
 
 
+def current_task_for(persona_id: str) -> dict[str, Any] | None:
+    pid = (persona_id or "").strip()
+    for tid in reversed(_TASK_ORDER):
+        rec = _TASKS.get(tid)
+        if rec and str(rec.get("target_id") or "") == pid and rec.get("status") in ("queued", "running"):
+            return rec
+    return None
+
+
+async def add_task_followup(persona_id: str, text: str, requested_by: str = "User") -> dict[str, Any]:
+    """Append an instruction to a running character task and also queue a same-session follow-up."""
+    pid = (persona_id or "").strip()
+    msg = (text or "").strip()
+    if not pid or not msg:
+        return {"ok": False, "error": "persona_id and text required"}
+    rec = current_task_for(pid)
+    if rec and rec.get("status") == "running":
+        followups = rec.setdefault("followups", [])
+        followups.append({"at": _task_now(), "text": msg, "by": requested_by})
+        rec.setdefault("steps", []).append({"at": _task_now(), "text": f"Follow-up received: {msg[:120]}"})
+        rec["updated_at"] = _task_now()
+        _save_task(rec)
+        await _emit_task(rec, "progress")
+        # Also queue a guaranteed follow-up task that runs after current on same session.
+        target = persona(pid) or {"id": pid, "name": rec.get("target_name") or pid}
+        follow_task = (
+            f"Follow-up instruction from {requested_by} (apply this to the same work/session):\n{msg}\n\n"
+            "If the previous task already covered this, confirm what was done. Otherwise do it now and report back."
+        )
+        queued = await _enqueue_character_task(target, follow_task, requested_by, str(rec.get("origin_id") or "pixi"), str(rec.get("origin_name") or "Pixi"))
+        return {"ok": True, "mode": "followup+queued", "running_task_id": rec.get("id"), "queued": queued}
+    # Not running - just enqueue as normal task.
+    target = persona(pid)
+    if not target:
+        return {"ok": False, "error": "unknown persona"}
+    queued = await _enqueue_character_task(target, msg, requested_by, "pixi", "Pixi")
+    return {"ok": True, "mode": "queued", "queued": queued}
+
+
 def is_character_busy(persona_id: str | None) -> bool:
     return bool(_CHAR_BUSY.get(str(persona_id or "")))
+
+
+def clear_character_runtime(persona_id: str) -> dict[str, Any]:
+    pid = (persona_id or "").strip()
+    if not pid:
+        return {"ok": False, "error": "missing persona_id"}
+    _CHAR_BUSY.pop(pid, None)
+    q = _CHAR_QUEUES.pop(pid, None)
+    drained = 0
+    if q:
+        try:
+            while not q.empty():
+                q.get_nowait()
+                drained += 1
+        except Exception:
+            pass
+    _CHAR_SESSIONS.pop(pid, None)
+    stopped = []
+    for tid in list(_TASK_ORDER):
+        rec = _TASKS.get(tid)
+        if not rec or str(rec.get("target_id") or "") != pid:
+            continue
+        if rec.get("status") in ("running", "queued"):
+            rec["status"] = "failed"
+            rec["message"] = "Stopped (character deleted or session cleared)."
+            rec["error"] = "stopped"
+            rec["finished_at"] = _task_now()
+            rec["updated_at"] = _task_now()
+            rec.setdefault("steps", []).append({"at": _task_now(), "text": "Stopped by user action."})
+            _save_task(rec)
+            stopped.append(tid)
+    try:
+        with db.connect() as conn:
+            for k in (f"opencode_session_{pid}", f"opencode_director_session_{pid}"):
+                db.set_setting(conn, k, "")
+            conn.commit()
+    except Exception:
+        pass
+    return {"ok": True, "persona_id": pid, "stopped_tasks": stopped, "drained": drained}
 
 
 def manager_persona_id() -> str:
@@ -440,21 +1072,23 @@ def _decider_session_id() -> str:
 
 
 async def ensure_decider_session() -> str:
-    """Prime the decider session with rules (boot-time)."""
+    """Prime the decider session with rules (boot-time, fire-and-forget)."""
     global _DECIDER_PRIMED
     sid = _decider_session_id()
     if _DECIDER_PRIMED:
         return sid
-    result = await _run_opencode_prompt(
-        _DECIDER_RULES + "\n\nIf you understand, reply with only: READY",
+    decider_bundle = load_session_bundle("decider")
+    rules_text = ((decider_bundle + "\n\n") if decider_bundle else "") + _DECIDER_RULES
+    # Don't block startup on model responses — the decider session will be
+    # primed properly on first actual use.
+    asyncio.create_task(_run_opencode_prompt(
+        rules_text + "\n\nIf you understand, reply with only: READY",
         cwd=str(config.ROOT.parent),
         session_id=sid,
         session_key=_DECIDER_SESSION_KEY,
         continue_last=False,
         timeout=60,
-    )
-    if result.get("ok"):
-        _DECIDER_PRIMED = True
+    ))
     return _decider_session_id()
 
 
@@ -474,14 +1108,18 @@ async def decide_route(text: str) -> str:
         return "chat"
 
     sid = await ensure_decider_session()
-    prompt = f"{_DECIDER_RULES}\n\nMessage: {msg}\n\nAnswer with one word only:"
+    decider_bundle = load_session_bundle("decider")
+    rules_text = ((decider_bundle + "\n\n") if decider_bundle else "") + _DECIDER_RULES
+    prompt = f"{rules_text}\n\nMessage: {msg}\n\nAnswer with one word only:"
     result = await _run_opencode_prompt(
         prompt,
         cwd=str(config.ROOT.parent),
         session_id=sid,
         session_key=_DECIDER_SESSION_KEY,
         continue_last=False,
-        timeout=45,
+        timeout=25,
+        direct_fallback=True,
+        prefer_direct=True,
     )
     out = ((result.get("output") or "").strip().upper())
     # Be tolerant of extra punctuation/whitespace.
@@ -494,11 +1132,15 @@ async def decide_route(text: str) -> str:
         return kind
 
     # Fallback: if decider failed, ask once inline (no session) with rules included.
+    decider_bundle = load_session_bundle("decider")
+    rules_text = ((decider_bundle + "\n\n") if decider_bundle else "") + _DECIDER_RULES
     inline = await _run_opencode_prompt(
-        _DECIDER_RULES + f"\n\nMessage: {msg}\n\nAnswer:",
+        rules_text + f"\n\nMessage: {msg}\n\nAnswer:",
         cwd=str(config.ROOT.parent),
         continue_last=False,
-        timeout=45,
+        timeout=25,
+        direct_fallback=True,
+        prefer_direct=True,
     )
     out2 = ((inline.get("output") or "").strip().upper())
     token2 = re.findall(r"\b(TASK|CHAT|VISUAL)\b", out2)
@@ -596,8 +1238,10 @@ async def _visual_plan(prompt: str, gallery: list[dict[str, Any]], selected_id: 
     for it in gallery[:40]:
         mark = "  [selected]" if str(it.get("id")) == str(selected_id or "") else ""
         lines.append(f"- id={it.get('id')}{mark} | prompt={str(it.get('prompt') or '')[:180]}")
+    visual_bundle = load_session_bundle("visual")
+    visual_rules_text = ((visual_bundle + "\n\n") if visual_bundle else "") + _VISUAL_RULES + "\n\n"
     plan_prompt = (
-        f"{_VISUAL_RULES}\n\n"
+        visual_rules_text +
         "Decide whether the user's message edits one of the EXISTING visuals or creates a NEW visual.\n"
         "- edit: they clearly refer to an existing/selected visual, or it is a follow-up tweak to it.\n"
         "- new: it is a fresh scene or a different subject.\n\n"
@@ -635,6 +1279,7 @@ async def _visual_plan(prompt: str, gallery: list[dict[str, Any]], selected_id: 
 async def visual_generate(prompt: str, reset: bool = False,
                           gallery: list[dict[str, Any]] | None = None,
                           selected_id: str = "") -> dict[str, Any]:
+    global _LAST_OK_MODEL
     gallery = gallery or []
     if reset:
         reset_visual_session()
@@ -644,39 +1289,59 @@ async def visual_generate(prompt: str, reset: bool = False,
     base_prompt = str((target or {}).get("prompt") or "")
     is_edit = plan.get("action") == "edit" and bool(prev_html)
     chain = _model_chain() or [""]
+    # Fast path: last-known-good model first, then cached available models.
+    fast_model = _LAST_OK_MODEL if _LAST_OK_MODEL in chain else ""
+    cache_key = ",".join(chain)
+    now = time.time()
+    cached_available: list[str] = []
+    if cache_key in _PING_CACHE:
+        cached_at, cached_order = _PING_CACHE[cache_key]
+        if now - cached_at < _PING_CACHE_TTL:
+            cached_available = cached_order
+    ordered_chain: list[str] = []
+    if fast_model:
+        ordered_chain.append(fast_model)
+    ordered_chain.extend(m for m in cached_available if m not in ordered_chain)
+    ordered_chain.extend(m for m in chain if m and m not in ordered_chain)
     last: dict[str, Any] = {"ok": False, "html": "", "session_id": "visual", "error": "No HTML returned"}
     first = True
-    for model in chain:
-        if model and _model_is_cooling(model):
-            continue
-        result = await _visual_attempt(prompt, model=model, base_html=prev_html,
-                                       is_edit=is_edit, base_prompt=base_prompt, reset=reset and first)
-        first = False
-        if result.get("ok"):
-            result.update({"mode": plan.get("action", "new"), "target_id": plan.get("target_id", "")})
-            return result
-        last = result
-        detail = str(result.get("error") or "")
-        if not _is_switchable_error(detail):
-            return result
-        if model:
-            _mark_model_limited(model)
-            log.warning("visual model %s unavailable, switching to next free model", model)
-    if all(_model_is_cooling(m) for m in (chain or [""])) and chain:
-        _MODEL_COOLDOWN.clear()
-        for model in chain:
+    tried: set[str] = set()
+
+    async def _try_visual(models: list[str], limit: int) -> dict[str, Any] | None:
+        nonlocal first, last
+        count = 0
+        for model in models:
+            if model in tried:
+                continue
+            if limit and count >= limit:
+                break
+            tried.add(model)
+            count += 1
             result = await _visual_attempt(prompt, model=model, base_html=prev_html,
                                            is_edit=is_edit, base_prompt=base_prompt, reset=reset and first)
             first = False
             if result.get("ok"):
+                _LAST_OK_MODEL = model
+                _note_model_ok(model)
                 result.update({"mode": plan.get("action", "new"), "target_id": plan.get("target_id", "")})
                 return result
             last = result
             detail = str(result.get("error") or "")
-            if not _is_switchable_error(detail):
+            if detail and "opencode is not installed" in detail.lower():
                 return result
             if model:
                 _mark_model_limited(model)
+                log.warning("visual model %s unavailable, switching to next model", model)
+        return None
+
+    res = await _try_visual(ordered_chain, limit=4)
+    if res:
+        return res
+    # Refresh availability in the background for next time without blocking.
+    try:
+        asyncio.create_task(_ping_all_models(chain, force=True))
+    except Exception:
+        pass
     return last
 
 
@@ -695,9 +1360,11 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     except Exception:
         pass
 
+    visual_bundle = load_session_bundle("visual")
+    visual_rules_text = ((visual_bundle + "\n\n") if visual_bundle else "") + _VISUAL_RULES + "\n\n"
     if is_edit and base_html:
         full_prompt = (
-            f"{_VISUAL_RULES}\n\n"
+            visual_rules_text +
             "Return ONLY the complete updated HTML document. No markdown. No explanation. No tool use.\n"
             f"The existing visual was originally requested as: {base_prompt or '(unknown)'}\n"
             f"Requested change: {prompt}\n\n"
@@ -705,7 +1372,7 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
         )
     else:
         full_prompt = (
-            f"{_VISUAL_RULES}\n\n"
+            visual_rules_text +
             f"Write Three.js code to make \"{prompt}\" in 3D graphics, game-like quality.\n"
             "Return ONLY a complete self-contained HTML document starting with <!DOCTYPE html>. "
             "Use Three.js from CDN. Inline CSS/JS. No markdown. No explanation. No tool use."
@@ -737,10 +1404,11 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
         except asyncio.TimeoutError:
-            try: proc.kill()
-            except Exception: pass
-            try: await proc.communicate()
-            except Exception: pass
+            await _kill_process_tree(proc)
+            try:
+                await asyncio.wait_for(proc.communicate(), timeout=2)
+            except Exception:
+                pass
             return {"ok": False, "error": "opencode timed out."}
         text = (stdout or b"").decode("utf-8", errors="replace").strip()
         err = (stderr or b"").decode("utf-8", errors="replace").strip()
@@ -780,8 +1448,7 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
                     stable = 0
                 last_size = size
                 if stable >= 2:  # stable for ~4s and looks complete
-                    try: proc.kill()
-                    except Exception: pass
+                    await _kill_process_tree(proc)
                     try: await asyncio.wait_for(proc.communicate(), timeout=5)
                     except Exception: pass
                     if prompt_file:
@@ -799,9 +1466,8 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
         except asyncio.TimeoutError:
             pass
         if time.time() - started > 280:
-            try: proc.kill()
-            except Exception: pass
-            try: await proc.communicate()
+            await _kill_process_tree(proc)
+            try: await asyncio.wait_for(proc.communicate(), timeout=5)
             except Exception: pass
             break
 
@@ -809,13 +1475,10 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     stdout = stderr = b""
     try:
         if proc.returncode is None:
-            proc.kill()
+            await _kill_process_tree(proc)
         stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
     except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
+        await _kill_process_tree(proc)
         try:
             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5)
         except Exception:
@@ -870,17 +1533,111 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     return {"ok": False, "html": "", "session_id": "visual", "error": (err or "No HTML returned")[:800]}
 
 
+_PC_CONTROL_PATTERNS = [
+    r"\bfreefall\b",
+    r"\b(control|operate|take over|drive)\b.{0,30}\b(pc|computer|desktop|screen|mouse|keyboard|cursor)\b",
+    r"\b(click|double[- ]?click|right[- ]?click|scroll|drag|hover)\b",
+    r"\bmove (the )?(mouse|cursor|pointer)\b",
+    r"\b(type|enter|write)\b.{0,40}\b(into|in|on)\b.{0,30}\b(notepad|app|window|field|box|browser|screen|pc|computer|whatsapp)\b",
+    r"\b(press|hit)\b.{0,30}\b(win|windows|super|ctrl|alt|shift|enter|return|tab|esc|escape|key|shortcut|hotkey)\b",
+    r"\b(open|launch|start)\b.{0,40}\b(app|application|program|notepad|calculator|paint|browser|chrome|edge|firefox|explorer|folder|settings|whatsapp|telegram|vscode|vs code|spotify)\b",
+    r"\b(whatsapp|browser|website|web page|webpage|address bar|new tab)\b",
+    r"\b(on|from|using|through) (my|the) (pc|computer|screen|desktop)\b",
+    r"^(please )?(open|launch|start)\b",
+    r"\b(what'?s|what is) on (my|the) screen\b|\blook at (my|the) screen\b|\bsee (my|the) screen\b",
+]
+
+
+def _looks_like_pc_control(text: str) -> bool:
+    """True when a task asks for whole-PC GUI control (Freefall's job)."""
+    low = (text or "").strip().lower()
+    if not low:
+        return False
+    # Coding / file / terminal jobs stay with opencode.
+    if re.search(r"\b(code|coding|script|repository|repo|refactor|bug|compile|unit test|git|powershell|terminal|file content|read file|write file)\b", low):
+        # An explicit Freefall request still uses Freefall.
+        if "freefall" not in low:
+            return False
+    return any(re.search(p, low) for p in _PC_CONTROL_PATTERNS)
+
+
+async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
+    """Run a task through Freefall live control, streaming steps into rec."""
+    provider = (config.FREEFALL_PROVIDER or "openrouter:google/gemini-3.1-flash-lite").strip()
+    rec["engine"] = "freefall"
+    rec["model"] = provider
+    _task_step(rec, f"{name} is taking control of the PC through Freefall...", "running")
+
+    async def on_update(ev: dict[str, Any]) -> None:
+        kind = str(ev.get("kind") or "")
+        text = str(ev.get("text") or "").strip()
+        if kind == "step" and text:
+            _task_step(rec, f"{name}: {text}", "running")
+            await _emit_task(rec, "progress")
+        elif kind == "say" and text:
+            rec["message"] = f"{name}: {text[:240]}"
+            rec["updated_at"] = _task_now()
+            _save_task(rec)
+            await _emit_task(rec, "progress")
+
+    res = await freefall.run_task(
+        task,
+        task_id=str(rec.get("id") or ""),
+        provider=provider,
+        on_update=on_update,
+    )
+    ok = bool(res.get("ok"))
+    result = str(res.get("result") or "").strip()
+    error = str(res.get("error") or "").strip()
+    steps = [str(s) for s in (res.get("steps") or []) if str(s).strip()]
+    if ok:
+        reply = result or "Done - I completed the task on the PC through Freefall."
+        if steps:
+            shown = steps[-14:]
+            reply += "\n\nActions:\n" + "\n".join(f"- {s}" for s in shown)
+    else:
+        detail = error or result or "unknown error"
+        reply = f"I couldn't finish the task on the PC with Freefall: {detail[:500]}"
+    return {
+        "ok": ok,
+        "reply": reply,
+        "model": provider,
+        "error": "" if ok else (error or result or "Freefall failed.")[:500],
+        "result": result,
+        "steps": steps,
+    }
+
+
 async def _task_heartbeat(rec: dict[str, Any]) -> None:
     """While a worker is busy, keep its live progress and the UI fresh."""
+    if rec.get("engine") == "freefall":
+        return
+    notes = [
+        "Checking progress and continuing...",
+        "Still on it - working through the next step...",
+        "Making progress - this is taking a bit, but it's moving.",
+        "Still working - handling the next part...",
+        "Continuing - wrapping up the current step...",
+    ]
     try:
+        tick = 0
         while rec.get("status") == "running":
             await asyncio.sleep(7)
             if rec.get("status") != "running":
                 return
+            tick += 1
             started = float(rec.get("started_at") or _task_now())
             elapsed = max(0, int(time.time() - started))
             rec["message"] = f"Still working... {elapsed}s elapsed."
             rec["updated_at"] = _task_now()
+            # Add a rotating progress bullet every ~21s so the UI feels alive.
+            if tick % 3 == 0:
+                note = notes[(tick // 3 - 1) % len(notes)]
+                steps = rec.setdefault("steps", [])
+                if not steps or steps[-1].get("text") != note:
+                    steps.append({"at": _task_now(), "text": note})
+                    if len(steps) > 12:
+                        del steps[:-12]
             _save_task(rec)
             await _emit_task(rec, "progress")
     except asyncio.CancelledError:
@@ -897,14 +1654,19 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     target = persona(pid)
     if not target:
         target = {"id": pid, "name": name}
+    if _looks_like_pc_control(task) and freefall.available():
+        await _run_character_task_freefall(rec, task, name, requested_by)
+        return
     sid = _opencode_session_id(pid)
     ctx = _maybe_context(task)
+    bundle = load_session_bundle(f"character:{pid}")
     prompt = (
         f"You are {name}, a character in PIXI on the user's Windows PC.\n"
         f"Role: {target.get('role','')}\n"
         f"Persona: {target.get('system_prompt','')}\n"
         f"Skillset: {target.get('skillset','')}\n\n"
-        f"You were assigned this task by {requested_by}, the manager character in PIXI. "
+        + (f"Session rules/context (from saved session files):\n{bundle}\n\n" if bundle else "")
+        + f"You were assigned this task by {requested_by}, the manager character in PIXI. "
         "Complete the task now. If it requires PC actions, use available tools/commands and do it. "
         "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code. "
         "When you are finished, report back in your own voice and persona: briefly describe the progress (what you checked/did step by step) "
@@ -918,20 +1680,73 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     rec["started_at"] = _task_now()
     _task_step(rec, f"{name} is working on it now.", "running")
     heartbeat = asyncio.create_task(_task_heartbeat(rec))
+    def _is_timeout(res: dict[str, Any]) -> bool:
+        detail = str(res.get("error") or res.get("stderr") or "").lower()
+        return "timed out" in detail or "timeout" in detail
+
     ok = False
     try:
         await _emit_task(rec, "started")
-        result = await _run_opencode_prompt(prompt, cwd=str(config.ROOT.parent), session_id=sid,
-                                             session_key=f"opencode_session_{pid}", continue_last=False)
-        if result.get("ok") and (result.get("output") or "").strip():
-            reply = (result.get("output") or "").strip()
-            ok = True
+        max_attempts = 4  # initial + 3 automatic continuations for long tasks
+        result: dict[str, Any] = {"ok": False, "error": "no attempt"}
+        for attempt in range(1, max_attempts + 1):
+            if attempt > 1:
+                # Silent auto-continue: reuse the same session so the model keeps context.
+                sid = _opencode_session_id(pid)
+                rec["model"] = str(result.get("model") or rec.get("model") or "")
+                _task_step(rec, "Session timed out - resuming automatically from where it left off...", "running")
+                await _emit_task(rec, "progress")
+                followups = rec.get("followups") or []
+                followup_txt = ""
+                if followups:
+                    lines = [f"- {str(f.get('text') or '').strip()}" for f in followups if str(f.get('text') or '').strip()]
+                    if lines:
+                        followup_txt = "\n\nAdditional follow-up instructions from the user/manager (include these while continuing):\n" + "\n".join(lines)
+                prompt_to_use = (
+                    f"You were assigned this task by {requested_by}:\n{task}\n\n"
+                    "Your previous run was interrupted by a timeout before you finished. "
+                    "Continue from where you left off. Do NOT repeat work that is already done. "
+                    "Pick up the next unfinished step, finish the task, then report back in your own voice with: "
+                    "what you did (step by step) and the concrete result."
+                    + followup_txt
+                )
+            else:
+                prompt_to_use = prompt
+
+            result = await _run_opencode_prompt(
+                prompt_to_use,
+                cwd=str(config.ROOT.parent),
+                session_id=sid,
+                session_key=f"opencode_session_{pid}",
+                continue_last=False,
+            )
+            # Refresh session id if the run created/rotated one.
+            sid = _opencode_session_id(pid) or sid
+
+            if result.get("ok") and (result.get("output") or "").strip():
+                reply = (result.get("output") or "").strip()
+                ok = True
+                rec["reply"] = reply
+                rec["model"] = str(result.get("model") or "")
+                rec["status"] = "done"
+                break
+
+            detail = str(result.get("stderr") or result.get("error") or "unknown error")
+            rec["model"] = str(result.get("model") or rec.get("model") or "")
+            # Auto-continue only on timeouts (long-running tasks). Other errors fail normally.
+            if _is_timeout(result) and attempt < max_attempts:
+                log.warning("Character task %s timed out (attempt %s/%s); auto-continuing", rec.get("id"), attempt, max_attempts)
+                continue
+
+            reply = f"I couldn't finish the task: {detail[:500]}"
+            rec["reply"] = reply
+            rec["status"] = "failed"
+            break
         else:
-            detail = (result.get("stderr") or result.get("error") or "unknown error")
-            reply = f"I couldn't finish the task: {str(detail)[:500]}"
-        rec["reply"] = reply
-        rec["model"] = str(result.get("model") or "")
-        rec["status"] = "done" if ok else "failed"
+            # Loop exhausted without break (shouldn't happen, but be safe).
+            detail = str(result.get("stderr") or result.get("error") or "timed out")
+            rec["reply"] = f"I couldn't finish the task: {detail[:500]}"
+            rec["status"] = "failed"
     except asyncio.CancelledError:
         rec["status"] = "failed"
         rec["reply"] = rec.get("reply") or f"{name} stopped before finishing the task."
@@ -961,6 +1776,59 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
                                              "status": rec.get("status"), "ok": ok})
         await _emit_task(rec, "done")
         # Move on to the next queued task for this character without a gap.
+        q = _CHAR_QUEUES.get(pid)
+        if q and not q.empty():
+            nxt = q.get_nowait()
+            _CHAR_BUSY[pid] = True
+            asyncio.create_task(_run_character_task(nxt))
+        else:
+            _CHAR_BUSY[pid] = False
+
+
+async def _run_character_task_freefall(rec: dict[str, Any], task: str, name: str,
+                                       requested_by: str) -> None:
+    """Character task driven by Freefall whole-PC control instead of opencode."""
+    pid = str(rec.get("target_id") or "pixi")
+    rec["status"] = "running"
+    rec["started_at"] = _task_now()
+    rec["engine"] = "freefall"
+    ok = False
+    try:
+        await _emit_task(rec, "started")
+        res = await _run_freefall_control(rec, task, name)
+        ok = bool(res.get("ok"))
+        rec["reply"] = res.get("reply") or ""
+        rec["model"] = res.get("model") or rec.get("model") or ""
+        rec["error"] = res.get("error") or ""
+        rec["status"] = "done" if ok else "failed"
+    except asyncio.CancelledError:
+        rec["status"] = "failed"
+        rec["reply"] = rec.get("reply") or f"{name} stopped before finishing the task."
+        rec["error"] = "cancelled"
+        raise
+    except Exception as exc:
+        rec["status"] = "failed"
+        rec["error"] = str(exc)[:400]
+        rec["reply"] = f"{name} hit an error while controlling the PC: {str(exc)[:400]}"
+    finally:
+        try:
+            if freefall.is_active():
+                await freefall.stop()
+        except Exception:
+            pass
+        rec["finished_at"] = _task_now()
+        final_msg = "Task complete." if ok else "Task failed. Reporting what happened."
+        _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
+        _save_task(rec)
+        reply = str(rec.get("reply") or "").strip()
+        if reply:
+            try:
+                await _add("assistant", reply, pid)
+            except Exception:
+                log.warning("failed to store character task reply", exc_info=True)
+        db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
+                                             "status": rec.get("status"), "ok": ok, "engine": "freefall"})
+        await _emit_task(rec, "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
             nxt = q.get_nowait()
@@ -1018,8 +1886,11 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
         pid = str(p.get("id"))
         roster_lines.append(f"- id={pid} name={p.get('name')} role={p.get('role')} busy={bool(_CHAR_BUSY.get(pid))} skillset={p.get('skillset','')}")
     roster_txt = "\n".join(roster_lines)
+    dir_key = f"opencode_director_session_{main.get('id') or 'pixi'}"
+    dir_bundle = load_session_bundle(f"director:{main.get('id') or 'pixi'}")
     prompt = (
-        f"You are {main.get('name','Pixi')}, the manager character in PIXI. "
+        (f"Session rules/context (from saved session files):\n{dir_bundle}\n\n" if dir_bundle else "")
+        + f"You are {main.get('name','Pixi')}, the manager character in PIXI. "
         "You direct/assign action tasks to the most suitable free character on your team. "
         "You do NOT do delegated action tasks yourself. "
         "If the user is just chatting/asking a normal question, reply yourself briefly. "
@@ -1032,11 +1903,10 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
         "JSON:"
     )
     # director uses its own stable session
-    dir_key = f"opencode_director_session_{main.get('id') or 'pixi'}"
     sid = (db.get_setting(dir_key, "") or "").strip()
     if not _is_real_session(sid):
         sid = ""
-    result = await _run_opencode_prompt(prompt, cwd=str(config.ROOT.parent), session_id=sid, session_key=dir_key, continue_last=False, timeout=60)
+    result = await _run_opencode_prompt(prompt, cwd=str(config.ROOT.parent), session_id=sid, session_key=dir_key, continue_last=False, timeout=25, direct_fallback=True, prefer_direct=True)
     out = (result.get("output") or "").strip()
     # try parse JSON
     try:
@@ -1064,6 +1934,17 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     name = str(main.get("name") or pid)
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
     ctx = _maybe_context(text)
+    try:
+        hist = memory.history(pid, limit=6)
+        hist_lines = []
+        for t in hist:
+            role = "User" if str(t.get("role")) == "user" else name
+            body = " ".join(str(t.get("text") or "").split())
+            if body:
+                hist_lines.append(f"{role}: {body[:300]}")
+        history_txt = ("Recent conversation:\n" + "\n".join(hist_lines[-6:]) + "\n\n") if hist_lines else ""
+    except Exception:
+        history_txt = ""
     if manager_chat:
         prompt = (
             f"You are {name}, the manager character in PIXI on the user's Windows PC.\n"
@@ -1072,7 +1953,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
             f"Skillset: {main.get('skillset','')}\n\n"
             "Reply to the user naturally and concisely in your own voice and persona. "
             "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
-            f"User message: {text}\n[Context: {ctx}]"
+            f"{history_txt}User message: {text}\n[Context: {ctx}]"
         )
     else:
         prompt = (
@@ -1084,24 +1965,77 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
             "If they ask you to do something, do it yourself with available tools/commands and report back. "
             "Do not delegate to other characters. "
             "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
-            f"User message: {text}\n[Context: {ctx}]"
+            f"{history_txt}User message: {text}\n[Context: {ctx}]"
         )
-    result = await _run_opencode_prompt(
-        prompt,
-        cwd=str(config.ROOT.parent),
-        session_id=_opencode_session_id(pid),
-        session_key=f"opencode_session_{pid}",
-        continue_last=False,
-    )
+
+    # Show progress in GUI like assigned tasks (instead of only chat loading dots).
+    now_ts = _task_now()
+    rec: dict[str, Any] = {
+        "id": uuid.uuid4().hex[:10],
+        "target_id": pid, "target_name": name,
+        "origin_id": "user", "origin_name": "You",
+        "requested_by": "User",
+        "task": (text or "").strip()[:300],
+        "status": "running", "message": f"{name} is thinking...",
+        "steps": [{"at": now_ts, "text": "Received your message directly."},
+                  {"at": now_ts, "text": f"{name} is working on a reply..."}],
+        "created_at": now_ts, "started_at": now_ts, "finished_at": 0, "updated_at": now_ts,
+        "reply": "", "error": "", "model": model_used, "source": "chat",
+    }
+    _save_task(rec)
+    await _emit_task(rec, "started")
+    use_pc_control = _looks_like_pc_control(text) and freefall.available()
+    heartbeat = None if use_pc_control else asyncio.create_task(_task_heartbeat(rec))
     error = ""
-    if result.get("ok") and (result.get("output") or "").strip():
-        reply = (result.get("output") or "").strip()
-        model_used = str(result.get("model") or model_used)
-    else:
-        detail = str(result.get("stderr") or result.get("error") or "unknown error")
-        reply = f"I hit an OpenCode error: {detail[:500]}"
-        error = detail[:500]
+    try:
+        if use_pc_control:
+            res = await _run_freefall_control(rec, text, name)
+            reply = res.get("reply") or ""
+            model_used = res.get("model") or model_used
+            error = res.get("error") or ""
+        else:
+            result = await _run_opencode_prompt(
+                prompt,
+                cwd=str(config.ROOT.parent),
+                session_id=_opencode_session_id(pid),
+                session_key=f"opencode_session_{pid}",
+                continue_last=False,
+                direct_fallback=True,
+                prefer_direct=True,
+            )
+            if result.get("ok") and (result.get("output") or "").strip():
+                reply = (result.get("output") or "").strip()
+                model_used = str(result.get("model") or model_used)
+            else:
+                detail = str(result.get("stderr") or result.get("error") or "unknown error")
+                reply = f"I hit an OpenCode error: {detail[:500]}"
+                error = detail[:500]
+    except Exception as exc:
+        reply = f"I hit an OpenCode error: {str(exc)[:500]}"
+        error = str(exc)[:500]
+        result = {"ok": False, "error": error}
+    finally:
+        if heartbeat is not None:
+            heartbeat.cancel()
+            try:
+                await heartbeat
+            except Exception:
+                pass
+        if use_pc_control and freefall.is_active():
+            try:
+                await freefall.stop()
+            except Exception:
+                pass
+
     await _add("assistant", reply, pid)
+    rec["reply"] = reply
+    rec["model"] = model_used
+    rec["error"] = error
+    rec["status"] = "done" if not error else "failed"
+    rec["finished_at"] = _task_now()
+    rec["updated_at"] = _task_now()
+    _task_step(rec, "Reply ready." if not error else "Reply failed.", rec["status"])
+    await _emit_task(rec, "done")
     return {"reply": reply, "persona": main, "persona_id": pid, "tools": [], "model": model_used, "error": error}
 
 

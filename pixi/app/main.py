@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, whatsapp_worker
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -260,10 +260,17 @@ async def _startup() -> None:
         voice.import_packages()
     except Exception:
         pass
-    # Prime the tertiary decider OpenCode session with routing rules (background).
+    # Prewarm model availability in the background and refresh every 15 minutes.
+    # (Do NOT prime an extra opencode session at boot: it burns Groq's TPM budget
+    # and competes with the user's first request.)
     try:
         import asyncio as _asyncio
-        _asyncio.create_task(agent.ensure_decider_session())
+        _asyncio.create_task(agent._prewarm_models())
+        _asyncio.create_task(agent._model_refresh_loop())
+    except Exception:
+        pass
+    try:
+        _ensure_visual_worker()
     except Exception:
         pass
     try:
@@ -280,6 +287,168 @@ async def _startup() -> None:
         _asyncio.create_task(_monitor_loop())
     except Exception:
         pass
+    # Native control overlay (hidden until Freefall takes control of the PC).
+    try:
+        freefall.ensure_overlay(force=True)
+    except Exception:
+        pass
+    # WhatsApp background worker: monitors the "PIXI" group only, treats the
+    # user's messages there as PIXI inputs, never treats PIXI's own messages as input.
+    try:
+        asyncio.create_task(whatsapp_worker.start())
+    except Exception:
+        pass
+
+
+@app.on_event("shutdown")
+async def _shutdown() -> None:
+    try:
+        await freefall.stop_all()
+    except Exception:
+        pass
+    try:
+        await whatsapp_worker.stop()
+    except Exception:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+# Freefall whole-PC control
+# --------------------------------------------------------------------------- #
+class ControlIn(BaseModel):
+    task: str = ""
+    max_turns: int | None = None
+
+
+@app.get("/api/control/state")
+def control_state() -> dict[str, Any]:
+    """State polled by the desktop overlay and the UI (no auth: localhost only)."""
+    return {"ok": True, **freefall.get_state(), "available": freefall.available()}
+
+
+@app.post("/api/control/start")
+async def control_start(body: ControlIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    task = (body.task or "").strip()
+    if not task:
+        raise HTTPException(400, "No task text.")
+    if freefall.is_active():
+        raise HTTPException(409, "Freefall is already controlling the PC.")
+    if not freefall.available():
+        raise HTTPException(503, "Freefall runtime or OpenRouter key is unavailable.")
+    asyncio.create_task(freefall.run_task(task, max_turns=body.max_turns))
+    await asyncio.sleep(0)
+    return {"ok": True, **freefall.get_state()}
+
+
+@app.post("/api/control/stop")
+async def control_stop(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    await freefall.stop()
+    return {"ok": True, **freefall.get_state()}
+
+
+@app.get("/api/whatsapp/status")
+def whatsapp_status() -> dict[str, Any]:
+    """Status of the WhatsApp 'PIXI' group background worker."""
+    return whatsapp_worker.status()
+
+
+# --------------------------------------------------------------------------- #
+# User profile / character perceptions / relationships / user memories
+# --------------------------------------------------------------------------- #
+class UserProfileIn(BaseModel):
+    name: str = ""
+    preferred_address: str = ""
+    pronouns: str = ""
+    location: str = ""
+    language: str = "auto"
+
+
+@app.get("/api/user/profile")
+def user_profile_get(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "profile": db.get_user_profile()}
+
+
+@app.post("/api/user/profile")
+def user_profile_set(body: UserProfileIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    db.set_user_profile(
+        body.name, body.preferred_address, body.pronouns,
+        body.location, body.language,
+    )
+    return {"ok": True, "profile": db.get_user_profile()}
+
+
+class PerceptionIn(BaseModel):
+    persona_id: str
+    perception: str = ""
+    tone: str = ""
+
+
+@app.get("/api/user/perceptions")
+def user_perceptions_get(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "perceptions": db.get_character_perceptions()}
+
+
+@app.post("/api/user/perceptions")
+def user_perceptions_set(body: PerceptionIn,
+                         token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    db.set_character_perception(body.persona_id, body.perception, body.tone)
+    return {"ok": True}
+
+
+class RelationshipIn(BaseModel):
+    persona_id: str
+    relationship: str = ""
+    closeness: float | None = None
+    trust_level: float | None = None
+    interaction_count: int | None = None
+
+
+@app.get("/api/user/relationships")
+def user_relationships_get(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "relationships": db.get_relationships()}
+
+
+@app.post("/api/user/relationships")
+def user_relationships_set(body: RelationshipIn,
+                           token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    db.set_relationship(
+        body.persona_id, body.relationship, body.closeness,
+        body.trust_level, body.interaction_count,
+    )
+    return {"ok": True}
+
+
+class UserMemoryIn(BaseModel):
+    text: str
+    kind: str = "fact"
+    importance: float = 0.6
+    source: str = "chat"
+    tags: list[str] | None = None
+
+
+@app.get("/api/user/memories")
+def user_memories_get(limit: int = 50,
+                      token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "memories": db.recall_user(limit=limit)}
+
+
+@app.post("/api/user/memories")
+def user_memories_add(body: UserMemoryIn,
+                      token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = db.remember_user(
+        body.text, body.kind, body.importance, body.source, body.tags,
+    )
+    return {"ok": bool(res), "memory": res}
 
 
 # --------------------------------------------------------------------------- #
@@ -1258,12 +1427,13 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
     with db.connect() as conn:
         conn.execute(
             """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,monitor_enabled,monitor_interval_min,monitor_prompt,monitor_last_run,is_active,created_at,updated_at)
-               values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,?,?)""",
+               values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (pid, name, role, tagline, body.system_prompt,
              body.voice, body.voice_id, (body.gender or "").strip().lower(), body.language,
              (body.avatar or (name or "A")[:1]).upper(),
-             body.avatar_img, body.color, body.skillset, monitor_enabled, monitor_interval, monitor_prompt, ts, ts),
+             body.avatar_img, body.color, body.skillset, monitor_enabled, monitor_interval, monitor_prompt, 0, 0, ts, ts),
         )
+    agent.sync_persona_session_files(pid, clear_session=False, stop_running=False)
     return get_persona(pid)
 
 
@@ -1289,18 +1459,21 @@ def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", ali
              body.language, (body.avatar or (name or "A")[:1]).upper(), body.avatar_img, body.color, body.skillset,
              monitor_enabled, monitor_interval, monitor_prompt, db.now(), persona_id),
         )
+    # Update rules/context files and reset stored session IDs so next run uses fresh session + new rules.
+    agent.sync_persona_session_files(persona_id, clear_session=True, stop_running=False)
     return get_persona(persona_id)
 
 
 @app.delete("/api/personas/{persona_id}")
 def delete_persona(persona_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
+    runtime = agent.clear_character_runtime(persona_id)
     with db.connect() as conn:
         conn.execute("delete from personas where id=? and is_active=0", (persona_id,))
         if (db.get_setting("manager_persona_id", "") or "") == persona_id:
             db.set_setting(conn, "manager_persona_id", "")
         conn.commit()
-    return {"ok": True}
+    return {"ok": True, "runtime": runtime}
 
 
 @app.post("/api/personas/{persona_id}/activate")
@@ -1333,6 +1506,18 @@ def get_tasks(persona_id: str | None = None, active_only: bool = False, limit: i
     return {"ok": True, "tasks": agent.list_tasks(persona_id, active_only, limit),
             "busy": {pid: agent.is_character_busy(pid) for pid in
                      [str(p.get("id")) for p in agent.all_personas()]}}
+
+
+class FollowupIn(BaseModel):
+    persona_id: str
+    text: str
+    requested_by: str = "User"
+
+
+@app.post("/api/tasks/followup")
+async def task_followup(body: FollowupIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return await agent.add_task_followup(body.persona_id, body.text, body.requested_by or "User")
 
 
 # --------------------------------------------------------------------------- #
@@ -1369,8 +1554,13 @@ async def chat(body: ChatIn, token: str = Header("", alias="X-Pixi-Token")) -> d
     text_mood = mood.analyze_text(body.text)
     voice_mood = body.voice_mood or mood.get_last_voice()
     current = mood.fuse(text_mood, voice_mood)
-    result = await agent.respond(body.text.strip(), body.persona_id, body.lang,
-                                 body.allow_tools, current)
+    try:
+        result = await agent.respond(body.text.strip(), body.persona_id, body.lang,
+                                     body.allow_tools, current)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        return {"ok": False, "error": str(e), "mood": current}
     mood.set_last(current)
     return {"ok": True, "mood": current, **result}
 
@@ -1723,10 +1913,15 @@ def delete_memory(mem_id: int, token: str = Header("", alias="X-Pixi-Token")) ->
 async def chunk_memory(
     persona_id: str | None = None,
     keep_last: int = 40,
+    refresh_sessions: bool = True,
     token: str = Header("", alias="X-Pixi-Token"),
 ) -> dict[str, Any]:
     gated(token)
-    return await memory.chunk(persona_id, keep_last)
+    result = await memory.chunk(persona_id, keep_last)
+    if refresh_sessions:
+        # Build context/rules .md files from previous sessions, then start fresh opencode sessions.
+        result["sessions"] = agent.refresh_opencode_sessions(clear_existing=True)
+    return result
 
 
 @app.get("/api/tools/runs")
