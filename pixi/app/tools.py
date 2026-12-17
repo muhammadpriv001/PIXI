@@ -112,6 +112,23 @@ def cleanup_screenshots() -> int:
     return removed
 
 
+def cleanup_stray_txt_files() -> int:
+    """Remove stray .txt files that opencode CLI or other subprocesses leave
+    in the project root (pixi_prompt_*.txt, pong.txt, etc.).  PIXI itself no
+    longer creates temp prompt files, but opencode may still drop them."""
+    removed = 0
+    root = Path(".").resolve()
+    for pattern in ("pixi_prompt_*.txt", "pong.txt", "pong_response.txt"):
+        for path in root.glob(pattern):
+            try:
+                if path.is_file():
+                    path.unlink()
+                    removed += 1
+            except Exception:
+                pass
+    return removed
+
+
 async def request_approval(tool: str, args: dict[str, Any], reason: str,
                            timeout: int = 180) -> tuple[bool, str]:
     aid = db.uid()

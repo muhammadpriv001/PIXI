@@ -839,6 +839,8 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
                 session_id=session_id, continue_last=continue_last,
                 timeout=timeout, extra_files=extra_files, _dir_retry=False,
             )
+    # Clean up any stray .txt files opencode may have dropped in the root.
+    tools.cleanup_stray_txt_files()
     return result
 
 
@@ -1374,25 +1376,19 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     cmd = [exe, "run", "--format", "json", "--auto"]
     if model:
         cmd += ["--model", model]
-    # Windows: pass prompts via attached file to avoid .cmd arg/newline mangling and command-line limits.
-    prompt_file = None
-    import tempfile
-    fd, prompt_file = tempfile.mkstemp(prefix="pixi_visual_", suffix=".txt")
-    os.write(fd, full_prompt.encode("utf-8", errors="replace"))
-    os.close(fd)
-    cmd += ["--file", prompt_file, "Follow the attached prompt file exactly. Return only the requested output."]
-
+    # Pass the prompt via stdin so no temp prompt files are ever written to disk.
     started = time.time()
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=str(vis_cwd),
+        stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
 
     async def _read_output() -> dict[str, Any]:
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
+            stdout, stderr = await asyncio.wait_for(proc.communicate(input=full_prompt.encode("utf-8", errors="replace")), timeout=300)
         except asyncio.TimeoutError:
             await _kill_process_tree(proc)
             try:
@@ -1441,9 +1437,6 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
                     await _kill_process_tree(proc)
                     try: await asyncio.wait_for(proc.communicate(), timeout=5)
                     except Exception: pass
-                    if prompt_file:
-                        try: os.remove(prompt_file)
-                        except Exception: pass
                     html = _extract_html(txt)
                     _set_visual_html(html)
                     return {"ok": True, "html": html, "session_id": "visual", "error": ""}
@@ -1511,9 +1504,8 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
         except Exception:
             pass
 
-    if prompt_file:
-        try: os.remove(prompt_file)
-        except Exception: pass
+    # Clean up any stray .txt files opencode may have dropped in the root.
+    tools.cleanup_stray_txt_files()
 
     if html and "<html" in html.lower():
         html = _extract_html(html)
