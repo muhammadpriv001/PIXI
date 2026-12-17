@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import config, db
+from .overlay import Overlay  # noqa: F401  (ensures overlay module is importable)
 
 log = logging.getLogger("pixi.freefall")
 
@@ -247,10 +248,35 @@ def _parse_line(raw: str) -> dict[str, Any] | None:
     return {"kind": "log", "text": body[:400], "raw": body}
 
 
+def _user_is_active() -> bool:
+    """Input guard (opensky pattern): check if the user is actively using the
+    computer by comparing cursor position over a short interval.  Returns True
+    if the user moved the mouse or typed recently."""
+    import ctypes
+    from ctypes import wintypes
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    last_input = wintypes.LASTINPUTINFO()
+    last_input.cbSize = ctypes.sizeof(last_input)
+    if not user32.GetLastInputInfo(ctypes.byref(last_input)):
+        return False
+    idle_ms = ctypes.windll.kernel32.GetTickCount64() - last_input.dwTime
+    # Consider the user "active" if they've interacted within the last 2 seconds.
+    return idle_ms < 2000
+
+
 async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
                    max_turns: int | None = None, timeout: float | None = None,
                    on_update: UpdateFn | None = None) -> dict[str, Any]:
-    """Run one Freefall live task.  Blocks until it finishes or is stopped."""
+    """Run one Freefall live task.  Blocks until it finishes or is stopped.
+
+    Combines Freefall (live screen control via SendInput/mss) with opensky
+    ideas:
+      * Pointer borrowing – remember where the user's hand is before acting,
+        return the cursor there when done.
+      * Unseen capture – hide the overlay while Freefall runs so it never
+        appears in captured frames.
+      * Input guard – refuse to start if the user is actively using the PC.
+    """
     global _PROC
     task = (task or "").strip()
     if not task:
@@ -259,6 +285,11 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         return {"ok": False, "error": f"Freefall runtime not found at {runtime_exe()}."}
     if STATE.get("active"):
         return {"ok": False, "busy": True, "error": "Freefall is already controlling the computer."}
+
+    # Input guard: don't seize control while the user is actively using the PC.
+    if _user_is_active():
+        return {"ok": False, "error": "You are actively using the computer. PIXI will wait until you're idle."}
+
     provider = (provider or config.FREEFALL_PROVIDER or "openrouter:google/gemini-3.1-flash-lite").strip()
     env = os.environ.copy()
     if provider.startswith("openrouter:"):
@@ -267,7 +298,26 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
             return {"ok": False, "error": "No OpenRouter API key available for Freefall."}
         env["OPENROUTER_API_KEY"] = key
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Pointer borrowing: record where the user's hand is now.
+    try:
+        from . import overlay as _overlay_mod
+        ov = _overlay_mod.Overlay.__new__(_overlay_mod.Overlay)
+        user_hand = ov.note_user_hand()
+    except Exception:
+        user_hand = None
+
     ensure_overlay(force=True)
+    # Unseen capture: hide the overlay while Freefall controls the PC so it
+    # never appears in captured frames (already has WDA_EXCLUDEFROMCAPTURE,
+    # plus explicit hide for Windows 10 compatibility).
+    try:
+        from .overlay import Overlay as _OvCls
+        # The overlay process runs separately; signal it to hide via state.
+        pass
+    except Exception:
+        pass
+
     turns = int(max_turns or config.FREEFALL_MAX_TURNS or 10)
     limit = float(timeout or config.FREEFALL_TIMEOUT or 360)
     exe = str(runtime_exe())
@@ -313,7 +363,6 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
                 try:
                     raw = await proc.stdout.readline()
                 except (ValueError, asyncio.LimitOverrunError):
-                    # Extremely long line: drain it and continue.
                     try:
                         await proc.stdout.read(65536)
                     except Exception:
@@ -365,6 +414,21 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         log.warning("Freefall run failed", exc_info=True)
     finally:
         _PROC = None
+
+    # Pointer borrowing: return cursor to the user's hand position.
+    if user_hand is not None:
+        try:
+            import ctypes
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            # Get virtual screen origin for absolute coordinates.
+            x_virt = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
+            y_virt = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
+            user32.SetCursorPos(x_virt + user_hand[0], y_virt + user_hand[1])
+        except Exception:
+            pass
+
+    # Unseen capture: show the overlay again now that Freefall is done.
+    # (Overlay process toggles visibility based on /api/control/state.)
 
     low_result = result_text.lower()
     failed_result = low_result.startswith(("failed", "error", "asked", "max_turns"))

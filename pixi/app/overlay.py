@@ -21,7 +21,7 @@ import urllib.request
 from ctypes import wintypes
 
 # Pillow + numpy are in PIXI's virtualenv.
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 
 # --------------------------------------------------------------------------- #
@@ -303,6 +303,11 @@ class Overlay:
         self._msg = WNDPROC(self._wndproc)
         self._sprite, self._tip_base, _ = _build_drop_sprite()
         self._sprite_cache: dict[float, tuple[Image.Image, float, float]] = {}
+        # Opensky-inspired pointer borrowing: remember where the user's hand
+        # was so we can return the cursor there after acting.
+        self._user_hand: tuple[int, int] | None = None
+        # Numbered badges for targeting (opensky "numbers" feature).
+        self._badges: list[tuple[int, int, int]] = []  # (x, y, number)
         self._create_window()
         self._create_surface()
 
@@ -386,6 +391,58 @@ class Overlay:
         user32.GetCursorPos(ctypes.byref(pt))
         return pt.x - self.x, pt.y - self.y
 
+    # ------------------------------------------------------------------ #
+    # Opensky-inspired pointer borrowing
+    # ------------------------------------------------------------------ #
+    def note_user_hand(self) -> tuple[int, int] | None:
+        """Record where the user's hand (cursor) is right now, before PIXI
+        acts.  Returns the position so the caller can restore it later."""
+        self._user_hand = self._cursor_pos()
+        return self._user_hand
+
+    def return_cursor_to_user(self) -> None:
+        """Move the cursor back to where the user's hand was when PIXI
+        started acting (opensky "borrow the pointer" pattern)."""
+        if self._user_hand is None:
+            return
+        try:
+            # SetCursorPos works in screen coordinates (absolute virtual screen).
+            user32.SetCursorPos(self.x + self._user_hand[0], self.y + self._user_hand[1])
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ #
+    # Numbered badges (opensky "numbers" targeting feature)
+    # ------------------------------------------------------------------ #
+    def set_badges(self, badges: list[tuple[int, int, int]]) -> None:
+        """Set numbered targeting badges: [(x, y, number), ...]."""
+        self._badges = badges
+
+    def clear_badges(self) -> None:
+        self._badges = []
+
+    # ------------------------------------------------------------------ #
+    # Unseen capture (opensky "Unseen" feature)
+    # ------------------------------------------------------------------ #
+    def hide(self) -> None:
+        """Hide the overlay so it doesn't appear in screen captures."""
+        try:
+            user32.ShowWindow(self.hwnd, SW_HIDE)
+            self.visible = False
+        except Exception:
+            pass
+
+    def show(self, on: bool) -> None:
+        if on == self.visible:
+            return
+        self.visible = on
+        if on:
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+            user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        else:
+            user32.ShowWindow(self.hwnd, SW_HIDE)
+
     def render(self, t: float) -> None:
         w, h = self.w, self.h
         frame = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -422,6 +479,24 @@ class Overlay:
         px = int(round(cx - tip_x))
         py = int(round(cy - tip_y - 1.5 * breath))
         frame.alpha_composite(sprite, (px, py)) if (0 <= px <= w - sprite.width and 0 <= py <= h - sprite.height) else self._paste_clipped(frame, sprite, px, py)
+
+        # Numbered badges (opensky "numbers" targeting feature).
+        if self._badges:
+            bd = ImageDraw.Draw(frame, "RGBA")
+            badge_font_size = max(10, min(24, h // 40))
+            try:
+                bfont = ImageFont.truetype("segoeuib.ttf", badge_font_size)
+            except Exception:
+                bfont = ImageFont.load_default()
+            for bx, by, num in self._badges:
+                r = 14
+                # badge circle
+                bd.ellipse([bx - r, by - r, bx + r, by + r], fill=(15, 118, 119, 235))
+                # number text
+                tb = bd.textbbox((0, 0), str(num), font=bfont)
+                tw = tb[2] - tb[0]
+                th = tb[3] - tb[1]
+                bd.text((bx - tw // 2, by - th // 2), str(num), fill=(255, 255, 255, 255), font=bfont)
 
         data = _premultiply_bgra(frame)
         ctypes.memmove(self.bits, data, len(data))
