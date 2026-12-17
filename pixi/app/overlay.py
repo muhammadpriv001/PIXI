@@ -202,7 +202,7 @@ def _build_drop_sprite(px_per_unit: float = 1.62, ss: int = 3) -> tuple[Image.Im
     md = ImageDraw.Draw(mask)
     md.polygon(pts, fill=255)
 
-    # Vertical/diagonal orange gradient across the Drop (Freefall canopy tones).
+    # Vertical/diagonal dark-teal gradient across the Drop (PIXI brand tones).
     grad = Image.new("RGBA", (size_px, size_px), (0, 0, 0, 0))
     gp = grad.load()
     # Bounding box of the drop in pixels
@@ -212,9 +212,9 @@ def _build_drop_sprite(px_per_unit: float = 1.62, ss: int = 3) -> tuple[Image.Im
     y_max = int(max(y for _, y in pts)) + 1
     x_min = max(0, x_min); y_min = max(0, y_min)
     x_max = min(size_px, x_max); y_max = min(size_px, y_max)
-    c_top = (0xFF, 0x9C, 0x73)
-    c_mid = (0xFF, 0x72, 0x46)
-    c_bot = (0xF0, 0x58, 0x2B)
+    c_top = (94, 200, 198)   # light teal
+    c_mid = (15, 118, 119)   # PIXI teal
+    c_bot = (12, 80, 82)     # deep teal
     span = max(1, x_max - x_min + y_max - y_min)
     for yy in range(y_min, y_max):
         for xx in range(x_min, x_max):
@@ -229,9 +229,9 @@ def _build_drop_sprite(px_per_unit: float = 1.62, ss: int = 3) -> tuple[Image.Im
     body = Image.new("RGBA", (size_px, size_px), (0, 0, 0, 0))
     body.paste(grad, (0, 0), mask)
 
-    # Soft orange glow under the body.
+    # Soft dark-teal glow under the body.
     glow_mask = mask.filter(ImageFilter.GaussianBlur(radius=4.2 * ss))
-    glow = Image.new("RGBA", (size_px, size_px), (0xFF, 0x72, 0x46, 0))
+    glow = Image.new("RGBA", (size_px, size_px), (15, 118, 119, 0))
     glow.putalpha(glow_mask.point(lambda v: int(v * 0.48)))
     canvas = Image.new("RGBA", (size_px, size_px), (0, 0, 0, 0))
     canvas.alpha_composite(glow)
@@ -392,7 +392,7 @@ class Overlay:
         d = ImageDraw.Draw(frame, "RGBA")
         # Slow breathing (~4.8 s period), 0..1.
         breath = 0.5 - 0.5 * math.cos(2.0 * math.pi * t / 4.8)
-        # Outer glow + inner line, matching the Freefall Drop cursor (orange canopy).
+        # Outer glow + inner line, matching the Freefall Drop cursor (PIXI dark teal).
         # Breathing border is fully transparent background so it never darkens or
         # blacks out the controlled screen; it is also excluded from capture.
         inset = 7
@@ -400,19 +400,19 @@ class Overlay:
         box = [inset, inset, w - 1 - inset, h - 1 - inset]
         ga = int(20 + 30 * breath)
         la = int(150 + 100 * breath)
-        c_top = (255, 156, 115)   # #FF9C73 canopy hi
-        c_mid = (255, 114, 70)    # #FF7246 canopy
-        c_bot = (240, 88, 43)     # #F0582B canopy deep
+        c_top = (94, 200, 198)   # light teal
+        c_mid = (15, 118, 119)   # PIXI teal
+        c_bot = (12, 80, 82)     # deep teal
         def lerpc(a, b, k):
             return tuple(int(a[i] + (b[i] - a[i]) * k) for i in range(3))
         # Vertical gradient alpha so the border matches the Drop's glow.
         d.rounded_rectangle(box, radius=radius, outline=lerpc(c_top, c_mid, breath) + (ga,), width=22)
         d.rounded_rectangle(box, radius=radius, outline=lerpc(c_mid, c_bot, breath) + (int(ga * 1.25),), width=13)
         d.rounded_rectangle(box, radius=radius, outline=c_bot + (int(70 + 60 * breath),), width=8)
-        d.rounded_rectangle(box, radius=radius, outline=(255, 140, 100, la), width=5)
+        d.rounded_rectangle(box, radius=radius, outline=(15, 118, 119, la), width=5)
         # Subtle inner highlight line.
         box2 = [inset + 4, inset + 4, w - 1 - inset - 4, h - 1 - inset - 4]
-        d.rounded_rectangle(box2, radius=max(6, radius - 4), outline=(255, 160, 130, int(30 + 45 * breath)), width=1)
+        d.rounded_rectangle(box2, radius=max(6, radius - 4), outline=(94, 200, 198, int(30 + 45 * breath)), width=1)
 
         # Freefall-style Drop cursor: slightly larger than the real cursor,
         # tip anchored exactly at the pointer, breathing like the companion.
