@@ -1,5 +1,5 @@
 const { Client, LocalAuth } = require('whatsapp-web.js');
-const qrcode = require('qrcode-terminal');
+const QRCode = require('qrcode');
 const WebSocket = require('ws');
 
 const WS_URL = process.env.WS_URL || 'ws://127.0.0.1:8766';
@@ -7,17 +7,27 @@ const GROUP_NAME = process.env.WHATSAPP_GROUP || 'PIXI';
 
 let ws = null;
 let client = null;
+let currentQr = null;
 
 function connectWS() {
   ws = new WebSocket(WS_URL);
   ws.on('open', () => {
     console.log('[bridge] WebSocket connected to PIXI');
+    // If we have a pending QR, resend it
+    if (currentQr) {
+      ws.send(JSON.stringify({ type: 'qr', qr: currentQr }));
+    }
   });
   ws.on('message', (data) => {
     try {
       const msg = JSON.parse(data);
       if (msg.type === 'send_message' && msg.to && msg.text) {
         sendWhatsAppMessage(msg.to, msg.text);
+      } else if (msg.type === 'get_qr') {
+        // Resend current QR if available
+        if (currentQr) {
+          ws.send(JSON.stringify({ type: 'qr', qr: currentQr }));
+        }
       }
     } catch (e) {
       console.error('[bridge] Invalid WS message:', e.message);
@@ -41,6 +51,20 @@ function sendWhatsAppMessage(to, text) {
   });
 }
 
+function sendQrToFrontend(qr) {
+  currentQr = qr;
+  QRCode.toDataURL(qr, { margin: 1, scale: 4, color: { dark: '#000000', light: '#FFFFFFFF' } })
+    .then((dataUrl) => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'qr', qr: dataUrl }));
+        console.log('[bridge] Sent QR code to frontend');
+      }
+    })
+    .catch((e) => {
+      console.error('[bridge] Failed to generate QR image:', e.message);
+    });
+}
+
 function initClient() {
   client = new Client({
     authStrategy: new LocalAuth(),
@@ -52,13 +76,16 @@ function initClient() {
   });
 
   client.on('qr', (qr) => {
-    console.log('[bridge] WhatsApp QR code:');
-    qrcode.generate(qr, { small: true });
-    console.log('[bridge] Scan this QR code with WhatsApp on your phone to link.');
+    console.log('[bridge] WhatsApp QR code received');
+    sendQrToFrontend(qr);
   });
 
   client.on('ready', () => {
     console.log('[bridge] WhatsApp client is ready!');
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'ready' }));
+      currentQr = null;
+    }
   });
 
   client.on('message', async (msg) => {
@@ -103,6 +130,9 @@ function initClient() {
   client.on('disconnected', (reason) => {
     console.log('[bridge] WhatsApp disconnected:', reason);
     client = null;
+    currentQr = null;
+    // Re-initialize after disconnect
+    setTimeout(initClient, 5000);
   });
 
   client.initialize().catch((e) => {

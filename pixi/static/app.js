@@ -2129,6 +2129,7 @@ async function enterApp(message = "") {
   applyPersona(S.personas.find(p => p.id === S.personaId));
   await Promise.allSettled([loadHistory(), loadWorld(), loadSkills(), loadNotes(), loadTools(), loadTasks()]);
   connectWs();
+  connectWsWhatsApp();
   startClock();
   clearInterval(S.taskTimer);
   S.taskTimer = setInterval(() => {
@@ -3307,6 +3308,78 @@ function connectWs() {
     if (!$("#app").classList.contains("hidden")) S.wsRetry = setTimeout(connectWs, 4000);
   };
   S.ws.onerror = () => {};
+}
+
+/* ------------------------------------------------------------------ */
+/* WhatsApp WebSocket bridge (no screenshots - direct WebSocket) */
+/* ------------------------------------------------------------------ */
+let wsWhatsApp = null;
+let waRetry = null;
+let waConnected = false;
+
+function connectWsWhatsApp() {
+  if (wsWhatsApp && wsWhatsApp.readyState <= 1) return;
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  try {
+    wsWhatsApp = new WebSocket(`${proto}//${location.host}:8766`);
+  } catch { return; }
+  wsWhatsApp.onopen = () => {
+    console.log("[whatsapp] WebSocket connected to bridge");
+    waConnected = true;
+    clearTimeout(waRetry);
+    // Hide QR modal once connected
+    const m = $("#whatsapp-modal");
+    if (m) m.classList.add("hidden");
+    // Request current QR in case we need it (already connected, so no QR needed)
+  };
+  wsWhatsApp.onmessage = (ev) => {
+    let data = {};
+    try { data = JSON.parse(ev.data); } catch { return; }
+    if (data.type === "qr") {
+      // Show QR code modal
+      const img = $("#whatsapp-qr-img");
+      const ph = $("#whatsapp-qr-placeholder");
+      const modal = $("#whatsapp-modal");
+      if (img && ph && modal) {
+        img.src = data.qr;
+        img.style.display = "block";
+        ph.style.display = "none";
+        modal.classList.remove("hidden");
+      }
+    } else if (data.type === "ready") {
+      // WhatsApp is connected - hide QR modal
+      waConnected = true;
+      const modal = $("#whatsapp-modal");
+      if (modal) modal.classList.add("hidden");
+      const img = $("#whatsapp-qr-img");
+      if (img) { img.style.display = "none"; img.src = ""; }
+      const ph = $("#whatsapp-qr-placeholder");
+      if (ph) { ph.style.display = "none"; }
+      toast("WhatsApp connected", "ok");
+    } else if (data.type === "incoming_message") {
+      const from = data.from || "Unknown";
+      const text = data.text || "";
+      const group = data.group || "PIXI";
+      console.log("[whatsapp] Incoming:", from, text);
+      toast(`WhatsApp ${group}: ${text.slice(0, 100)}`, "ok");
+      addMessage("assistant", `📱 *WhatsApp ${group}*\n\n*From:* ${from}\n${text}`, { id: "whatsapp", name: "WhatsApp", avatar: "W", color: "#25d366" }, "task-notify");
+    }
+  };
+  wsWhatsApp.onclose = () => {
+    wsWhatsApp = null;
+    waConnected = false;
+    clearTimeout(waRetry);
+    waRetry = setTimeout(connectWsWhatsApp, 4000);
+  };
+  wsWhatsApp.onerror = () => {};
+}
+
+function sendWhatsAppMessage(to, text) {
+  if (!wsWhatsApp || wsWhatsApp.readyState !== WebSocket.OPEN) {
+    toast("WhatsApp bridge not connected", "bad");
+    return;
+  }
+  wsWhatsApp.send(JSON.stringify({ type: "send_message", to, text }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -4862,12 +4935,22 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
   $("#p-delete").onclick = deletePersona;
   $$("[data-close]").forEach(b => b.onclick = () => b.closest(".modal").classList.add("hidden"));
 
+  /* whatsapp */
+  const wmc = $("#whatsapp-modal-close");
+  if (wmc) wmc.onclick = () => { $("#whatsapp-modal").classList.add("hidden"); };
+  const wmRefresh = $("#whatsapp-refresh");
+  if (wmRefresh) wmRefresh.onclick = () => { wsWhatsApp && wsWhatsApp.readyState === WebSocket.OPEN && wsWhatsApp.send(JSON.stringify({ type: "get_qr" })); };
+  $("#whatsapp-modal").addEventListener("click", (e) => { if (e.target.id === "whatsapp-modal") $("#whatsapp-modal").classList.add("hidden"); });
+
   /* camera */
   $("#camera-shoot").onclick = captureShot;
   $("#camera-modal").addEventListener("click", (e) => { if (e.target.id === "camera-modal") closeCamera(); });
 
   bindHubGestures();
-  window.addEventListener("beforeunload", () => { if (S.ws) S.ws.close(); });
+  window.addEventListener("beforeunload", () => {
+    if (S.ws) S.ws.close();
+    if (wsWhatsApp) wsWhatsApp.close();
+  });
 }
 
 /* ------------------------------------------------------------------ */
