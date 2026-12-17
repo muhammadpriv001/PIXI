@@ -269,6 +269,11 @@ async def _startup() -> None:
         _asyncio.create_task(agent._model_refresh_loop())
     except Exception:
         pass
+    # Clean up stray .txt files opencode may have left in the project root.
+    try:
+        tools.cleanup_stray_txt_files()
+    except Exception:
+        pass
     try:
         _ensure_visual_worker()
     except Exception:
