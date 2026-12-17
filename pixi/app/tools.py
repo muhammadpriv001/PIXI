@@ -118,7 +118,7 @@ def cleanup_stray_txt_files() -> int:
     longer creates temp prompt files, but opencode may still drop them."""
     removed = 0
     root = Path(".").resolve()
-    for pattern in ("pixi_prompt_*.txt", "pong.txt", "pong_response.txt"):
+    for pattern in ("pixi_prompt_*.txt", "pixi_visual_*.txt", "pong.txt", "pong_response.txt"):
         for path in root.glob(pattern):
             try:
                 if path.is_file():
@@ -127,6 +127,45 @@ def cleanup_stray_txt_files() -> int:
             except Exception:
                 pass
     return removed
+
+
+# --------------------------------------------------------------------------- #
+# persistent background cleanup (runs inside PIXI's event loop)
+# --------------------------------------------------------------------------- #
+_CLEANUP_TASK: asyncio.Task | None = None
+_CLEANUP_RUNNING = False
+
+
+async def _cleanup_loop(interval: float = 2.0) -> None:
+    """Continuously remove stray .txt files from the project root so the user
+    never sees them.  Runs forever until cancelled."""
+    global _CLEANUP_RUNNING
+    _CLEANUP_RUNNING = True
+    while _CLEANUP_RUNNING:
+        try:
+            cleanup_stray_txt_files()
+        except Exception:
+            pass
+        await asyncio.sleep(interval)
+
+
+async def start_cleanup_task() -> None:
+    """Start the persistent stray-file cleanup background task."""
+    global _CLEANUP_TASK
+    if _CLEANUP_TASK is None or _CLEANUP_TASK.done():
+        _CLEANUP_TASK = asyncio.create_task(_cleanup_loop())
+
+
+async def stop_cleanup_task() -> None:
+    """Stop the persistent cleanup task."""
+    global _CLEANUP_RUNNING, _CLEANUP_TASK
+    _CLEANUP_RUNNING = False
+    if _CLEANUP_TASK is not None and not _CLEANUP_TASK.done():
+        _CLEANUP_TASK.cancel()
+        try:
+            await _CLEANUP_TASK
+        except asyncio.CancelledError:
+            pass
 
 
 async def request_approval(tool: str, args: dict[str, Any], reason: str,

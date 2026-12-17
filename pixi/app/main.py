@@ -269,7 +269,14 @@ async def _startup() -> None:
         _asyncio.create_task(agent._model_refresh_loop())
     except Exception:
         pass
-    # Clean up stray .txt files opencode may have left in the project root.
+    # Persistent background cleanup of stray .txt files (pixi_prompt_*.txt,
+    # pong.txt, etc.) so the user never sees them.  Runs every 2 seconds.
+    try:
+        import asyncio as _asyncio
+        _asyncio.create_task(tools.start_cleanup_task())
+    except Exception:
+        pass
+    # Also clean immediately on startup.
     try:
         tools.cleanup_stray_txt_files()
     except Exception:
@@ -313,6 +320,10 @@ async def _shutdown() -> None:
         pass
     try:
         await whatsapp_worker.stop()
+    except Exception:
+        pass
+    try:
+        await tools.stop_cleanup_task()
     except Exception:
         pass
 
