@@ -93,6 +93,24 @@ def _allowed_path(raw: str, must_exist: bool = False) -> Path:
 _PENDING: dict[str, dict[str, Any]] = {}
 _JOBS: dict[str, dict[str, Any]] = {}
 
+# Screenshots taken during the current task window; cleaned up when the task ends.
+_ACTIVE_SCREENSHOTS: set[Path] = set()
+
+
+def cleanup_screenshots() -> int:
+    """Delete every screenshot captured during the current task window and
+    clear the tracking set.  Returns the number of files removed."""
+    removed = 0
+    for path in list(_ACTIVE_SCREENSHOTS):
+        try:
+            if path.exists():
+                path.unlink()
+                removed += 1
+        except Exception:
+            pass
+    _ACTIVE_SCREENSHOTS.clear()
+    return removed
+
 
 async def request_approval(tool: str, args: dict[str, Any], reason: str,
                            timeout: int = 180) -> tuple[bool, str]:
@@ -185,6 +203,7 @@ def _screenshot() -> dict[str, Any]:
     except Exception:
         img = ImageGrab.grab()
     img.save(path)
+    _ACTIVE_SCREENSHOTS.add(path)
     return {"ok": True, "path": str(path), "url": f"/api/screenshot/{name}",
             "width": img.width, "height": img.height}
 
