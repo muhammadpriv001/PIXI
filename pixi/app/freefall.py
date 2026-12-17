@@ -248,20 +248,7 @@ def _parse_line(raw: str) -> dict[str, Any] | None:
     return {"kind": "log", "text": body[:400], "raw": body}
 
 
-def _user_is_active() -> bool:
-    """Input guard (opensky pattern): check if the user is actively using the
-    computer by comparing cursor position over a short interval.  Returns True
-    if the user moved the mouse or typed recently."""
-    import ctypes
-    from ctypes import wintypes
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
-    last_input = wintypes.LASTINPUTINFO()
-    last_input.cbSize = ctypes.sizeof(last_input)
-    if not user32.GetLastInputInfo(ctypes.byref(last_input)):
-        return False
-    idle_ms = ctypes.windll.kernel32.GetTickCount64() - last_input.dwTime
-    # Consider the user "active" if they've interacted within the last 2 seconds.
-    return idle_ms < 2000
+
 
 
 async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
@@ -275,7 +262,6 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         return the cursor there when done.
       * Unseen capture – hide the overlay while Freefall runs so it never
         appears in captured frames.
-      * Input guard – refuse to start if the user is actively using the PC.
     """
     global _PROC
     task = (task or "").strip()
@@ -285,10 +271,6 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         return {"ok": False, "error": f"Freefall runtime not found at {runtime_exe()}."}
     if STATE.get("active"):
         return {"ok": False, "busy": True, "error": "Freefall is already controlling the computer."}
-
-    # Input guard: don't seize control while the user is actively using the PC.
-    if _user_is_active():
-        return {"ok": False, "error": "You are actively using the computer. PIXI will wait until you're idle."}
 
     provider = (provider or config.FREEFALL_PROVIDER or "openrouter:google/gemini-3.1-flash-lite").strip()
     env = os.environ.copy()
