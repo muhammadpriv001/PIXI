@@ -117,7 +117,7 @@ def cleanup_stray_txt_files() -> int:
     in the project root (pixi_prompt_*.txt, pong.txt, etc.).  PIXI itself no
     longer creates temp prompt files, but opencode may still drop them."""
     removed = 0
-    root = Path(".").resolve()
+    root = ROOT.parent  # project root: D:\...\PIXI\ (one level above pixi/)
     for pattern in ("pixi_prompt_*.txt", "pixi_visual_*.txt", "pong.txt", "pong_response.txt"):
         for path in root.glob(pattern):
             try:
