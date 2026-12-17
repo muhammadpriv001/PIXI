@@ -173,6 +173,57 @@ create table if not exists approvals (
   created_at integer not null,
   decided_at integer
 );
+
+-- Who the user is: name, how they want to be addressed, etc.
+create table if not exists user_profile (
+  id integer primary key,
+  name text not null default '',
+  preferred_address text not null default '',
+  pronouns text not null default '',
+  location text not null default '',
+  language text not null default 'auto',
+  meta text not null default '{}',
+  updated_at integer not null
+);
+
+-- What each character thinks of the user (their perception/opinion).
+create table if not exists character_perceptions (
+  id integer primary key,
+  persona_id text not null unique,
+  perception text not null default '',
+  tone text not null default '',
+  updated_at integer not null
+);
+
+-- Relationship state between each character and the user.
+create table if not exists relationships (
+  id integer primary key,
+  persona_id text not null unique,
+  relationship text not null default '',
+  closeness real not null default 0.5,
+  trust_level real not null default 0.5,
+  interaction_count integer not null default 0,
+  last_interaction integer not null default 0,
+  updated_at integer not null
+);
+
+-- Chunked memories about the user specifically (durable, compressed).
+create table if not exists user_memories (
+  id integer primary key,
+  uid text not null unique,
+  kind text not null default 'fact',
+  text text not null,
+  summary text not null default '',
+  importance real not null default 0.5,
+  source text not null default 'chat',
+  tags text not null default '[]',
+  created_at integer not null,
+  last_used_at integer,
+  use_count integer not null default 0,
+  archived integer not null default 0
+);
+create index if not exists user_memories_importance on user_memories(importance desc);
+create index if not exists user_memories_archived on user_memories(archived);
 """
 
 SEED_PERSONAS = [
@@ -365,6 +416,38 @@ def init() -> None:
         conn.execute("insert or ignore into settings(key,value) values('face_threshold','0.363')")
         conn.execute("insert or ignore into settings(key,value) values('face_required','0')")
         conn.execute("insert or ignore into settings(key,value) values('user_name','')")
+        conn.execute("insert or ignore into settings(key,value) values('whatsapp_number','')")
+
+        # Migrations: add missing columns to existing tables.
+        try:
+            cols = {r["name"] for r in conn.execute("pragma table_info(user_memories)").fetchall()}
+            if "use_count" not in cols:
+                conn.execute("alter table user_memories add column use_count integer not null default 0")
+            if "last_used_at" not in cols:
+                conn.execute("alter table user_memories add column last_used_at integer")
+        except Exception:
+            pass
+
+        # Initialize user_profile with a single default row if empty.
+        if conn.execute("select count(*) from user_profile").fetchone()[0] == 0:
+            conn.execute(
+                "insert into user_profile(name,preferred_address,pronouns,location,language,meta,updated_at) "
+                "values('','','','','auto','{}',?)",
+                (now(),),
+            )
+
+        # Initialize character_perceptions and relationships for every persona.
+        for pid in [r[0] for r in conn.execute("select id from personas").fetchall()]:
+            conn.execute(
+                "insert or ignore into character_perceptions(persona_id,perception,tone,updated_at) "
+                "values(?,?,?,?)",
+                (pid, "", "", now()),
+            )
+            conn.execute(
+                "insert or ignore into relationships(persona_id,relationship,closeness,trust_level,interaction_count,last_interaction,updated_at) "
+                "values(?,?,0.5,0.5,0,0,?)",
+                (pid, "", now()),
+            )
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -404,3 +487,136 @@ def log_event(kind: str, detail: Any = "") -> None:
             "insert into events(kind,detail,created_at) values(?,?,?)",
             (kind, detail[:4000], now()),
         )
+
+
+# --------------------------------------------------------------------------- #
+# User profile
+# --------------------------------------------------------------------------- #
+def get_user_profile() -> dict[str, Any]:
+    with connect() as conn:
+        row = conn.execute(
+            "select id,name,preferred_address,pronouns,location,language,meta,updated_at "
+            "from user_profile order by id limit 1"
+        ).fetchone()
+    if not row:
+        return {}
+    return dict(row)
+
+
+def set_user_profile(name: str = "", preferred_address: str = "",
+                     pronouns: str = "", location: str = "",
+                     language: str = "auto") -> None:
+    with connect() as conn:
+        conn.execute(
+            "update user_profile set name=?,preferred_address=?,pronouns=?,"
+            "location=?,language=?,updated_at=? where id=1",
+            (name, preferred_address, pronouns, location, language, now()),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Character perceptions of the user
+# --------------------------------------------------------------------------- #
+def get_character_perceptions() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "select persona_id,perception,tone,updated_at from character_perceptions"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_character_perception(persona_id: str, perception: str,
+                             tone: str = "") -> None:
+    with connect() as conn:
+        conn.execute(
+            "update character_perceptions set perception=?,tone=?,updated_at=? "
+            "where persona_id=?",
+            (perception, tone, now(), persona_id),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Relationships with the user
+# --------------------------------------------------------------------------- #
+def get_relationships() -> list[dict[str, Any]]:
+    with connect() as conn:
+        rows = conn.execute(
+            "select persona_id,relationship,closeness,trust_level,"
+            "interaction_count,last_interaction,updated_at from relationships"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def set_relationship(persona_id: str, relationship: str = "",
+                     closeness: float | None = None,
+                     trust_level: float | None = None,
+                     interaction_count: int | None = None) -> None:
+    with connect() as conn:
+        row = conn.execute(
+            "select relationship,closeness,trust_level,interaction_count from relationships "
+            "where persona_id=?", (persona_id,)
+        ).fetchone()
+        if not row:
+            return
+        conn.execute(
+            "update relationships set relationship=?,closeness=?,trust_level=?,"
+            "interaction_count=?,last_interaction=?,updated_at=? where persona_id=?",
+            (
+                relationship,
+                row["closeness"] if closeness is None else closeness,
+                row["trust_level"] if trust_level is None else trust_level,
+                row["interaction_count"] if interaction_count is None else interaction_count,
+                now(), persona_id,
+            ),
+        )
+
+
+def bump_interaction(persona_id: str) -> None:
+    with connect() as conn:
+        conn.execute(
+            "update relationships set interaction_count=interaction_count+1,"
+            "last_interaction=?,updated_at=? where persona_id=?",
+            (now(), now(), persona_id),
+        )
+
+
+# --------------------------------------------------------------------------- #
+# Chunked user memories
+# --------------------------------------------------------------------------- #
+def remember_user(text: str, kind: str = "fact",
+                  importance: float = 0.6, source: str = "chat",
+                  tags: list[str] | None = None) -> dict[str, Any] | None:
+    """Store a durable fact about the user in the user_memories table."""
+    text = text.strip()
+    if len(text) < 3:
+        return None
+    with connect() as conn:
+        dup = conn.execute(
+            "select id from user_memories where lower(text) = lower(?) and archived = 0",
+            (text,),
+        ).fetchone()
+        if dup:
+            conn.execute(
+                "update user_memories set importance = max(importance, ?) where id = ?",
+                (importance, dup["id"]),
+            )
+            return {"id": dup["id"], "duplicate": True}
+        cur = conn.execute(
+            """insert into user_memories(uid,kind,text,summary,importance,source,tags,created_at)
+               values(?,?,?,?,?,?,?,?)""",
+            (db.uid(), kind, text, text[:160], importance, source,
+             json.dumps(tags or [], ensure_ascii=False), now()),
+        )
+        return {"id": int(cur.lastrowid), "duplicate": False}
+
+
+def recall_user(query: str = "", limit: int = 8) -> list[dict[str, Any]]:
+    """Recall chunked memories about the user."""
+    with connect() as conn:
+        rows = conn.execute(
+            """select id,text,summary,kind,importance,source,created_at,use_count,archived
+               from user_memories where archived = 0
+               order by importance desc, created_at desc limit ?""",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]

@@ -1104,25 +1104,35 @@ function taskElapsedText(task) {
 function renderTaskPanel() {
   const panel = $("#task-panel");
   if (!panel) return;
-  const tasks = activeTasksFor(S.personaId).slice().sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
-  if (!tasks.length) {
+  // Show ALL active (queued/running) tasks across every persona — not just the
+  // currently selected one — so the manager's work is visible no matter who is active.
+  const all = (S.tasks || [])
+    .filter(t => t.status === "queued" || t.status === "running")
+    .sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+  if (!all.length) {
     panel.classList.add("hidden");
     panel.innerHTML = "";
     return;
   }
   panel.classList.remove("hidden");
-  panel.innerHTML = tasks.map(t => {
+  panel.innerHTML = all.map(t => {
+    const p = (S.personas || []).find(x => x.id === t.target_id) || {};
     const queued = t.status === "queued";
-    const steps = (t.steps || []).slice(-3).map(s => `<span>${escapeHtml(s.text || "")}</span>`).join("");
+    const steps = (t.steps || []).slice(-3).map(s => `<li>${escapeHtml(s.text || "")}</li>`).join("");
+    const avatarUrl = p.avatar_img ? avatarFace(p.avatar_img) : "";
     return `<div class="task-card ${queued ? "queued" : "running"}" data-task="${escapeHtml(t.id || "")}">
       <div class="task-card-top">
         <span class="task-pulse"></span>
-        <b>${queued ? "Queued" : "Working on a task"}</b>
-        <span class="task-elapsed" data-task-elapsed="${escapeHtml(t.id || "")}">${escapeHtml(taskElapsedText(t))}</span>
+        <span class="task-avatar">${avatarUrl ? `<img src="${escapeHtml(avatarUrl)}" alt="" />` : escapeHtml((p.avatar || (p.name || "?")[0]) || "")}</span>
+        <div class="task-meta">
+          <b>${escapeHtml(p.name || t.target_name || "Character")}</b>
+          <span class="task-role">${queued ? "Queued" : "Working"}</span>
+          <span class="task-elapsed" data-task-elapsed="${escapeHtml(t.id || "")}">${escapeHtml(taskElapsedText(t))}</span>
+        </div>
       </div>
       <div class="task-desc">${escapeHtml(t.task || "")}</div>
       <div class="task-msg">${escapeHtml(t.message || "")}</div>
-      ${steps ? `<div class="task-steps">${steps}</div>` : ""}
+      ${steps ? `<ul class="task-steps">${steps}</ul>` : ""}
       <div class="task-origin">assigned by ${escapeHtml(t.origin_name || "manager")}${t.model ? ` / ${escapeHtml(t.model)}` : ""}</div>
     </div>`;
   }).join("");
@@ -2122,7 +2132,7 @@ async function enterApp(message = "") {
   startClock();
   clearInterval(S.taskTimer);
   S.taskTimer = setInterval(() => {
-    if (activeTasksFor(S.personaId).length) renderTaskPanel();
+    if ((S.tasks || []).some(t => t.status === "queued" || t.status === "running")) renderTaskPanel();
     for (const el of $$("[data-task-elapsed]")) {
       const t = (S.tasks || []).find(x => x.id === el.dataset.taskElapsed);
       if (t) el.textContent = taskElapsedText(t);
@@ -2243,6 +2253,8 @@ function autosize() {
 async function sendText(text, voiceMood = null) {
   text = (text || "").trim();
   if (!text) return;
+  // Interrupt any ongoing speech/queued TTS when user gives a new input.
+  stopSpeech();
   const pid = S.personaId;
   const senderPersona = S.personas.find(x => x.id === pid) || null;
   addMessage("user", text);
@@ -2325,6 +2337,8 @@ async function sendText(text, voiceMood = null) {
 }
 
 async function talk(button, mode = "hold") {
+  // Opening mic / starting voice input interrupts any character speech.
+  stopSpeech();
   if (S.busy) {
     if (mode === "space" && S.micStop) S.micStop();
     return;
@@ -2500,8 +2514,11 @@ async function addMemory(kind = "fact") {
 
 async function compressMemory() {
   try {
-    const res = await api("/api/memory/chunk?keep_last=40", { method: "POST" });
-    toast(`Compressed ${res.chunked || 0} old turns into ${res.stored || 0} memories.`, "ok");
+    const res = await api("/api/memory/chunk?keep_last=40&refresh_sessions=true", { method: "POST" });
+    const nSessions = (res.sessions?.created || []).length;
+    const nCleared = (res.sessions?.cleared || []).length;
+    const extra = nSessions ? ` Fresh sessions ready (${nSessions} context/rules files, ${nCleared} session ids reset).` : "";
+    toast(`Compressed ${res.chunked || 0} old turns into ${res.stored || 0} memories.${extra}`, "ok");
     await loadMemory();
     loadTools();
   } catch (err) { toast(err.message, "bad"); }
@@ -2842,15 +2859,18 @@ function openCharacters() {
   for (const p of S.personas) {
     const row = document.createElement("div");
     const isMgr = p.id === S.managerId || !!p.is_manager;
+    const isActive = !!p.is_active;
     row.className = "character-row" + (isMgr ? " is-manager" : "");
     row.innerHTML = `<div class="avatar ${p.avatar_img ? "has-img":""}" style="color:${escapeHtml(p.color || "#22d3ee")};background:${escapeHtml(p.color || "#22d3ee")}18">${p.avatar_img ? avatarImg(avatarFace(p.avatar_img),"avatar-img") : escapeHtml(p.avatar || p.name[0])}</div>
-      <div class="info"><b>${escapeHtml(p.name)}${p.is_active ? " / active" : ""}</b><span>${escapeHtml(p.role || "character")} - ${escapeHtml(p.tagline || "")}</span></div>
+      <div class="info"><b>${escapeHtml(p.name)}${isActive ? " / active" : ""}</b><span>${escapeHtml(p.role || "character")} - ${escapeHtml(p.tagline || "")}</span></div>
       <button class="manager-badge${isMgr ? " selected" : ""}" data-manager title="${isMgr ? "This character is the manager and directs tasks to everyone else." : "Select this character as the manager who directs tasks to everyone else."}">${isMgr ? "★ Manager" : "☆ Set manager"}</button>
       <button class="btn ghost tiny" data-activate>Use</button>
-      <button class="btn ghost tiny" data-edit>Edit</button>`;
+      <button class="btn ghost tiny" data-edit>Edit</button>
+      <button class="btn danger tiny" data-delete ${isActive ? "disabled title=\"Switch to another character before deleting this one.\"" : ""}>Delete</button>`;
     row.querySelector("[data-manager]").onclick = () => { if (!isMgr) setManagerPersona(p.id); };
     row.querySelector("[data-activate]").onclick = async () => { await selectPersona(p.id); openCharacters(); };
     row.querySelector("[data-edit]").onclick = () => openPersonaEditor(p);
+    row.querySelector("[data-delete]").onclick = () => { if (!isActive) deletePersona(p.id); };
     list.appendChild(row);
   }
   $("#characters-modal").classList.remove("hidden");
@@ -3071,18 +3091,27 @@ async function savePersona() {
   } catch (err) { toast(err.message, "bad"); }
 }
 
-async function deletePersona() {
-  if (!S.editing) return;
-  if (!confirm("Delete this character? Their memories stay in the database.")) return;
+async function deletePersona(id = null) {
+  const targetId = id || S.editing;
+  if (!targetId) return;
+  const p = (S.personas || []).find(x => x.id === targetId);
+  const name = p?.name || targetId;
+  const running = activeTasksFor(targetId).length > 0;
+  const msg = running
+    ? `Delete ${name}? This will stop their running session/task and remove the character. Their memories stay in the database.`
+    : `Delete ${name}? Their memories stay in the database.`;
+  if (!confirm(msg)) return;
   try {
-    await api(`/api/personas/${S.editing}`, { method: "DELETE" });
+    await api(`/api/personas/${encodeURIComponent(targetId)}`, { method: "DELETE" });
+    S.tasks = (S.tasks || []).filter(t => String(t.target_id || "") !== String(targetId));
     S.personas = await api("/api/personas");
     S.managerId = S.personas.find(p => p.is_manager)?.id || "pixi";
     if (S.ws) S.ws.roomPage = Math.min(Number(S.ws.roomPage || 0), Math.max(0, wsRoomCount() - 1));
-    $("#persona-modal").classList.add("hidden");
+    $("#persona-modal")?.classList.add("hidden");
     renderPersonas();
+    renderTaskPanel();
     if (!$("#characters-modal")?.classList.contains("hidden")) openCharacters();
-    toast("Character deleted.", "ok");
+    toast(`Character ${name} deleted.`, "ok");
   } catch (err) { toast(err.message, "bad"); }
 }
 
@@ -3136,8 +3165,12 @@ function handleCharacterTask(data) {
 
   if (event === "queued" || event === "started" || event === "progress") {
     try { wsOnTaskEvent(event, task); } catch (e) { console.warn("ws task anim", e); }
+    // Always refresh the task panel so the manager's work is visible no matter which
+    // character is currently selected.
+    renderTaskPanel();
     if (S.personaId === targetPid) {
-      renderTaskPanel();
+      // When task progress is visible, hide chat loading dots to avoid duplicate "working" indicators.
+      $$(`.message.pending[data-pid="${CSS.escape(targetPid)}"]`).forEach(el => { el.style.display = "none"; });
       const lead = event === "queued" ? "Queued" : "Working";
       setCharacterPose("idle", `${lead}: ${String(task.task || "").slice(0, 70)} - ${task.message || ""}`);
     }
@@ -3152,7 +3185,7 @@ function handleCharacterTask(data) {
     // Only process the final completion once per task.
     S.seenTaskDone = S.seenTaskDone || new Set();
     if (S.seenTaskDone.has(task.id)) {
-      if (S.personaId === targetPid) renderTaskPanel();
+      renderTaskPanel();
       return;
     }
     S.seenTaskDone.add(task.id);
@@ -3162,20 +3195,27 @@ function handleCharacterTask(data) {
     renderTaskPanel();
     try { wsOnTaskDone(task, ok); } catch (e) { console.warn("ws task done anim", e); }
     logEvent(`${targetName} ${ok ? "finished" : "failed"} task: ${String(task.task || "").slice(0, 60)}`);
-    if (S.personaId === targetPid) {
-      addMessage("assistant", reply,
-        `Task ${ok ? "complete" : "failed"} / assigned by ${originName} / ${time}`,
-        targetPersona, "task-done");
-      setCharacterPose(ok ? "happy" : "sad", reply.split(/[.!?\n]/)[0].slice(0, 70));
+    // Direct chat tasks: chat endpoint already returns/speaks the reply.
+    if (task.source === "chat") {
+      if (S.personaId === targetPid) {
+        setCharacterPose(ok ? "happy" : "sad", reply.split(/[.!?\n]/)[0].slice(0, 70));
+      }
     } else {
-      toast(`${targetName}: ${ok ? "task done" : "task failed"} - ${reply.slice(0, 140)}`, ok ? "ok" : "bad");
-      addMessage("assistant", reply,
-        `Task ${ok ? "complete" : "failed"} / ${originName} asked ${targetName} to: ${String(task.task || "").slice(0, 120)}`,
-        targetPersona, "task-notify");
+      if (S.personaId === targetPid) {
+        addMessage("assistant", reply,
+          `Task ${ok ? "complete" : "failed"} / assigned by ${originName} / ${time}`,
+          targetPersona, "task-done");
+        setCharacterPose(ok ? "happy" : "sad", reply.split(/[.!?\n]/)[0].slice(0, 70));
+      } else {
+        toast(`${targetName}: ${ok ? "task done" : "task failed"} - ${reply.slice(0, 140)}`, ok ? "ok" : "bad");
+        addMessage("assistant", reply,
+          `Task ${ok ? "complete" : "failed"} / ${originName} asked ${targetName} to: ${String(task.task || "").slice(0, 120)}`,
+          targetPersona, "task-notify");
+      }
+      // The working character is the only one who speaks about this task, in
+      // their own voice. Speech is serialized so it waits for whoever is talking.
+      speak(reply, targetPersona);
     }
-    // The working character is the only one who speaks about this task, in
-    // their own voice. Speech is serialized so it waits for whoever is talking.
-    speak(reply, targetPersona);
     loadMemory();
     loadNotes();
     loadWorld();

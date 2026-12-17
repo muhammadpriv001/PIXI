@@ -1,6 +1,10 @@
 # PIXI local runtime
 pixi/.venv/
 pixi/venv/
+pixi/freefall_runtime/.venv/
+pixi/freefall_runtime/src/freefall.egg-info/
+pixi/freefall_runtime/runs/
+pixi/data/freefall_runs/
 pixi/data/
 pixi/models/
 pixi/backups/
@@ -19,3 +23,8 @@ pixi/Voice profile/*
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# Harness / prompt artifacts (do not commit)
+pixi_prompt_*.txt
+pong.txt
+pong_response.txt

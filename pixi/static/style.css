@@ -1114,9 +1114,9 @@ input:focus, select:focus, textarea:focus{ outline:none; border-color:rgba(120,2
 .task-elapsed { font-size: 9.5px; color: var(--muted); letter-spacing: 0.03em; text-transform: none; }
 .task-desc { margin-top: 6px; font-size: 12px; line-height: 1.45; color: var(--text); white-space: pre-wrap; word-break: break-word; }
 .task-msg { margin-top: 4px; font-size: 10.5px; color: #8fe8dc; line-height: 1.4; }
-.task-steps { margin-top: 5px; display: flex; flex-direction: column; gap: 2px; border-top: 1px dashed rgba(120, 240, 255, 0.14); padding-top: 5px; }
-.task-steps span { font-size: 9.5px; color: var(--muted); line-height: 1.35; }
-.task-steps span::before { content: "> "; color: #5eead4; }
+.task-steps { margin-top: 5px; display: flex; flex-direction: column; gap: 2px; border-top: 1px dashed rgba(120, 240, 255, 0.14); padding-top: 5px; list-style: none; padding-left: 0; }
+.task-steps li { font-size: 9.5px; color: var(--muted); line-height: 1.35; }
+.task-steps li::before { content: "> "; color: #5eead4; }
 .task-origin { margin-top: 5px; font-size: 9px; color: var(--muted); letter-spacing: 0.04em; text-transform: uppercase; }
 .task-note-label { font-size: 9.5px; font-weight: 700; letter-spacing: 0.13em; text-transform: uppercase; margin: 0 0 4px 3px; }
 .msg.task-notify .bubble, .msg.task-done .bubble { border-left: 2px solid var(--accent-2); background: rgba(9, 29, 39, 0.88); }
@@ -1421,3 +1421,90 @@ body.classic .workspace-scene { display: flex; }
 .ws-nameplate.vacant { cursor:default; border-color:rgba(150,170,180,.18); }
 .ws-nameplate.vacant .ws-nameplate-text { color:#8fa3ad; }
 .ws-vacant-tag { font-size:7px; color:#8fa3ad; font-weight:700; letter-spacing:.04em; }
+
+/* ==========================================================================
+   Task panel — shows active tasks for ALL characters including the manager
+   ========================================================================== */
+.task-card {
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+  margin-bottom: 8px;
+  background: rgba(8, 22, 32, 0.65);
+  font-size: 11.5px;
+  line-height: 1.45;
+  position: relative;
+  overflow: hidden;
+}
+.task-card.queued { border-color: rgba(251, 191, 36, 0.35); background: rgba(42, 32, 8, 0.55); }
+.task-card.running { border-color: rgba(52, 211, 153, 0.35); background: rgba(8, 42, 32, 0.55); }
+.task-card .task-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.task-card .task-pulse {
+  width: 7px; height: 7px;
+  border-radius: 50%;
+  background: var(--accent-2);
+  box-shadow: 0 0 10px var(--accent-2);
+  animation: taskPulse 1.2s ease-in-out infinite;
+  flex: none;
+}
+.task-card.queued .task-pulse { background: var(--accent-3); box-shadow: 0 0 10px var(--accent-3); }
+.task-card .task-avatar {
+  width: 26px; height: 26px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: rgba(34, 211, 238, 0.1);
+  display: grid; place-items: center;
+  font-size: 12px; font-weight: 700;
+  flex: none;
+  overflow: hidden;
+}
+.task-card .task-avatar img { width: 100%; height: 100%; object-fit: cover; }
+.task-card .task-meta { flex: 1; min-width: 0; }
+.task-card .task-meta b {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.task-card .task-role {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+.task-card.queued .task-role { color: var(--accent-3); }
+.task-card .task-elapsed {
+  font-size: 9px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.task-card .task-desc {
+  font-size: 11px;
+  color: #c7dbe6;
+  margin-bottom: 4px;
+  white-space: pre-wrap;
+}
+.task-card .task-msg {
+  font-size: 10px;
+  color: var(--muted);
+  margin-bottom: 6px;
+  white-space: pre-wrap;
+}
+.task-card .task-steps {
+  margin: 0 0 6px;
+  padding-left: 14px;
+  font-size: 9.5px;
+  color: #9fb3c4;
+}
+.task-card .task-steps li { margin-bottom: 2px; }
+.task-card .task-origin {
+  font-size: 9px;
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+  padding-top: 5px;
+}
