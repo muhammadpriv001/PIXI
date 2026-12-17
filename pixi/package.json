@@ -1,0 +1,17 @@
+{
+  "name": "pixi",
+  "version": "1.0.0",
+  "description": "A local AI companion that lives inside your Windows PC. It hears only its owner, remembers what matters, takes on a real personality, and can actually control the machine — open apps, run PowerShell, read and write files, take screenshots, send keys, and delegate bigger jobs to your local `opencode` agent.",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "qrcode-terminal": "^0.12.0",
+    "whatsapp-web.js": "^1.34.8"
+  }
+}

@@ -2,12 +2,13 @@
 title PIXI
 cd /d "%~dp0"
 
-:: Start the WhatsApp "PIXI" group listener in the background.
-:: It polls WhatsApp Desktop via Freefall, treats your messages in the PIXI
-:: group as PIXI inputs, and replies back to that group only.
-start "PIXI WhatsApp Listener" /b "" "%~dp0.venv\Scripts\python.exe" -c "import asyncio, sys; sys.path.insert(0, '%~dp0'); from pixi.app import whatsapp_worker; asyncio.run(whatsapp_worker.start())"
+:: Start the Node.js WhatsApp WebSocket bridge in the background.
+:: It connects to WhatsApp Web, relays messages from the PIXI group to PIXI
+:: over WebSocket, and sends PIXI's replies back to WhatsApp.
+:: No screenshots are used.
+start "PIXI WhatsApp Bridge" /b "" node "%~dp0app\whatsapp_bridge.js"
 
-:: Start the PIXI server (the WhatsApp worker is also started inside the
+:: Start the PIXI server (the WhatsApp WS server is also started inside the
 :: server startup in pixi/app/main.py so it launches regardless of how PIXI is opened).
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run.ps1"
 if errorlevel 1 (

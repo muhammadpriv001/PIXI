@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_worker
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -304,10 +304,11 @@ async def _startup() -> None:
         freefall.ensure_overlay(force=True)
     except Exception:
         pass
-    # WhatsApp background worker: monitors the "PIXI" group only, treats the
-    # user's messages there as PIXI inputs, never treats PIXI's own messages as input.
+    # WhatsApp WebSocket bridge server: accepts connections from the Node.js
+    # WhatsApp bridge (pixi/app/whatsapp_bridge.js) and forwards messages to
+    # PIXI's agent. No screenshots — messages flow directly over WebSocket.
     try:
-        asyncio.create_task(whatsapp_worker.start())
+        asyncio.create_task(whatsapp_ws_server.start())
     except Exception:
         pass
 
@@ -323,7 +324,7 @@ async def _shutdown() -> None:
     except Exception:
         pass
     try:
-        await whatsapp_worker.stop()
+        await whatsapp_ws_server.stop()
     except Exception:
         pass
     try:
@@ -399,8 +400,14 @@ async def control_verified_stop(token: str = Header("", alias="X-Pixi-Token")) -
 
 @app.get("/api/whatsapp/status")
 def whatsapp_status() -> dict[str, Any]:
-    """Status of the WhatsApp 'PIXI' group background worker."""
-    return whatsapp_worker.status()
+    """Status of the WhatsApp WebSocket bridge."""
+    return {
+        "ok": True,
+        "group": os.environ.get("WHATSAPP_GROUP", "PIXI"),
+        "running": whatsapp_ws_server.is_running(),
+        "ws_host": os.environ.get("WHATSAPP_WS_HOST", "0.0.0.0"),
+        "ws_port": int(os.environ.get("WHATSAPP_WS_PORT") or "8766"),
+    }
 
 
 # --------------------------------------------------------------------------- #
