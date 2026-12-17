@@ -1508,3 +1508,22 @@ body.classic .workspace-scene { display: flex; }
   border-top: 1px solid var(--line);
   padding-top: 5px;
 }
+
+/* WhatsApp QR modal */
+.whatsapp-card .modal-body {
+  text-align: center;
+}
+.whatsapp-card #whatsapp-qr-img {
+  max-width: 260px;
+  max-height: 260px;
+  margin: 0 auto;
+  display: block;
+}
+.whatsapp-card #whatsapp-qr-placeholder {
+  font-size: 11px;
+  color: #8fb3c8;
+  padding: 20px;
+}
+.whatsapp-card .row.end {
+  justify-content: center;
+}

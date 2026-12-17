@@ -741,10 +741,27 @@
   </div>
 </div>
 
+<div class="modal hidden" id="whatsapp-modal" style="z-index:9999">
+  <div class="modal-card whatsapp-card" style="max-width:420px;width:90vw">
+    <header><h2>WhatsApp Bridge</h2><button class="icon-btn close" id="whatsapp-modal-close" aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
+    <div class="modal-body">
+      <div id="whatsapp-qr-container" style="text-align:center;padding:20px 0">
+        <div id="whatsapp-qr-placeholder" style="font-size:11px;color:#8fb3c8">Scanning for QR code...</div>
+        <img id="whatsapp-qr-img" src="" alt="QR code" style="display:none;border-radius:8px;box-shadow:0 4px 24px rgba(0,0,0,0.3)" />
+      </div>
+      <p class="muted small" id="whatsapp-hint" style="margin-top:10px">Open WhatsApp on your phone ‣ Settings ‣ Linked Devices ‣ Link a Device ‣ Scan this QR code</p>
+      <div class="row end" style="margin-top:16px">
+        <button class="btn ghost" id="whatsapp-refresh">Refresh QR</button>
+        <button class="btn primary" id="whatsapp-close" style="margin-left:8px">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=6.7"></script>
+<script src="/static/app.js?v=6.8"></script>
 </body>
 </html>
 
