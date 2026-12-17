@@ -29,3 +29,7 @@ pixi_prompt_*.txt
 pong.txt
 pong_response.txt
 test.txt
+
+# Node.js dependencies (do not commit)
+pixi/node_modules/
+pixi/package-lock.json
