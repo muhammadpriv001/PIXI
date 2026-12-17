@@ -1,12 +1,12 @@
 """WhatsApp background worker for the "PIXI" group.
 
 Monitors the WhatsApp group named ``PIXI`` (configurable via
-``WHATSAPP_GROUP``).  Messages the user sends in that group are treated as
-inputs for PIXI; PIXI's reply is sent back to the same group.  Messages that
-PIXI itself sent are never treated as inputs (tracked via ``last_seen``).
+``WHATSAPP_GROUP``). Messages the user sends in that group are treated as
+inputs for PIXI; PIXI's replies are sent back to the same group. Messages that
+PIXI itself sent are never treated as inputs (tracked via last-seen state).
 
 The worker drives WhatsApp Desktop through Freefall whole-PC control
-(:mod:`pixi.app.freefall`), so no unofficial WhatsApp API is needed.  It runs
+(:mod:`pixi.app.freefall`), so no unofficial WhatsApp API is needed. It runs
 as a background asyncio task started from the PIXI server startup.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any
 
 from PIL import ImageGrab
 
-from . import agent, config, db, events, freefall
+from . import agent, config, db, events, freefall, freefall_verify
 from .config import DATA
 
 log = logging.getLogger("pixi.whatsapp")
@@ -36,6 +36,10 @@ FRESH_WINDOW = int(os.environ.get("WHATSAPP_FRESH_WINDOW") or "300")
 
 _TASK: asyncio.Task | None = None
 _RUNNING = False
+
+# Keep WhatsApp Desktop open on the PIXI group between polls so we don't
+# have to re-open it every cycle.
+_WHATSAPP_OPEN = False
 
 
 # --------------------------------------------------------------------------- #
@@ -80,6 +84,10 @@ async def _freefall_task(task: str, *, timeout: float | None = None) -> dict[str
 
 async def _open_whatsapp_on_group() -> dict[str, Any]:
     """Open WhatsApp Desktop and make sure the PIXI group chat is visible."""
+    global _WHATSAPP_OPEN
+    if _WHATSAPP_OPEN:
+        return {"ok": True, "message": "WhatsApp already open on group."}
+
     task = (
         f"Open WhatsApp Desktop: press the Windows key, type 'whatsapp', press Enter. "
         f"Wait for WhatsApp Desktop to fully open and show your chat list. Then find "
@@ -87,7 +95,10 @@ async def _open_whatsapp_on_group() -> dict[str, Any]:
         f"needed, type '{GROUP}', press Enter, and click the group. Once the group "
         f"chat is open and visible, finish."
     )
-    return await _freefall_task(task)
+    res = await _freefall_task(task)
+    if res.get("ok"):
+        _WHATSAPP_OPEN = True
+    return res
 
 
 async def _capture_chat(path: Path) -> bool:
@@ -199,6 +210,8 @@ async def poll_once() -> dict[str, Any]:
     result["message"] = user_msg
     log.info("whatsapp new user message in %s: %s", GROUP, user_msg[:120])
 
+    # Route through PIXI's agent (this routes PC tasks to verified control,
+    # chat to normal reply, etc.)
     try:
         reply = await agent.respond(
             user_msg,
