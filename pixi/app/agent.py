@@ -754,13 +754,7 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
         cmd.append("--continue")
     if model:
         cmd += ["--model", model]
-    # Windows: pass prompts via attached file to avoid .cmd arg/newline mangling and command-line limits.
-    prompt_file = None
-    import tempfile
-    fd, prompt_file = tempfile.mkstemp(prefix="pixi_prompt_", suffix=".txt")
-    os.write(fd, prompt.encode("utf-8", errors="replace"))
-    os.close(fd)
-    cmd += ["--file", prompt_file, "Follow the attached prompt instructions exactly and complete the user request."]
+    # Pass the prompt via stdin so no temp prompt files are ever written to disk.
     for extra in (extra_files or []):
         if extra and os.path.exists(extra):
             cmd += ["--file", extra]
@@ -769,13 +763,15 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=cwd or str(config.ROOT.parent),
+            stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         try:
             stdout, stderr = await asyncio.wait_for(
-                proc.communicate(), timeout=timeout or MODEL_ATTEMPT_TIMEOUT
+                proc.communicate(input=prompt.encode("utf-8", errors="replace")),
+                timeout=timeout or MODEL_ATTEMPT_TIMEOUT
             )
         except asyncio.TimeoutError:
             await _kill_process_tree(proc)
@@ -827,12 +823,6 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
             result["error"] = api_err
     except Exception as exc:
         result = {"ok": False, "error": str(exc), "model": model, "seconds": round(time.time() - started, 2)}
-    finally:
-        if prompt_file:
-            try:
-                os.remove(prompt_file)
-            except Exception:
-                pass
     detail = " ".join(
         str(x or "") for x in (
             result.get("error"), result.get("stderr"), result.get("output")
@@ -1762,6 +1752,8 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
             await heartbeat
         except Exception:
             pass
+        # Delete any screenshots captured during this task so they don't clutter disk.
+        tools.cleanup_screenshots()
         rec["finished_at"] = _task_now()
         final_msg = "Task complete." if ok else "Task failed. Reporting what happened."
         _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
@@ -1816,6 +1808,8 @@ async def _run_character_task_freefall(rec: dict[str, Any], task: str, name: str
                 await freefall.stop()
         except Exception:
             pass
+        # Delete any screenshots captured during this task so they don't clutter disk.
+        tools.cleanup_screenshots()
         rec["finished_at"] = _task_now()
         final_msg = "Task complete." if ok else "Task failed. Reporting what happened."
         _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
@@ -2026,6 +2020,8 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
                 await freefall.stop()
             except Exception:
                 pass
+        # Delete any screenshots captured during this reply so they don't clutter disk.
+        tools.cleanup_screenshots()
 
     await _add("assistant", reply, pid)
     rec["reply"] = reply
