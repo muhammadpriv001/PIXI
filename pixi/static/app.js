@@ -3336,10 +3336,13 @@ function showWaSection(section) {
   const ph = $wa("whatsapp-qr-placeholder");
   const btnRow = $wa("wa-button-row");
   const done = $wa("wa-done");
-  if (qrContainer) qrContainer.style.display = section === "qr" ? "block" : "none";
+  const showQR = section === "qr";
+  const showStatus = section === "status";
+  const showButtons = section === "buttons" || section === "qr";
+  if (qrContainer) qrContainer.style.display = showQR ? "block" : "none";
   if (qrImg) { qrImg.style.display = "none"; qrImg.src = ""; }
-  if (ph) ph.style.display = section === "status" ? "block" : "none";
-  if (btnRow) btnRow.style.display = section === "buttons" ? "flex" : "none";
+  if (ph) ph.style.display = showStatus ? "block" : "none";
+  if (btnRow) btnRow.style.display = showButtons ? "flex" : "none";
   if (done) done.style.display = section === "done" ? "block" : "none";
 }
 
@@ -3417,7 +3420,6 @@ function connectWsWhatsApp() {
       showWaSection("qr");
       const img = $wa("whatsapp-qr-img");
       if (img && data.qr) { img.src = data.qr; img.style.display = "block"; }
-      showWaSection("buttons");
     } else if (data.type === "ready") {
       // WhatsApp client is linked and ready
       waConnected = true;
