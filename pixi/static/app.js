@@ -3321,17 +3321,15 @@ let waQr = null;
 function connectWsWhatsApp() {
   if (wsWhatsApp && wsWhatsApp.readyState <= 1) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const host = location.hostname || "127.0.0.1";
   try {
-    wsWhatsApp = new WebSocket(`${proto}//${location.host}:8766`);
+    wsWhatsApp = new WebSocket(`${proto}//${host}:8766/?role=ui`);
   } catch { return; }
   wsWhatsApp.onopen = () => {
     console.log("[whatsapp] WebSocket connected to bridge");
-    waConnected = true;
     clearTimeout(waRetry);
-    // Hide QR modal once connected
-    const m = $("#whatsapp-modal");
-    if (m) m.classList.add("hidden");
-    // Request current QR in case we need it (already connected, so no QR needed)
+    // Ask the bridge for the current QR if one is pending.
+    try { wsWhatsApp.send(JSON.stringify({ type: "get_qr" })); } catch {}
   };
   wsWhatsApp.onmessage = (ev) => {
     let data = {};
@@ -3339,10 +3337,9 @@ function connectWsWhatsApp() {
     if (data.type === "qr") {
       waQr = data.qr;
       const img = $("#whatsapp-qr-img");
-      if (img) img.src = data.qr;
+      if (img && data.qr) { img.src = data.qr; img.style.display = "block"; }
       const ph = $("#whatsapp-qr-placeholder");
       if (ph) ph.style.display = "none";
-    } else if (data.type === "ready") {
     } else if (data.type === "ready") {
       // WhatsApp is connected - hide QR modal
       waConnected = true;
@@ -3379,11 +3376,45 @@ function sendWhatsAppMessage(to, text) {
   wsWhatsApp.send(JSON.stringify({ type: "send_message", to, text }));
 }
 
+function closeWhatsAppModal() {
+  const modal = $("#whatsapp-modal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function requestWhatsAppQr() {
+  const ph = $("#whatsapp-qr-placeholder");
+  if (!wsWhatsApp || wsWhatsApp.readyState > 1) connectWsWhatsApp();
+  if (wsWhatsApp && wsWhatsApp.readyState === WebSocket.OPEN) {
+    try { wsWhatsApp.send(JSON.stringify({ type: "get_qr" })); } catch {}
+    if (ph && !waQr) {
+      ph.style.display = "block";
+      ph.textContent = "Requesting QR code…";
+      setTimeout(() => {
+        if (!waQr && ph.textContent === "Requesting QR code…") {
+          ph.textContent = "No QR received yet — start the WhatsApp bridge, then click Refresh QR.";
+        }
+      }, 5000);
+    }
+  } else if (ph && !waQr) {
+    ph.style.display = "block";
+    ph.textContent = "Waiting for WhatsApp bridge…";
+  }
+}
+
 function openWhatsAppModal() {
   const modal = $("#whatsapp-modal");
   const img = $("#whatsapp-qr-img");
+  const ph = $("#whatsapp-qr-placeholder");
   if (modal) modal.classList.remove("hidden");
-  if (img && waQr) { img.src = waQr; img.style.display = "block"; }
+  if (img && waQr) {
+    img.src = waQr;
+    img.style.display = "block";
+    if (ph) ph.style.display = "none";
+  } else if (ph) {
+    ph.style.display = "block";
+    ph.textContent = "Waiting for WhatsApp QR… make sure the bridge is running.";
+  }
+  requestWhatsAppQr();
 }
 
 function stopClock() {
@@ -3406,8 +3437,21 @@ function fmtClock() {
 }
 async function fetchWeather() {
   try {
-    const pos = await new Promise((res, rej) => navigator.geolocation.getCurrentPosition(res, rej));
-    const { latitude: lat, longitude: lon } = pos.coords;
+    let lat, lon;
+    try {
+      const pos = await new Promise((res, rej) =>
+        navigator.geolocation.getCurrentPosition(res, rej, { timeout: 6000, maximumAge: 600000 })
+      );
+      lat = pos.coords.latitude;
+      lon = pos.coords.longitude;
+    } catch {
+      // Permission denied or unavailable: fall back to coarse IP location.
+      const ip = await fetch("https://ipapi.co/json/", { signal: AbortSignal.timeout(6000) });
+      const ij = await ip.json();
+      if (ij.latitude == null) throw new Error("no location");
+      lat = ij.latitude;
+      lon = ij.longitude;
+    }
     const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current_weather=true&timezone=auto`, { signal: AbortSignal.timeout(8000) });
     const j = await r.json();
     const t = j.current_weather && j.current_weather.temperature;
@@ -3417,7 +3461,7 @@ async function fetchWeather() {
     }
   } catch (e) {
     const el = $("#weather-text");
-    if (el) el.textContent = "--°C";
+    if (el) el.textContent = "--°";
   }
 }
 function startClock() {
@@ -4968,10 +5012,13 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
 
   /* whatsapp */
   const wmc = $("#whatsapp-modal-close");
-  if (wmc) wmc.onclick = () => { $("#whatsapp-modal").classList.add("hidden"); };
+  if (wmc) wmc.onclick = closeWhatsAppModal;
+  const wmClose = $("#whatsapp-close");
+  if (wmClose) wmClose.onclick = closeWhatsAppModal;
   const wmRefresh = $("#whatsapp-refresh");
-  if (wmRefresh) wmRefresh.onclick = () => { wsWhatsApp && wsWhatsApp.readyState === WebSocket.OPEN && wsWhatsApp.send(JSON.stringify({ type: "get_qr" })); };
-  $("#whatsapp-modal").addEventListener("click", (e) => { if (e.target.id === "whatsapp-modal") $("#whatsapp-modal").classList.add("hidden"); });
+  if (wmRefresh) wmRefresh.onclick = () => { waQr = null; requestWhatsAppQr(); };
+  $("#whatsapp-modal").addEventListener("click", (e) => { if (e.target.id === "whatsapp-modal") closeWhatsAppModal(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeWhatsAppModal(); });
 
   const waBtn = $("#wa-connect-btn");
   if (waBtn) waBtn.onclick = () => { openWhatsAppModal(); };

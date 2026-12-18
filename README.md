@@ -321,5 +321,5 @@ PIXI/
 
 ## 10) Version
 
-- **PIXI Version:** 4.0.0
+- **PIXI Version:** 4.0.1
 - **Setup guide:** `README.md`

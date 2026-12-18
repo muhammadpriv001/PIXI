@@ -184,8 +184,12 @@ def _note_model_ok(model: str) -> None:
 
 
 async def _prewarm_models() -> None:
-    """Ping fallback models shortly after startup in the background so later
-    requests are fast without competing with the very first chat request."""
+    """Ping fallback models once shortly after startup in the background so
+    later requests are fast without competing with the very first chat request.
+
+    Models are NOT pinged periodically after that: pinging them on a timer burns
+    rate limits. Availability is refreshed on demand only when the chain gets
+    down to its last two untried models (see ``_run_opencode_prompt``)."""
     try:
         await asyncio.sleep(10)
         chain = _model_chain() or [""]
@@ -193,19 +197,6 @@ async def _prewarm_models() -> None:
         await _ping_all_models(chain)
     except Exception as exc:
         log.warning("model prewarm failed: %s", exc)
-
-
-async def _model_refresh_loop() -> None:
-    """Background loop: re-ping all models every 15 minutes to keep the
-    available model list fresh (newly available models added, dead ones dropped)."""
-    while True:
-        await asyncio.sleep(_PING_CACHE_TTL)
-        try:
-            chain = _model_chain() or [""]
-            log.debug("refreshing model availability cache (%d models)", len(chain))
-            await _ping_all_models(chain)
-        except Exception as exc:
-            log.warning("model refresh loop failed: %s", exc)
 
 
 def _model_chain() -> list[str]:
@@ -217,6 +208,46 @@ def _model_chain() -> list[str]:
         if m and m not in chain:
             chain.append(m)
     return chain
+
+
+async def quick_ack(message: str) -> str:
+    """Fast, natural LLM acknowledgement sent before a WhatsApp task runs.
+
+    Uses the direct Groq HTTP path (front of the opencode model chain) with a
+    hard 5s budget so the user immediately knows their message was received.
+    No hard-coded template is used when the model responds.
+    """
+    msg = (message or "").strip()
+    if not msg:
+        return ""
+    try:
+        text = await asyncio.wait_for(
+            grok.complete_text(
+                "You are PIXI, the user's personal AI running on their PC. They just sent "
+                "this instruction from WhatsApp. Output ONLY one short, warm, natural "
+                "acknowledgement in the same language as the message (max 12 words) that "
+                "confirms you received it and are starting now. Vary your wording. "
+                "Plain text only, no quotes, no reasoning, no promises of a time estimate.",
+                msg[:600],
+                temperature=0.8,
+                max_tokens=200,
+                reasoning_effort="low",
+            ),
+            timeout=6.0,
+        )
+        text = " ".join((text or "").strip().strip('"').split())
+        # Guard against reasoning text leaking into the ack; keep only the last
+        # short sentence if the model produced analysis before the reply.
+        if text and len(text) > 160:
+            parts = re.split(r"(?<=[.!?])\s+", text)
+            short = [p for p in parts if 1 <= len(p.split()) <= 16]
+            if short:
+                text = short[-1]
+        if text:
+            return text[:180]
+    except Exception as exc:
+        log.debug("quick_ack failed: %s", exc)
+    return "On it — I'm working on this now."
 
 
 def _is_switchable_error(text: str) -> bool:
@@ -678,14 +709,30 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
             log.warning("direct groq fallback failed: %s", exc)
         return None
 
+    refresh_triggered = False
+
     async def _try_order(order: list[str], limit: int) -> dict[str, Any] | None:
-        nonlocal session_id, last
+        nonlocal session_id, last, refresh_triggered
         count = 0
         for model in order:
             if model in tried:
                 continue
             if limit and count >= limit:
                 break
+            # Re-ping once when only the last two chain models remain untried.
+            # This is the only mid-request refresh (no periodic model pinging).
+            if not refresh_triggered:
+                remaining = [m for m in chain if m and m not in tried]
+                if len(remaining) <= 2:
+                    refresh_triggered = True
+                    try:
+                        fresh = await _ping_all_models(chain, force=True)
+                        for m in fresh:
+                            if m not in tried and m not in order:
+                                order.append(m)
+                        log.info("refreshed model availability at last-2-models: %s", ", ".join(fresh) or "none")
+                    except Exception as exc:
+                        log.debug("last-2-models refresh failed: %s", exc)
             tried.add(model)
             count += 1
             result, session_id = await _attempt(model, session_id)

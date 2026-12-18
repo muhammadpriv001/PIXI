@@ -1,11 +1,14 @@
 """WhatsApp WebSocket bridge server.
 
-Runs as a background task inside PIXI. Accepts WebSocket connections from the
-Node.js WhatsApp bridge (pixi/app/whatsapp_bridge.js), forwards incoming
-messages to PIXI's agent, and sends PIXI's replies back to WhatsApp.
+Two kinds of clients connect to this server on the same port:
 
-No screenshots are used — messages flow directly between WhatsApp Web and PIXI
-over WebSocket.
+* the Node.js bridge (``whatsapp_bridge.js``) at ``/?role=bridge`` (default),
+* the PIXI browser UI at ``/?role=ui``.
+
+The server relays QR/ready events and incoming messages from the bridge to the
+UI, and relays ``get_qr`` / ``send_message`` requests from the UI to the bridge.
+Incoming messages are also routed through PIXI's agent and the reply is sent
+back to WhatsApp through the bridge.  No screenshots are used.
 """
 from __future__ import annotations
 
@@ -13,32 +16,82 @@ import asyncio
 import json
 import logging
 import os
+
 import websockets
+from websockets.exceptions import ConnectionClosed
 
 from . import agent
-from .config import DATA
 
 log = logging.getLogger("pixi.whatsapp_ws")
 
 WS_HOST = os.environ.get("WHATSAPP_WS_HOST", "0.0.0.0")
 WS_PORT = int(os.environ.get("WHATSAPP_WS_PORT") or "8766")
 
-SERVER: websockets.WebSocketServer | None = None
-CLIENT_WS: websockets.WebSocketServerProtocol | None = None
+SERVER: "websockets.WebSocketServer | None" = None
+BRIDGE_WS = None
+UI_CLIENTS: set = set()
 CLIENT_LOCK = asyncio.Lock()
 
 
-async def _handle_client(websocket, path):
-    """Handle a connection from the Node.js WhatsApp bridge."""
-    global CLIENT_WS
-    async with CLIENT_LOCK:
-        if CLIENT_WS is not None:
+async def _broadcast_ui(payload: dict) -> None:
+    """Send a JSON payload to every connected browser UI client."""
+    if not UI_CLIENTS:
+        return
+    message = json.dumps(payload)
+    dead = []
+    for ws in list(UI_CLIENTS):
+        try:
+            await ws.send(message)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        UI_CLIENTS.discard(ws)
+
+
+async def _forward_to_bridge(payload: dict) -> None:
+    if BRIDGE_WS is None:
+        return
+    try:
+        await BRIDGE_WS.send(json.dumps(payload))
+    except Exception:
+        log.exception("failed to forward message to WhatsApp bridge")
+
+
+async def _handle_ui(websocket) -> None:
+    """Browser UI connection: only relays requests to the Node bridge."""
+    UI_CLIENTS.add(websocket)
+    log.info("PIXI UI connected for WhatsApp (%d client/s)", len(UI_CLIENTS))
+    try:
+        async for message in websocket:
             try:
-                await websocket.close()
-            except Exception:
-                pass
-            return
-        CLIENT_WS = websocket
+                data = json.loads(message)
+            except json.JSONDecodeError:
+                continue
+            kind = data.get("type")
+            if kind == "get_qr":
+                await _forward_to_bridge({"type": "get_qr"})
+            elif kind == "send_message":
+                await _forward_to_bridge(data)
+    except ConnectionClosed:
+        pass
+    finally:
+        UI_CLIENTS.discard(websocket)
+        log.info("PIXI UI disconnected from WhatsApp relay")
+
+
+async def _handle_bridge(websocket) -> None:
+    """Node.js bridge connection: QR/ready events and incoming messages."""
+    global BRIDGE_WS
+
+    async with CLIENT_LOCK:
+        old = BRIDGE_WS
+        BRIDGE_WS = websocket
+    if old is not None and old is not websocket:
+        try:
+            await old.close()
+        except Exception:
+            pass
+
     log.info("WhatsApp bridge connected from %s", websocket.remote_address)
     try:
         async for message in websocket:
@@ -47,7 +100,14 @@ async def _handle_client(websocket, path):
             except json.JSONDecodeError:
                 continue
 
-            if data.get("type") != "incoming_message":
+            kind = data.get("type")
+
+            # QR / ready events are pure UI notifications.
+            if kind in ("qr", "ready", "status"):
+                await _broadcast_ui(data)
+                continue
+
+            if kind != "incoming_message":
                 continue
 
             from_id = str(data.get("from", ""))
@@ -58,37 +118,79 @@ async def _handle_client(websocket, path):
 
             log.info("WhatsApp message from %s: %s", from_id, text[:120])
 
-            # Route through PIXI's agent (PC tasks go to verified control,
-            # chat goes to normal reply).
-            try:
-                reply = await agent.respond(
+            # Mirror the incoming message in the browser UI.
+            await _broadcast_ui({
+                "type": "incoming_message",
+                "from": from_id,
+                "text": text,
+                "group": group or "PIXI",
+            })
+
+            # Start the actual task immediately, and in parallel get a fast,
+            # natural LLM acknowledgement so the user knows PIXI picked it up.
+            task = asyncio.create_task(
+                agent.respond(
                     text,
                     persona_id="pixi",
                     lang="auto",
                     allow_tools=True,
                 )
+            )
+            try:
+                ack = await agent.quick_ack(text)
+            except Exception:
+                ack = ""
+            if ack:
+                await _forward_to_bridge({
+                    "type": "send_message",
+                    "to": from_id,
+                    "text": ack,
+                })
+
+            # Wait for the task to finish and send the final structured reply.
+            try:
+                reply = await task
                 reply_text = str(reply.get("reply") or "").strip()
             except Exception as exc:
                 log.exception("agent reply failed")
                 reply_text = f"I had trouble replying: {str(exc)[:200]}"
 
-            # Send the reply back to WhatsApp via the bridge.
-            if reply_text and CLIENT_WS is not None:
-                try:
-                    await CLIENT_WS.send(json.dumps({
-                        "type": "send_message",
-                        "to": from_id,
-                        "text": reply_text,
-                    }))
-                except Exception:
-                    log.exception("failed to send reply via WebSocket")
-    except websockets.ConnectionClosed:
+            if reply_text:
+                await _forward_to_bridge({
+                    "type": "send_message",
+                    "to": from_id,
+                    "text": reply_text,
+                })
+    except ConnectionClosed:
         pass
     finally:
         async with CLIENT_LOCK:
-            if CLIENT_WS is websocket:
-                CLIENT_WS = None
+            if BRIDGE_WS is websocket:
+                BRIDGE_WS = None
     log.info("WhatsApp bridge disconnected")
+
+
+def _request_path(websocket) -> str:
+    """Return the request path+query across websockets library versions."""
+    request = getattr(websocket, "request", None)
+    path = getattr(request, "path", None)
+    if path is None:
+        path = getattr(websocket, "path", "")
+    return path or ""
+
+
+async def _handle_client(websocket):
+    """Dispatch a connection based on its ``?role=`` query parameter.
+
+    Only an explicit ``role=bridge`` connection (the Node.js bridge) may act
+    as the bridge; every other client (including stale browser tabs) is
+    treated as a read-only UI listener.
+    """
+    path = _request_path(websocket)
+    if "role=bridge" in path:
+        await _handle_bridge(websocket)
+    else:
+        await _handle_ui(websocket)
 
 
 async def start() -> None:
@@ -102,17 +204,23 @@ async def start() -> None:
 
 async def stop() -> None:
     """Stop the WebSocket server."""
-    global SERVER, CLIENT_WS
+    global SERVER, BRIDGE_WS
     if SERVER is not None:
         SERVER.close()
         await SERVER.wait_closed()
         SERVER = None
-    if CLIENT_WS is not None:
+    for ws in list(UI_CLIENTS):
         try:
-            await CLIENT_WS.close()
+            await ws.close()
         except Exception:
             pass
-        CLIENT_WS = None
+    UI_CLIENTS.clear()
+    if BRIDGE_WS is not None:
+        try:
+            await BRIDGE_WS.close()
+        except Exception:
+            pass
+        BRIDGE_WS = None
 
 
 def is_running() -> bool:

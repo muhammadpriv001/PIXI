@@ -260,13 +260,11 @@ async def _startup() -> None:
         voice.import_packages()
     except Exception:
         pass
-    # Prewarm model availability in the background and refresh every 15 minutes.
-    # (Do NOT prime an extra opencode session at boot: it burns Groq's TPM budget
-    # and competes with the user's first request.)
+    # Ping model availability ONCE at startup; never on a periodic timer.
+    # The chain refreshes on demand only when it reaches its last two models.
     try:
         import asyncio as _asyncio
         _asyncio.create_task(agent._prewarm_models())
-        _asyncio.create_task(agent._model_refresh_loop())
     except Exception:
         pass
     # Persistent background cleanup of stray .txt files (pixi_prompt_*.txt,

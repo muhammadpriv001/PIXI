@@ -2,12 +2,14 @@ const { Client, LocalAuth } = require('whatsapp-web.js');
 const QRCode = require('qrcode');
 const WebSocket = require('ws');
 
-const WS_URL = process.env.WS_URL || 'ws://127.0.0.1:8766';
+const WS_URL = process.env.WS_URL || 'ws://127.0.0.1:8766/?role=bridge';
 const GROUP_NAME = process.env.WHATSAPP_GROUP || 'PIXI';
 
 let ws = null;
 let client = null;
 let currentQr = null;
+// Texts PIXI sent itself, so our own replies are never treated as user input.
+const sentTexts = new Map();
 
 function connectWS() {
   ws = new WebSocket(WS_URL);
@@ -46,15 +48,16 @@ function sendWhatsAppMessage(to, text) {
   if (!client) return;
   client.sendMessage(to, text).then(() => {
     console.log('[bridge] Sent via WhatsApp to', to);
+    sentTexts.set(text.trim(), Date.now());
   }).catch((e) => {
     console.error('[bridge] Failed to send WhatsApp message:', e.message);
   });
 }
 
 function sendQrToFrontend(qr) {
-  currentQr = qr;
   QRCode.toDataURL(qr, { margin: 1, scale: 4, color: { dark: '#000000', light: '#FFFFFFFF' } })
     .then((dataUrl) => {
+      currentQr = dataUrl;
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: 'qr', qr: dataUrl }));
         console.log('[bridge] Sent QR code to frontend');
@@ -82,14 +85,14 @@ function initClient() {
 
   client.on('ready', () => {
     console.log('[bridge] WhatsApp client is ready!');
+    currentQr = null;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ type: 'ready' }));
-      currentQr = null;
     }
   });
 
   client.on('message', async (msg) => {
-    // Only process messages from the PIXI group or direct messages
+    // Only process messages from the PIXI group
     const chat = await msg.getChat();
     const isGroup = chat.isGroup;
     const groupName = isGroup ? chat.name : null;
@@ -99,21 +102,31 @@ function initClient() {
       return;
     }
 
+    const text = (msg.body || '').trim();
+    if (!text) return;
+
+    // A solo group posts the owner's phone messages as `fromMe`, so we accept
+    // those while ignoring the replies PIXI itself just sent.
     if (msg.fromMe) {
-      // Ignore our own messages
-      return;
+      const sentAt = sentTexts.get(text);
+      if (sentAt && Date.now() - sentAt < 15000) {
+        return; // this is PIXI's own reply, never an input
+      }
     }
 
-    const text = msg.body.trim();
-    if (!text) return;
+    // Drop old bookkeeping entries.
+    for (const [body, ts] of sentTexts) {
+      if (Date.now() - ts > 60000) sentTexts.delete(body);
+    }
 
     console.log(`[bridge] WhatsApp message from ${msg.author}: ${text}`);
 
-    // Send to PIXI via WebSocket
+    // Send to PIXI via WebSocket. Reply goes back to the group itself.
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({
         type: 'incoming_message',
-        from: msg.author,
+        from: chat.id._serialized,
+        author: msg.author,
         text: text,
         group: GROUP_NAME,
         timestamp: msg.timestamp,

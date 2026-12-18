@@ -117,23 +117,26 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
   gap: 6px;
   cursor: pointer;
 }
-.wa-pill .wa-icon { font-size: 12px; }
+.wa-pill .wa-icon { width: 13px; height: 13px; fill: currentColor; flex: none; }
 .wa-pill:hover { background: rgba(37, 211, 102, 0.2); border-color: #25d366; color: #fff; }
 
 .clock-weather-pill {
-  font-size: 13px;
-  letter-spacing: 0.05em;
-  padding: 6px 12px;
-  border-radius: 999px;
+  font-size: 16px;
+  letter-spacing: 0.04em;
+  padding: 8px 24px;
+  border-radius: 10px;
   border: 1px solid #f6c76a;
   color: #f6c76a;
   background: rgba(246, 199, 106, 0.12);
   white-space: nowrap;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  justify-content: center;
+  gap: 12px;
+  min-width: 240px;
 }
-.cw-divider { color: rgba(246, 199, 106, 0.5); font-size: 13px; margin: 0 2px; }
+.cw-icon { width: 20px; height: 20px; flex: none; opacity: 0.95; }
+.cw-divider { width: 1px; height: 18px; background: rgba(246, 199, 106, 0.4); margin: 0 2px; }
 .clock-weather-pill #clock-text { font-weight: 700; }
 .clock-weather-pill #weather-text { font-weight: 600; }
 
@@ -218,10 +221,15 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 /* ---------------------------------- app shell ------------------------------ */
 .app { height: 100vh; display: flex; flex-direction: column; padding: 12px 14px 14px; gap: 12px; }
 .topbar {
-  display: flex; align-items: center; gap: 16px; padding: 8px 12px; border-radius: 14px;
+  display: grid; grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center; gap: 14px; padding: 8px 12px; border-radius: 14px;
   border: 1px solid var(--line); background: rgba(7, 17, 26, 0.72); backdrop-filter: blur(14px);
   flex: none;
 }
+.topbar-left { display: flex; align-items: center; gap: 5px; min-width: 0; margin-left: -4px; }
+.topbar-left .pill { font-size: 9px; letter-spacing: 0.05em; padding: 3px 7px; }
+.topbar-left .brand { min-width: 0; }
+.topbar-left .wa-pill { font-size: 9.5px; padding: 3px 9px; gap: 5px; }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 190px; }
 .brand-mark {
   width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center;
@@ -231,8 +239,8 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .brand-text { display: flex; flex-direction: column; line-height: 1.1; }
 .brand-text b { font-size: 15px; letter-spacing: 0.24em; }
 .brand-text span { color: var(--muted); font-size: 10.5px; letter-spacing: 0.06em; }
-.topbar-center { display: flex; gap: 8px; align-items: center; flex: 1; }
-.topbar-actions { display: flex; gap: 7px; align-items: center; }
+.topbar-center { display: flex; gap: 8px; align-items: center; justify-content: center; }
+.topbar-actions { display: flex; gap: 12px; align-items: center; justify-content: flex-end; }
 
 .bridge {
   flex: 1; min-height: 0; display: grid; gap: 12px;
@@ -553,9 +561,9 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .lang-chip select option { background: #0a1f2c; color: var(--text); }
 .onboard-head-tools { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; justify-content: flex-end; }
 .lock-foot .lock-lang { margin-left: 10px; vertical-align: middle; }
-.topbar-lang { height: 28px; padding: 0 2px; }
+.topbar-lang { height: 34px; padding: 0 8px; }
 .topbar-lang > span { display: none; }
-.topbar-lang select { font-size: 10.5px; max-width: 108px; padding: 3px 6px; }
+.topbar-lang select { font-size: 11.5px; min-width: 148px; max-width: 190px; padding: 5px 10px; }
 @media (max-width: 640px) {
   .lang-chip > span { display: none; }
   .topbar-lang { display: none; }
@@ -814,7 +822,7 @@ body.classic .orb-scene > .node-col, body.classic .orb-scene > .orb-stage { disp
 body.classic .orb-stage { margin-top: 0; }
 /* Right chat panel and the Character Workspace panel share the exact same height. */
 body.classic .voice-panel { height: auto; max-height: none; min-height: 0; align-self: stretch; }
-body.classic .topbar-center .pill { display: none; }
+body.classic .topbar-left #engine-pill, body.classic .topbar-left #voice-pill { display: none; }
 body.floating .world-panel, body.floating .hub-panel { display: none; }
 body.floating .bridge { grid-template-columns: minmax(0, 1fr) minmax(360px, 0.9fr); grid-template-rows: minmax(0, 1fr); grid-template-areas: "stage voice"; }
 body.floating .app { padding: 8px 220px 8px 8px; }
@@ -831,7 +839,9 @@ body.floating .topbar { margin-right: -212px; }
   .panel { min-height: 380px; }
   .world-panel { min-height: 520px; }
   .hub-panel { min-height: 240px; }
-  .topbar { flex-wrap: wrap; }
+  .topbar { grid-template-columns: minmax(0, 1fr) auto; }
+  .topbar-center { order: 3; grid-column: 1 / -1; justify-content: center; }
+  .clock-weather-pill { min-width: 0; font-size: 14px; padding: 7px 16px; }
   .topbar-actions { flex-wrap: wrap; }
   body.floating .app { padding: 8px; }
   body.floating .topbar { margin-right: 0; }
