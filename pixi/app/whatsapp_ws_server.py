@@ -155,6 +155,11 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
             )
 
         task = asyncio.create_task(_decide_and_respond())
+        # PIXI group messages are WhatsApp inputs by definition.  Always force
+        # WhatsApp handling so implicit messages ("tell Ali I'll be late")
+        # route to the bridge even when the decider can't run (models
+        # rate-limited) and can't classify without the word "WhatsApp".
+        route_hint = "whatsapp"
         # Bare numbers (contact disambiguation picks) reply instantly with
         # the final result; no need for a separate "working on it" ack.
         bare_pick = bool(re.fullmatch(r"\s*\d{1,2}\s*[\.\)]?\s*", text or ""))
@@ -164,12 +169,13 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
                 ack = await agent.quick_ack(text)
             except Exception:
                 ack = ""
-            if ack:
-                await _forward_to_bridge({
-                    "type": "send_message",
-                    "to": from_id,
-                    "text": ack,
-                })
+        if not ack:
+            ack = "Got it — I'm working on this now."
+        await _forward_to_bridge({
+            "type": "send_message",
+            "to": from_id,
+            "text": ack,
+        })
 
         # Wait for the task to finish and send the final structured reply.
         try:
@@ -184,6 +190,13 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
                 "type": "send_message",
                 "to": from_id,
                 "text": reply_text,
+            })
+        else:
+            # Always send something back so the user knows PIXI finished.
+            await _forward_to_bridge({
+                "type": "send_message",
+                "to": from_id,
+                "text": "Done.",
             })
     except Exception:
         log.exception("failed to process incoming WhatsApp message")
