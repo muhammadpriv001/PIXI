@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -1263,6 +1263,36 @@ def awareness(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     except Exception:
         pass
     return info
+
+
+@app.get("/api/greeting/startup")
+async def greeting_startup(
+    name: str = "",
+    weather_temp: float | None = None,
+    weather_code: int | None = None,
+    token: str = Header("", alias="X-Pixi-Token"),
+) -> dict[str, Any]:
+    """Fast startup briefing for the manager voice (local workers, no LLM)."""
+    gated(token)
+    manager_id = agent.manager_persona_id()
+    with db.connect() as conn:
+        row = conn.execute("select * from personas where id=?", (manager_id,)).fetchone()
+    persona = dict(row) if row else {}
+    snap = _SYSTEM_CACHE.get("data")
+    age_raw = time.time() - float(_SYSTEM_CACHE.get("ts") or 0)
+    if not snap or age_raw > _SYSTEM_REFRESH_SECONDS * 3:
+        try:
+            snap = await asyncio.to_thread(_refresh_system_cache)
+        except Exception:
+            snap = snap or {}
+    greet_name = (name or "").strip() or db.get_setting("user_name", "")
+    return await startup_brief.build_briefing(
+        persona=persona,
+        greet_name=greet_name,
+        weather_temp=weather_temp,
+        weather_code=weather_code,
+        snapshot=snap,
+    )
 
 
 # --------------------------------------------------------------------------- #
