@@ -311,8 +311,12 @@ async def _startup() -> None:
     except Exception:
         pass
     # Launch (and supervise) the Node.js WhatsApp bridge automatically so
-    # starting PIXI also brings WhatsApp online. QR is only fetched when the
-    # user clicks "Connect Mobile Device" in the UI.
+    # starting PIXI also brings WhatsApp online.  Clear any stored WhatsApp
+    # session first so a fresh QR code is shown on every server restart.
+    try:
+        whatsapp_bridge.clear_session()
+    except Exception:
+        pass
     try:
         whatsapp_bridge.start()
     except Exception:

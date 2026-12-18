@@ -53,6 +53,74 @@ def is_running() -> bool:
     return _PROC is not None and _PROC.poll() is None
 
 
+def _force_remove(path: Path) -> None:
+    """Remove a file or directory tree, handling Windows read-only / locked files."""
+    import stat
+
+    def _on_error(func, p, exc_info):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except Exception:
+            pass
+
+    if path.is_dir():
+        shutil.rmtree(path, onerror=_on_error)
+    elif path.exists():
+        try:
+            path.unlink()
+        except Exception:
+            pass
+
+
+def clear_session() -> None:
+    """Kill any running bridge process (ours or a leftover from a previous
+    server instance) and wipe stored WhatsApp session/auth data so the next
+    bridge start requires a fresh QR code scan."""
+    global _PROC
+    # Kill our tracked bridge process, if any.
+    proc, _PROC = _PROC, None
+    if proc is not None and proc.poll() is None:
+        try:
+            _kill_tree(proc.pid)
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    # Kill any leftover node.exe processes running whatsapp_bridge.js from a
+    # previous server instance so they don't hold the old session / WS slot.
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command",
+                 "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
+                 "Where-Object { $_.CommandLine -like '*whatsapp_bridge.js*' } | "
+                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=8,
+            )
+    except Exception:
+        pass
+    # Give file handles a moment to release after killing processes.
+    try:
+        import time as _time
+        _time.sleep(1.0)
+    except Exception:
+        pass
+    cache_dirs = [config.ROOT / ".wwebjs_cache", config.ROOT / ".wwebjs_auth"]
+    for cache_dir in cache_dirs:
+        if cache_dir.exists():
+            try:
+                _force_remove(cache_dir)
+                log.info("Cleared WhatsApp bridge session data (%s).", cache_dir)
+            except Exception as exc:
+                log.warning("Could not clear WhatsApp bridge session data (%s): %s", cache_dir, exc)
+
+
 def _kill_tree(pid: int) -> None:
     try:
         if os.name == "nt":
