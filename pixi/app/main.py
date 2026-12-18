@@ -1764,6 +1764,7 @@ class ChatIn(BaseModel):
     lang: str = "auto"
     allow_tools: bool = True
     voice_mood: dict[str, Any] | None = None
+    route: str = ""
 
 class RouteIn(BaseModel):
     text: str
@@ -1791,7 +1792,7 @@ async def chat(body: ChatIn, token: str = Header("", alias="X-Pixi-Token")) -> d
     current = mood.fuse(text_mood, voice_mood)
     try:
         result = await agent.respond(body.text.strip(), body.persona_id, body.lang,
-                                     body.allow_tools, current)
+                                     body.allow_tools, current, route=body.route)
     except Exception as e:
         import traceback
         traceback.print_exc()

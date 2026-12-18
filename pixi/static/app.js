@@ -2419,10 +2419,14 @@ async function sendText(text, voiceMood = null) {
   };
   $("#orb").classList.add("listening");
   try {
-    // Decider: route visual-like requests from upper chat to visual session.
+    // Decider: let PIXI's routing brain classify the message (visual,
+    // WhatsApp incl. implicit "tell Ali I'll be late", Spotify, PC control,
+    // task or chat) and pass that hint to the chat pipeline.
+    let routeHint = "";
     try {
       const routeRes = await api("/api/route", { method: "POST", body: JSON.stringify({ text }) });
-      if (routeRes.route === "visual") {
+      routeHint = routeRes.route || "";
+      if (routeHint === "visual") {
         finishPending();
         if (S.personaId === pid) addMessage("assistant", "Sending this to the Visual session...", "", senderPersona);
         await loadVisual(text);
@@ -2431,7 +2435,7 @@ async function sendText(text, voiceMood = null) {
     } catch (_) { /* fall back to normal chat */ }
     const res = await api("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, persona_id: pid, lang: S.lang, voice_mood: voiceMood || undefined }),
+      body: JSON.stringify({ text, persona_id: pid, lang: S.lang, voice_mood: voiceMood || undefined, route: routeHint || undefined }),
     });
     finishPending();
     const resPid = res.persona_id || pid;

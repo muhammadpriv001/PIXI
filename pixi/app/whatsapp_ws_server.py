@@ -136,17 +136,25 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
             "group": group or "PIXI",
         })
 
-        # Start the actual task immediately, and in parallel get a fast,
-        # natural LLM acknowledgement so the user knows PIXI picked it up.
-        task = asyncio.create_task(
-            agent.respond(
+        # Ask the routing decider (the brain) to classify the message first,
+        # then run the normal respond pipeline with that route hint.  This lets
+        # implicit messages like "tell Ali I'll be late" route correctly even
+        # without the word "WhatsApp".  Meanwhile get a fast acknowledgement.
+        async def _decide_and_respond() -> dict[str, Any]:
+            try:
+                route_hint = await agent.decide_route(text)
+            except Exception:
+                route_hint = ""
+            return await agent.respond(
                 text,
                 persona_id="pixi",
                 lang="auto",
                 allow_tools=True,
                 context_key=f"whatsapp:{from_id}",
+                route=route_hint,
             )
-        )
+
+        task = asyncio.create_task(_decide_and_respond())
         # Bare numbers (contact disambiguation picks) reply instantly with
         # the final result; no need for a separate "working on it" ack.
         bare_pick = bool(re.fullmatch(r"\s*\d{1,2}\s*[\.\)]?\s*", text or ""))
