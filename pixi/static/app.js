@@ -3317,6 +3317,7 @@ let wsWhatsApp = null;
 let waRetry = null;
 let waConnected = false;
 let waQr = null;
+let waWantQr = false;
 
 function connectWsWhatsApp() {
   if (wsWhatsApp && wsWhatsApp.readyState <= 1) return;
@@ -3328,8 +3329,9 @@ function connectWsWhatsApp() {
   wsWhatsApp.onopen = () => {
     console.log("[whatsapp] WebSocket connected to bridge");
     clearTimeout(waRetry);
-    // Ask the bridge for the current QR if one is pending.
-    try { wsWhatsApp.send(JSON.stringify({ type: "get_qr" })); } catch {}
+    // Never request the QR on page load; only continue a request the user
+    // already started by clicking "Connect Mobile Device".
+    if (waWantQr) requestWhatsAppQr();
   };
   wsWhatsApp.onmessage = (ev) => {
     let data = {};
@@ -3343,6 +3345,7 @@ function connectWsWhatsApp() {
     } else if (data.type === "ready") {
       // WhatsApp is connected - hide QR modal
       waConnected = true;
+      waWantQr = false;
       const modal = $("#whatsapp-modal");
       if (modal) modal.classList.add("hidden");
       const img = $("#whatsapp-qr-img");
@@ -3377,11 +3380,13 @@ function sendWhatsAppMessage(to, text) {
 }
 
 function closeWhatsAppModal() {
+  waWantQr = false;
   const modal = $("#whatsapp-modal");
   if (modal) modal.classList.add("hidden");
 }
 
 function requestWhatsAppQr() {
+  waWantQr = true;
   const ph = $("#whatsapp-qr-placeholder");
   if (!wsWhatsApp || wsWhatsApp.readyState > 1) connectWsWhatsApp();
   if (wsWhatsApp && wsWhatsApp.readyState === WebSocket.OPEN) {

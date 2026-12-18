@@ -225,3 +225,8 @@ async def stop() -> None:
 
 def is_running() -> bool:
     return SERVER is not None
+
+
+def has_bridge() -> bool:
+    """True when the Node.js WhatsApp bridge is connected."""
+    return BRIDGE_WS is not None

@@ -2,14 +2,9 @@
 title PIXI
 cd /d "%~dp0"
 
-:: Start the Node.js WhatsApp WebSocket bridge in the background.
-:: It connects to WhatsApp Web, relays messages from the PIXI group to PIXI
-:: over WebSocket, and sends PIXI's replies back to WhatsApp.
-:: No screenshots are used.
-start "PIXI WhatsApp Bridge" /b "" node "%~dp0app\whatsapp_bridge.js"
-
-:: Start the PIXI server (the WhatsApp WS server is also started inside the
-:: server startup in pixi/app/main.py so it launches regardless of how PIXI is opened).
+:: Start the PIXI server. The WhatsApp WebSocket server and the Node.js
+:: WhatsApp bridge are launched automatically by app/main.py on startup, so
+:: there is no separate bridge window/process to start by hand.
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0run.ps1"
 if errorlevel 1 (
   echo.
