@@ -48,17 +48,31 @@ if not OPENROUTER_API_KEY:
     except Exception:
         pass
 
-VISION_MODEL = os.environ.get(
-    "PIXI_VISION_MODEL", "openrouter/google/gemini-3.1-flash-lite"
-).strip()
-# gemini-3.1-flash-lite is text-only; use a vision-capable model for screenshots.
-# If the configured model is text-only, fall back to a known vision model.
-TEXT_ONLY_MODELS = {
-    "google/gemini-3.1-flash-lite",
-    "openrouter/google/gemini-3.1-flash-lite",
-}
-if VISION_MODEL in TEXT_ONLY_MODELS:
-    VISION_MODEL = "qwen/qwen4-35b-a3b"  # cheap vision model on OpenRouter
+# Vision backends, tried in order.  The screenshot has to actually be seen:
+# Groq's Qwen3.8-27B accepts image parts and is fast/reliable with the Groq
+# key already configured for PIXI's main model chain.  OpenRouter vision
+# models remain as fallbacks when that key/quota is unavailable.
+GROQ_VISION_MODELS = [
+    m.strip()
+    for m in os.environ.get("PIXI_GROQ_VISION_MODELS", "qwen/qwen3.8-27b").split(",")
+    if m.strip()
+]
+OPENROUTER_VISION_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "PIXI_OPENROUTER_VISION_MODELS",
+        ",".join([
+            "qwen/qwen4-35b-a3b",
+            "openai/gpt-4o-mini",
+            "google/gemma-4-31b-it:free",
+            "google/gemma-4-26b-a4b-it:free",
+            "nvidia/nemotron-3.5-super-vl:free",
+        ]),
+    ).split(",")
+    if m.strip()
+]
+VISION_MODEL = GROQ_VISION_MODELS[0] if GROQ_VISION_MODELS else "qwen/qwen3.8-27b"
+OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 
 VERIFY_PROMPT = """You are PIXI's vision verifier for whole-PC control. You see the
 user's screen and must decide the NEXT action to take toward completing the task.
@@ -99,7 +113,171 @@ Reply with ONLY the ACTION line, nothing else."""
 
 
 def _openrouter_key() -> str:
-    return OPENROUTER_API_KEY
+    if OPENROUTER_API_KEY:
+        return OPENROUTER_API_KEY
+    try:
+        return freefall.openrouter_key()
+    except Exception:
+        return ""
+
+
+def _vision_candidates() -> list[tuple[str, str, str]]:
+    """Ordered (endpoint_url, api_key, model) list for screenshot reasoning."""
+    out: list[tuple[str, str, str]] = []
+    # Prefer Groq: Qwen3.8-27B is multimodal, fast, and uses the existing key.
+    try:
+        from . import grok
+
+        key, _model, base = grok.credentials()
+        if key:
+            endpoint = f"{base.rstrip('/')}/chat/completions"
+            for model in GROQ_VISION_MODELS:
+                out.append((endpoint, key, model))
+    except Exception:
+        log.debug("groq vision credentials unavailable", exc_info=True)
+    token = _openrouter_key()
+    if token:
+        for model in OPENROUTER_VISION_MODELS:
+            out.append((OPENROUTER_URL, token, model))
+    seen: set[tuple[str, str]] = set()
+    unique: list[tuple[str, str, str]] = []
+    for endpoint, key, model in out:
+        mark = (endpoint, model)
+        if mark in seen:
+            continue
+        seen.add(mark)
+        unique.append((endpoint, key, model))
+    return unique
+
+
+def _message_text(msg: dict[str, Any]) -> str:
+    """Extract visible answer text, tolerating reasoning-only model replies."""
+    content = msg.get("content")
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                t = part.get("text")
+                if isinstance(t, str):
+                    parts.append(t)
+            elif isinstance(part, str):
+                parts.append(part)
+        content = "\n".join(parts)
+    text = str(content or "").strip()
+    if not text:
+        text = str(msg.get("reasoning") or msg.get("reasoning_content") or "").strip()
+    return text
+
+
+async def _vision_chat(
+    messages: list[dict[str, Any]],
+    *,
+    parse: Any = None,
+    max_tokens: int = 800,
+    temperature: float = 0.2,
+) -> dict[str, Any]:
+    """Ask the first working vision backend; fall back on quota/HTTP/parse errors."""
+    candidates = _vision_candidates()
+    if not candidates:
+        return {"ok": False, "error": "No vision API key available."}
+    errors: list[str] = []
+    async with httpx.AsyncClient(timeout=55) as client:
+        for endpoint, key, model in candidates:
+            payload = {
+                "model": model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            try:
+                r = await client.post(
+                    endpoint,
+                    headers={
+                        "Authorization": f"Bearer {key}",
+                        "Content-Type": "application/json",
+                    },
+                    json=payload,
+                )
+            except Exception as exc:
+                errors.append(f"{model}: {str(exc)[:120]}")
+                continue
+            if r.status_code >= 400:
+                snippet = ""
+                try:
+                    snippet = str((r.json().get("error") or {}).get("message") or r.text)
+                except Exception:
+                    snippet = r.text
+                errors.append(f"{model}: HTTP {r.status_code} {snippet[:160]}")
+                log.warning("vision model %s failed (%s), trying next", model, r.status_code)
+                continue
+            try:
+                data = r.json()
+            except Exception:
+                errors.append(f"{model}: invalid JSON")
+                continue
+            msg = ((data.get("choices") or [{}])[0].get("message") or {})
+            text = _message_text(msg)
+            if not text:
+                errors.append(f"{model}: empty response")
+                continue
+            if parse is not None:
+                parsed = parse(text)
+                if parsed is None:
+                    errors.append(f"{model}: unparseable response: {text[:160]}")
+                    continue
+                return {"ok": True, "model": model, "text": text, "parsed": parsed}
+            return {"ok": True, "model": model, "text": text}
+    detail = "; ".join(errors)[-500:] if errors else "all vision models failed"
+    log.warning("vision request failed across %d backend(s): %s", len(candidates), detail)
+    return {"ok": False, "error": detail}
+
+
+_X_ACTION_LINE = re.compile(
+    r"ACTION\s*:\s*[*_`]*\s*([A-Za-z_]+)(?:\s+(.*))?$", re.I
+)
+
+
+def _parse_action(text: str) -> dict[str, Any] | None:
+    """Parse the model's ACTION line conservatively (never guess from chatter)."""
+    candidates: list[tuple[str, str]] = []
+    for raw_line in str(text or "").splitlines():
+        line = raw_line.strip().strip("`").strip()
+        line = re.sub(r"^[*_]+|[*_]+$", "", line).strip()
+        m = _X_ACTION_LINE.search(line)
+        if m:
+            candidates.append((m.group(1).lower(), (m.group(2) or "").strip().strip("*_`").strip()))
+    if not candidates:
+        return None
+    action, detail = candidates[-1]
+    if action == "click":
+        cm = re.match(r"(?i)^(?:control\s*#?\s*|#)(.+)$", detail)
+        if cm:
+            action, detail = "control", cm.group(1).strip()
+    elif action == "control":
+        detail = re.sub(r"(?i)^#\s*", "", detail)
+    elif action == "wrong":
+        action, detail = "wrong_screen", detail
+    if action not in {
+        "control", "click", "type", "press", "done", "wait",
+        "wrong_screen", "release_all",
+    }:
+        return None
+    return {"action": action, "detail": detail}
+
+
+def _parse_compare(text: str) -> dict[str, Any] | None:
+    for raw_line in reversed(str(text or "").splitlines()):
+        line = re.sub(r"^[*_`\s]+|[*_`\s]+$", "", raw_line.strip())
+        m = _X_ACTION_LINE.search(line)
+        if not m:
+            continue
+        action = m.group(1).lower()
+        detail = (m.group(2) or "").strip()
+        if action == "ok":
+            return {"ok": True, "detail": detail}
+        if action in ("no_change", "wrong", "failed", "error"):
+            return {"ok": False, "detail": detail or action}
+    return None
 
 
 async def _vision_request(
@@ -108,87 +286,27 @@ async def _vision_request(
     previous: list[str],
     controls: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Send a screenshot to OpenRouter vision model and get the next action."""
-    if not _openrouter_key():
-        return {"action": "error", "detail": "No OpenRouter API key available."}
-
+    """Send a screenshot to the vision backend chain and get the next action."""
     prev_txt = "\n".join(f"- {a}" for a in previous) if previous else "(none yet)"
     controls_txt = opensky.format_controls(controls or [])
     prompt = VERIFY_PROMPT.format(task=task, previous=prev_txt, controls=controls_txt)
-
-    payload = {
-        "model": VISION_MODEL,
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": f"data:image/png;base64,{image_b64}",
-                        },
-                    },
-                ],
-            }
-        ],
-        "max_tokens": 500,
-        "temperature": 0.3,
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            r = await client.post(
-                "https://openrouter.ai/api/v1/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {_openrouter_key()}",
-                    "Content-Type": "application/json",
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{image_b64}"},
                 },
-                json=payload,
-            )
-            if r.status_code >= 400:
-                return {"action": "error", "detail": f"HTTP {r.status_code}: {r.text[:200]}"}
-            data = r.json()
-    except Exception as exc:
-        return {"action": "error", "detail": str(exc)[:200]}
-
-    choice = (data.get("choices") or [{}])[0]
-    msg = choice.get("message") or {}
-    content = msg.get("content") or ""
-
-    # Parse ACTION line from the model's response.
-    m = re.search(r"ACTION:\s*(\w+)(?:\s+(.+))?", content, re.I | re.S)
-    if m:
-        action = m.group(1).lower()
-        detail = (m.group(2) or "").strip()
-        # Tolerate "click control 3" / "control #3".
-        cm = re.match(r"(?i)^(?:control\s*#?\s*|#)(.+)$", detail)
-        if action == "click" and cm:
-            action = "control"
-            detail = cm.group(1).strip()
-        elif action == "control":
-            detail = re.sub(r"(?i)^#\s*", "", detail)
-    else:
-        # Fallback: try to interpret the whole response.
-        c = content.lower().strip()
-        # Remove any reasoning text before the action.
-        for prefix in ("click", "type", "press", "done", "wait", "wrong_screen"):
-            if c.startswith(prefix):
-                action = prefix
-                detail = c[len(prefix):].strip()
-                break
-        else:
-            if "done" in c:
-                action = "done"
-                detail = ""
-            elif "wait" in c:
-                action = "wait"
-                detail = ""
-            else:
-                action = "error"
-                detail = f"unparseable response: {content[:200]}"
-
-    return {"action": action, "detail": detail}
+            ],
+        }
+    ]
+    res = await _vision_chat(messages, parse=_parse_action, max_tokens=800, temperature=0.2)
+    if not res.get("ok"):
+        return {"action": "error", "detail": str(res.get("error") or "Vision verifier failed.")}
+    parsed = res["parsed"]
+    return {"action": parsed["action"], "detail": parsed["detail"], "model": res.get("model", "")}
 
 
 # --------------------------------------------------------------------------- #
@@ -567,9 +685,15 @@ async def run_verified_task(
     await emit({"kind": "status", "text": "Verified PC control: screenshot → verify → act → verify"})
     previous_actions: list[str] = []
     steps_taken = 0
+    loop_count = 0
+    consecutive_waits = 0
+    # Waits / wrong-screen checks do not consume an action step, so bound the
+    # total number of model round-trips as well to guarantee termination.
+    max_loops = max(max_steps * 3, max_steps + 10)
 
     try:
-        while steps_taken < max_steps:
+        while steps_taken < max_steps and loop_count < max_loops:
+            loop_count += 1
             # --- Step 1: screenshot + accessibility snapshot before acting ---
             before, controls = await asyncio.gather(
                 capture_screenshot(f"verify-before-{steps_taken}.png"),
@@ -594,6 +718,7 @@ async def run_verified_task(
             if action == "done":
                 STATE["status"] = "done"
                 STATE["result"] = detail or "Task complete."
+                STATE["message"] = STATE["result"]
                 break
 
             if action == "error":
@@ -602,6 +727,11 @@ async def run_verified_task(
                 break
 
             if action == "wrong_screen":
+                consecutive_waits += 1
+                if consecutive_waits > 10:
+                    STATE["status"] = "failed"
+                    STATE["error"] = f"Verifier kept seeing the wrong screen: {detail[:240]}"
+                    break
                 # Something unexpected is on screen. Log it and continue;
                 # the vision model will decide what to do next (e.g. press win
                 # to open the Start menu, or close the wrong app).
@@ -612,6 +742,11 @@ async def run_verified_task(
                 continue
 
             if action == "wait":
+                consecutive_waits += 1
+                if consecutive_waits > 12:
+                    STATE["status"] = "failed"
+                    STATE["error"] = "Verifier kept waiting for the screen to change."
+                    break
                 await asyncio.sleep(2.0)
                 continue
 
@@ -702,6 +837,7 @@ async def run_verified_task(
                 STATE["error"] = f"Failed to execute action: {action} {detail}"
                 break
 
+            consecutive_waits = 0
             steps_taken += 1
 
             # --- Step 4: screenshot after acting ---
@@ -727,47 +863,25 @@ Did the action produce the expected change?
 
 Reply with ONLY the ACTION line."""
 
-            comp_payload = {
-                "model": VISION_MODEL,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": comp_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{before_b64}"}},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{after_b64}"}},
-                        ],
-                    }
-                ],
-                "max_tokens": 200,
-                "temperature": 0.3,
-            }
-
-            try:
-                async with httpx.AsyncClient(timeout=60) as client:
-                    r = await client.post(
-                        "https://openrouter.ai/api/v1/chat/completions",
-                        headers={
-                            "Authorization": f"Bearer {_openrouter_key()}",
-                            "Content-Type": "application/json",
-                        },
-                        json=comp_payload,
-                    )
-                    if r.status_code >= 400:
-                        comp_result = {"ok": True, "detail": f"HTTP {r.status_code}, assuming ok"}
-                    else:
-                        cdata = r.json()
-                        cmessage = (cdata.get("choices") or [{}])[0].get("message") or {}
-                        ccontent = cmessage.get("content") or ""
-                        cm = re.search(r"ACTION:\s*(\w+)(?:\s+(.+))?", ccontent, re.I | re.S)
-                        if cm:
-                            comp_result = {"ok": cm.group(1).lower() == "ok", "detail": (cm.group(2) or "")}
-                        elif "ok" in ccontent.lower():
-                            comp_result = {"ok": True, "detail": ""}
-                        else:
-                            comp_result = {"ok": False, "detail": ccontent[:200]}
-            except Exception as exc:
-                comp_result = {"ok": True, "detail": f"verify error: {exc}, assuming ok"}
+            comp_messages = [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": comp_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{before_b64}"}},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{after_b64}"}},
+                    ],
+                }
+            ]
+            comp_res = await _vision_chat(
+                comp_messages, parse=_parse_compare, max_tokens=300, temperature=0.2
+            )
+            if comp_res.get("ok"):
+                comp_result = comp_res["parsed"]
+            else:
+                # A comparison failure must not abort or silently stop the task:
+                # assume the action landed and let the next screenshot decide.
+                comp_result = {"ok": True, "detail": str(comp_res.get("error") or "")[:160]}
 
             if comp_result.get("ok"):
                 STATE["message"] = f"Step {steps_taken} confirmed: {action} {detail}".strip()
@@ -803,12 +917,44 @@ Reply with ONLY the ACTION line."""
             release_all()
         except Exception:
             pass
+        if STATE.get("status") == "running":
+            STATE["status"] = "failed"
+            STATE["error"] = STATE.get("error") or "Verified control ended unexpectedly."
+        if STATE.get("status") == "done":
+            STATE["message"] = STATE.get("result") or "Task complete."
+        elif STATE.get("status") in ("failed", "stopped"):
+            STATE["message"] = STATE.get("error") or STATE.get("message") or "Task failed."
+        now = time.time()
         STATE["active"] = False
-        freefall.STATE["active"] = False
-        STATE["finished_at"] = time.time()
-        STATE["updated_at"] = time.time()
+        STATE["finished_at"] = now
+        STATE["updated_at"] = now
+        # Keep the public /api/control/state view in sync with this run so the
+        # UI and the desktop overlay do not keep showing a stale "running" task.
+        try:
+            freefall.STATE.update({
+                "active": False,
+                "status": STATE["status"],
+                "task": task,
+                "message": STATE.get("message", ""),
+                "steps": list(previous_actions[-80:]),
+                "result": STATE.get("result", ""),
+                "error": STATE.get("error", ""),
+                "task_id": task_id,
+                "started_at": started,
+                "finished_at": now,
+                "updated_at": now,
+            })
+        except Exception:
+            log.debug("could not sync freefall state after verified task", exc_info=True)
         await emit({"kind": STATE["status"], "text": STATE.get("message", ""),
                     "state": STATE})
+        # Return the user to the PIXI app tab/window once control is over.
+        try:
+            await asyncio.sleep(0.15)
+            restored = await asyncio.to_thread(freefall.restore_pixi_window)
+            log.info("returned focus to PIXI window: %s", restored)
+        except Exception:
+            log.debug("could not restore PIXI window focus", exc_info=True)
 
     out = {**STATE, "steps": previous_actions}
     out["ok"] = STATE.get("status") == "done"

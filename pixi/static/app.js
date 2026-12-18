@@ -556,19 +556,37 @@ function stopSpeech() {
   S.speechQueue = [];
   _pendingSpeak = null;
   if (S._ttsFetchCtrl) { try { S._ttsFetchCtrl.abort(); } catch { /* noop */ } S._ttsFetchCtrl = null; }
+  // Stop the active audio element BEFORE resolving the speech promise.  The
+  // old order let finish() null S.ttsAudio first, so the greeting kept playing
+  // even after the user typed/sent another command.
+  const audio = S.ttsAudio || null;
+  S.ttsAudio = null;
+  if (audio) {
+    try { audio.onended = null; audio.onerror = null; audio.onpause = null; } catch { /* noop */ }
+    try { audio.pause(); } catch { /* noop */ }
+    try { audio.currentTime = 0; } catch { /* noop */ }
+    try { audio.src = ""; } catch { /* noop */ }
+    const url = audio.dataset?.url;
+    if (url) { try { URL.revokeObjectURL(url); } catch { /* noop */ } }
+  }
   const finish = _speechFinish;
   _speechFinish = null;
   try { finish?.(); } catch { /* noop */ }
-  if (S.ttsAudio) {
-    try { S.ttsAudio.pause(); } catch { /* noop */ }
-    try { S.ttsAudio.src = ""; } catch { /* noop */ }
-    if (S.ttsAudio.dataset?.url) URL.revokeObjectURL(S.ttsAudio.dataset.url);
-    S.ttsAudio = null;
-  }
   if (window.speechSynthesis) {
     try { window.speechSynthesis.cancel(); } catch { /* noop */ }
   }
   setSpeaking(false);
+}
+
+// The moment the user starts typing or talking, silence any current greeting
+// or reply and cancel a greeting that is still loading its audio/text.
+function bargeInSpeech() {
+  S.inputSeq++;
+  if (S.speechBusy || S.ttsAudio || (S.speechQueue && S.speechQueue.length)
+      || _pendingSpeak || _speechFinish || S._ttsFetchCtrl
+      || document.body.classList.contains("speaking")) {
+    stopSpeech();
+  }
 }
 
 function normalizeSpeechText(text) {
@@ -5058,9 +5076,11 @@ function bind() {
   });
 
   /* chat */
-  $("#send").onclick = () => sendText($("#text").value);
-  $("#text").addEventListener("input", autosize);
+  $("#send").onclick = () => { bargeInSpeech(); sendText($("#text").value); };
+  $("#text").addEventListener("input", () => { bargeInSpeech(); autosize(); });
   $("#text").addEventListener("keydown", (e) => {
+    // First keystroke interrupts speech immediately (not only on Enter/send).
+    if (!e.ctrlKey && !e.metaKey && !e.altKey) bargeInSpeech();
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendText($("#text").value); }
   });
   $("#mic").addEventListener("pointerdown", (e) => { e.preventDefault(); talk($("#mic")); });

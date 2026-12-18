@@ -191,6 +191,79 @@ def stop_overlay() -> None:
 
 
 # --------------------------------------------------------------------------- #
+# Return focus to the PIXI app after whole-PC control finishes
+# --------------------------------------------------------------------------- #
+_PIXI_TITLE = "PIXI - Personal Interactive eXpression Interpreter"
+
+
+def find_pixi_window() -> int:
+    """HWND of the visible PIXI browser window, or 0 when it is not open."""
+    if sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        matches: list[int] = []
+
+        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        def _enum(hwnd: int, _lparam: int) -> bool:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                low = title.lower()
+                if _PIXI_TITLE.lower() in low or low.startswith("pixi - "):
+                    matches.append(int(hwnd))
+            except Exception:
+                pass
+            return True
+
+        user32.EnumWindows(_enum, 0)
+        return matches[0] if matches else 0
+    except Exception:
+        log.debug("could not locate PIXI window", exc_info=True)
+        return 0
+
+
+def restore_pixi_window(hwnd: int = 0) -> bool:
+    """Bring the PIXI browser window/tab back to the foreground."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        target = int(hwnd or 0)
+        if not target or not user32.IsWindow(target):
+            target = find_pixi_window()
+        if not target:
+            log.debug("PIXI window not found while restoring focus")
+            return False
+        # Restore minimized windows before activating.
+        if user32.IsIconic(target):
+            user32.ShowWindow(target, 9)  # SW_RESTORE
+        else:
+            user32.ShowWindow(target, 5)  # SW_SHOW
+        # Tapping Alt releases Windows' foreground lock, then activate PIXI.
+        user32.keybd_event(0x12, 0, 0, 0)  # VK_MENU down
+        user32.keybd_event(0x12, 0, 2, 0)  # VK_MENU up
+        user32.BringWindowToTop(target)
+        user32.SetForegroundWindow(target)
+        user32.SetFocus(target)
+        return int(user32.GetForegroundWindow()) == target
+    except Exception:
+        log.debug("could not restore PIXI window focus", exc_info=True)
+        return False
+
+
+# --------------------------------------------------------------------------- #
 # Freefall live control
 # --------------------------------------------------------------------------- #
 UpdateFn = Callable[[dict[str, Any]], Awaitable[None] | None]
@@ -406,6 +479,12 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     # Unseen capture: show the overlay again now that Freefall is done.
     # (Overlay process toggles visibility based on /api/control/state.)
 
+    # Give the user their PIXI tab/window back once control has ended.
+    try:
+        restore_pixi_window()
+    except Exception:
+        pass
+
     low_result = result_text.lower()
     failed_result = low_result.startswith(("failed", "error", "asked", "max_turns"))
     ok = (not error_text and not timed_out and code == 0 and not failed_result and bool(result_text or STATE.get("steps")))
@@ -473,6 +552,10 @@ async def stop() -> dict[str, Any]:
     STATE["finished_at"] = time.time()
     STATE["updated_at"] = time.time()
     await _broadcast("stopped")
+    try:
+        restore_pixi_window()
+    except Exception:
+        pass
     return get_state()
 
 
