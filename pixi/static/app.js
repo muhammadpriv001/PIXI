@@ -5222,6 +5222,188 @@ $('#gsetup-connect').onclick = async () => {
 };
 
 const gas = $("#google-auto-setup"); if (gas) gas.onclick = () => openGoogleSetupModal();
+
+/* ------------------------- Spotify guided setup ------------------------- */
+let SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8765/api/spotify/callback";
+let _spSetupPoll = null;
+
+function spotifyGuideSteps() {
+  return [
+    {
+      id: "login",
+      title: "Sign in to Spotify for Developers",
+      url: "https://developer.spotify.com/dashboard",
+      lines: [
+        "Sign in with the Spotify account you use for playlists (Premium is required to start and control playback through the API).",
+        "If this is your first visit, accept the Spotify Developer Terms.",
+        "You should land on your Dashboard.",
+      ],
+      fields: [],
+    },
+    {
+      id: "create",
+      title: "Create a new Spotify app",
+      url: "https://developer.spotify.com/dashboard/create",
+      lines: [
+        "App name: PIXI Player (any name works).",
+        "App description: Personal media player for PIXI.",
+        "Redirect URI: paste the address below exactly, then click Add.",
+        "Under \"Which API/SDKs are you planning to use?\" tick Web API.",
+        "Accept the terms and click Save.",
+      ],
+      fields: [["App name", "PIXI Player"], ["Redirect URI", SPOTIFY_REDIRECT_URI], ["API/SDK", "Web API"]],
+    },
+    {
+      id: "redirect",
+      title: "Confirm the Redirect URI",
+      url: "https://developer.spotify.com/dashboard",
+      lines: [
+        "Open your PIXI app from the Dashboard.",
+        "Click Settings (or Edit Settings) and find Redirect URIs.",
+        "Make sure the address below is listed exactly. Add it and click Save if it's missing.",
+      ],
+      fields: [["Redirect URI", SPOTIFY_REDIRECT_URI]],
+    },
+    {
+      id: "creds",
+      title: "Copy Client ID & Client Secret",
+      url: "https://developer.spotify.com/dashboard",
+      lines: [
+        "Open your app and stay on Basic Information.",
+        "Copy the Client ID.",
+        "Click View client secret, then copy the Client Secret.",
+        "Keep both handy for the last step.",
+      ],
+      fields: [],
+    },
+    {
+      id: "connect",
+      title: "Save credentials & connect",
+      url: "https://developer.spotify.com/dashboard",
+      lines: [
+        "Paste the Client ID and Client Secret in the boxes below.",
+        "Click Save credentials, then Connect Spotify.",
+        "Approve access in the opened Spotify tab. PIXI connects automatically when you return.",
+        "Keep the Spotify desktop app open on this PC so playlists can start playing here.",
+      ],
+      fields: [["Redirect URI", SPOTIFY_REDIRECT_URI]],
+    },
+  ];
+}
+
+let _spsetupIndex = 0;
+const _spsetupDone = new Set();
+
+function renderSpotifySetup() {
+  const steps = spotifyGuideSteps();
+  if (_spsetupIndex >= steps.length) _spsetupIndex = steps.length - 1;
+  const step = steps[_spsetupIndex];
+  const box = $("#spsetup-steps");
+  if (!box) return;
+  box.innerHTML = `
+    <div class="gsetup-step">
+      <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:8px">
+        <h3 style="margin:0">${_spsetupIndex + 1}. ${escapeHtml(step.title)}</h3>
+        <button class="btn" id="spsetup-open-tab">Open this tab</button>
+      </div>
+      <ul style="margin:0 0 10px 18px">${step.lines.map(l => `<li>${escapeHtml(l)}</li>`).join("")}</ul>
+      ${step.fields.length ? `<div class="gsetup-fields">${step.fields.map(([k, v]) => `<div class="row" style="justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px solid var(--line,#333)"><span class="muted small">${escapeHtml(k)}</span><code style="user-select:all">${escapeHtml(v)}</code></div>`).join("")}</div>` : ""}
+      <p class="muted small" style="margin-top:10px">After you complete this in Spotify, click <b>Mark step done</b>.</p>
+    </div>`;
+  $("#spsetup-counter").textContent = `Step ${_spsetupIndex + 1} / ${steps.length}`;
+  $("#spsetup-prev").disabled = _spsetupIndex === 0;
+  $("#spsetup-next").textContent = _spsetupIndex === steps.length - 1 ? "Finish setup" : "Mark step done";
+  $("#spsetup-final").classList.toggle("hidden", _spsetupIndex !== steps.length - 1);
+  $("#spsetup-open-tab").onclick = () => window.open(step.url, "_blank");
+}
+
+function openSpotifySetupModal() {
+  _spsetupIndex = 0;
+  renderSpotifySetup();
+  $("#spotify-setup-modal").classList.remove("hidden");
+}
+
+function startSpotifySetupPolling() {
+  if (_spSetupPoll) clearInterval(_spSetupPoll);
+  let n = 0;
+  _spSetupPoll = setInterval(async () => {
+    n += 1;
+    const modal = $("#spotify-setup-modal");
+    if (!modal || modal.classList.contains("hidden") || n > 60) {
+      clearInterval(_spSetupPoll);
+      _spSetupPoll = null;
+      return;
+    }
+    try {
+      const s = await api("/api/spotify/status");
+      if (s.connected) {
+        clearInterval(_spSetupPoll);
+        _spSetupPoll = null;
+        const st = $("#spsetup-final-status");
+        if (st) st.textContent = `Connected${s.user ? " as " + s.user : ""}. Your playlists are loading beside the orb.`;
+        toast("Spotify connected.", "ok");
+        await refreshSpotifyStatus();
+        modal.classList.add("hidden");
+      }
+    } catch { /* keep polling quietly */ }
+  }, 2500);
+}
+
+$("#spsetup-prev").onclick = () => { if (_spsetupIndex > 0) { _spsetupIndex -= 1; renderSpotifySetup(); } };
+$("#spsetup-next").onclick = () => {
+  const steps = spotifyGuideSteps();
+  _spsetupDone.add(steps[_spsetupIndex].id);
+  if (_spsetupIndex < steps.length - 1) {
+    _spsetupIndex += 1;
+    renderSpotifySetup();
+  } else {
+    $("#spsetup-final").classList.remove("hidden");
+    toast("Setup steps completed. Save credentials and connect.", "ok");
+  }
+};
+$("#spsetup-save").onclick = async () => {
+  const client_id = $("#spsetup-client-id").value.trim();
+  const client_secret = $("#spsetup-client-secret").value.trim();
+  if (!client_id || !client_secret) return toast("Paste Client ID and Client Secret first.", "bad");
+  try {
+    await api("/api/spotify/config", { method: "POST", body: JSON.stringify({ client_id, client_secret }) });
+    const sid = $("#set-spotify-client-id");
+    const ssec = $("#set-spotify-client-secret");
+    if (sid) { sid.value = ""; sid.placeholder = "Client ID saved (leave blank to keep)"; }
+    if (ssec) ssec.value = "";
+    $("#spsetup-final-status").textContent = "Credentials saved locally.";
+    toast("Spotify credentials saved.", "ok");
+    await refreshSpotifyStatus().catch(() => {});
+  } catch (e) { toast(e.message, "bad"); }
+};
+$("#spsetup-connect").onclick = async () => {
+  const client_id = $("#spsetup-client-id").value.trim();
+  const client_secret = $("#spsetup-client-secret").value.trim();
+  try {
+    if (client_id || client_secret) {
+      const cfg = {};
+      if (client_id) cfg.client_id = client_id;
+      if (client_secret) cfg.client_secret = client_secret;
+      await api("/api/spotify/config", { method: "POST", body: JSON.stringify(cfg) });
+      const sid = $("#set-spotify-client-id");
+      if (sid) { sid.value = ""; sid.placeholder = "Client ID saved (leave blank to keep)"; }
+      const ssec = $("#set-spotify-client-secret");
+      if (ssec) ssec.value = "";
+    }
+    const res = await api("/api/spotify/connect");
+    if (res.redirect_uri) {
+      SPOTIFY_REDIRECT_URI = res.redirect_uri;
+      const ru = $("#spotify-redirect-uri");
+      if (ru) ru.textContent = res.redirect_uri;
+    }
+    if (res.url) window.open(res.url, "_blank");
+    $("#spsetup-final-status").textContent = "Spotify consent opened. Approve access in the browser — PIXI will connect automatically.";
+    startSpotifySetupPolling();
+  } catch (e) { toast(e.message, "bad"); }
+};
+const ssg = $("#spotify-setup-guide");
+if (ssg) ssg.onclick = () => openSpotifySetupModal();
+
 $("#google-connect").onclick = async () => {
   const client_id = $("#set-google-client-id").value.trim();
   const client_secret = $("#set-google-client-secret").value.trim();
@@ -5805,6 +5987,13 @@ async function refreshSpotifyStatus() {
       const inp = $("#set-spotify-client-id");
       if (inp) inp.placeholder = "Client ID saved (leave blank to keep)";
     }
+    if (s.redirect_uri) {
+      SPOTIFY_REDIRECT_URI = s.redirect_uri;
+      const ru = $("#spotify-redirect-uri");
+      if (ru) ru.textContent = s.redirect_uri;
+      const gm = $("#spotify-setup-modal");
+      if (gm && !gm.classList.contains("hidden")) renderSpotifySetup();
+    }
     const connectedChanged = MEDIA.spotify ? !!MEDIA.spotify.connected !== !!s.connected : false;
     MEDIA.spotify = { ...(MEDIA.spotify || {}), ...s };
     if (connectedChanged) pollMedia();
@@ -5845,6 +6034,7 @@ function bindMedia() {
       const res = await api("/api/spotify/connect");
       const ru = $("#spotify-redirect-uri");
       if (ru && res.redirect_uri) ru.textContent = res.redirect_uri;
+      if (res.redirect_uri) SPOTIFY_REDIRECT_URI = res.redirect_uri;
       if (res.url) window.open(res.url, "_blank");
       toast("Spotify sign-in opened in browser. Finish consent, then PIXI connects automatically.", "ok");
     } catch (e) { toast(e.message, "bad"); }

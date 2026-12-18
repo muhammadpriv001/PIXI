@@ -537,6 +537,31 @@
   </div>
 </div>
 
+<div class="modal hidden" id="spotify-setup-modal" style="z-index:91">
+  <div class="modal-card" style="max-width:860px">
+    <header><h2>Spotify Setup (Guided)</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
+    <div class="modal-body">
+      <p class="muted small">Open each Spotify tab, follow the steps, then mark it done. Nothing is auto-submitted to Spotify.</p>
+      <div id="spsetup-steps"></div>
+      <div class="row" style="margin-top:14px;justify-content:space-between">
+        <button class="btn ghost" id="spsetup-prev">Back</button>
+        <span class="muted small" id="spsetup-counter">Step 1 / 5</span>
+        <button class="btn primary" id="spsetup-next">Mark step done</button>
+      </div>
+      <div id="spsetup-final" class="hidden" style="margin-top:16px">
+        <h3>Save credentials &amp; connect</h3>
+        <label class="field"><span>Client ID</span><input id="spsetup-client-id" placeholder="Spotify Client ID" autocomplete="off" /></label>
+        <label class="field"><span>Client Secret</span><input id="spsetup-client-secret" type="password" placeholder="Spotify Client Secret" autocomplete="off" /></label>
+        <div class="row">
+          <button class="btn" id="spsetup-save">Save credentials</button>
+          <button class="btn primary" id="spsetup-connect">Connect Spotify</button>
+        </div>
+        <p class="muted small" id="spsetup-final-status"></p>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="modal hidden" id="settings-modal">
   <div class="modal-card">
     <header><h2>Settings</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
@@ -644,7 +669,8 @@
         <p class="muted small" id="spotify-status">Not connected.</p>
         <p class="muted small">Connect a Spotify developer app to list your playlists and play tracks from the media window beside the orb. Anything playing on this PC (Spotify desktop, browser, YouTube, voice messages) is detected automatically.</p>
         <div class="row">
-          <button class="btn primary" id="spotify-connect">Connect Spotify</button>
+          <button class="btn primary" id="spotify-setup-guide">Open Guided Spotify Setup</button>
+          <button class="btn" id="spotify-connect">Connect</button>
           <button class="btn ghost" id="spotify-disconnect">Disconnect</button>
         </div>
         <details style="margin-top:8px">
@@ -900,7 +926,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.15"></script>
+<script src="/static/app.js?v=7.16"></script>
 </body>
 </html>
 
