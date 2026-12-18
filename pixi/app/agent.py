@@ -1791,10 +1791,7 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         wa_probe = await whatsapp.maybe_handle(task, force=(route_hint == "whatsapp"))
     except Exception:
         log.warning("whatsapp intent handling failed", exc_info=True)
-        wa_probe = (
-            {"ok": False, "reply": "I hit an error handling the WhatsApp request. Please try again."}
-            if (whatsapp._prefilter(task) or route_hint == "whatsapp") else None
-        )
+        wa_probe = None
     if wa_probe is not None:
         await _run_character_task_whatsapp(rec, task, name, requested_by, wa_probe)
         return
@@ -2325,20 +2322,7 @@ async def respond(text: str, persona_id: str | None = None,
         wa_result = await whatsapp.maybe_handle(text, context_key=context_key, force=force_wa)
     except Exception:
         log.warning("whatsapp intent handling failed", exc_info=True)
-        wa_result = (
-            {"ok": False, "reply": "I hit an error handling the WhatsApp request. Please try again."}
-            if (whatsapp._prefilter(text) or force_wa) else None
-        )
-    # Safety net: any WhatsApp request must never fall through to PC control /
-    # browser WhatsApp Web.  If it could not be parsed, answer via the bridge
-    # flow with guidance instead.
-    if wa_result is None and (whatsapp._prefilter(text) or force_wa):
-        wa_result = {
-            "ok": False,
-            "reply": "WhatsApp messages go through the connected WhatsApp bridge. "
-                     "Tell me who to message and what to say (for example: "
-                     "\"send a WhatsApp message to Ali saying I will be late\").",
-        }
+        wa_result = None
     if wa_result is not None:
         wa_reply = str(wa_result.get("reply") or "").strip() or "Okay."
         await _add("assistant", wa_reply, persona_id)

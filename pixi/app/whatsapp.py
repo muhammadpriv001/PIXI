@@ -658,7 +658,7 @@ _TIME_PHRASE = rf"{_TIME_TOKEN}(?:\s+{_TIME_TOKEN})*"
 def _parse_intent_fallback(text: str, force: bool = False) -> dict[str, Any] | None:
     raw = str(text or "").strip()
     low = raw.lower()
-    if not force and not _prefilter(raw):
+    if not raw:
         return None
     list_verb = bool(
         re.search(r"\b(list|show|find|search|lookup|look up|saved|have)\b", low)
@@ -1007,8 +1007,13 @@ async def handle_intent(text: str, context_key: str = "", force: bool = False) -
         # Any other message abandons the old pending choice.
         _pending.pop(key, None)
 
-    if not force and not _prefilter(text):
-        return None
+    if not force:
+        # Cheap regex pre-check to avoid LLM calls for obvious non-WhatsApp
+        # messages. Not a hotword — the fallback patterns match specific
+        # WhatsApp send/schedule/list action patterns, not the word "WhatsApp".
+        fb = _parse_intent_fallback(text, force=False)
+        if fb is None or not fb.get("is_whatsapp"):
+            return None
     intent = await _parse_intent_llm(text)
     llm_ok = bool(
         intent and intent.get("is_whatsapp")
