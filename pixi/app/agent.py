@@ -414,10 +414,44 @@ def _character_context_md(p: dict[str, Any]) -> str:
     return "\n".join(lines).strip()
 
 
+# Hard-coded description of PIXI's connections and execution capabilities.
+# Included in every decider/director prompt so those sessions can reason about
+# the right route on their own (e.g. implicit messaging without saying
+# "WhatsApp") instead of relying on dynamic session files or keyword guesses.
+_PIXI_CONNECTIONS = """PIXI connections and execution capabilities (hard-coded):
+1. WhatsApp Bridge (linked WhatsApp account, whatsapp-web.js over local WebSocket):
+   - Sends and schedules WhatsApp messages to contacts/groups through the bridge.
+   - Lists WhatsApp contacts/groups and handles numbered contact disambiguation.
+   - Listens to the WhatsApp group named "PIXI" for user inputs and replies there.
+   - Handles implicit person-to-person messaging even when the user never says "WhatsApp":
+     "tell Ali I'll be late", "message Mom I reached home", "text Sara I'm outside",
+     "ask Bilal if he is coming", "say to the family group dinner is at 8",
+     "schedule a message to Ali tomorrow at 9am saying good morning".
+   - NEVER uses browser WhatsApp Web, Agent S3/desktop control, or opencode for WhatsApp.
+2. Spotify Web API (connected Spotify account):
+   - Direct playback: play/pause/resume, next/previous, play playlist/album/artist/track,
+     loop/repeat (playlist or track), shuffle on/off.
+   - Implicit music playback control also routes to Spotify even without saying "Spotify":
+     "put on my Zd playlist", "repeat this song", "skip this", "stop the music".
+   - NEVER uses desktop control for Spotify playback commands.
+3. Agent S3 whole-PC control (Windows desktop GUI automation):
+   - Opens/launches desktop apps, clicks, types, scrolls, drags, presses shortcuts,
+     changes system settings, operates browser UI, file dialogs, and visible windows.
+   - Shows PIXI's teal border/cursor overlay and returns focus to the exact PIXI Chrome window.
+   - NEVER used for WhatsApp messages or Spotify playback.
+4. Google account (Gmail, Calendar, Contacts; Contacts merged into the WhatsApp directory):
+   - Calendar/events, Gmail/email, Google Contacts lookup and contact management.
+5. Local opencode task engine:
+   - Coding, files, terminal/PowerShell, web/search, multi-step work, local reminders,
+     and general actions not handled directly by the connections above.
+6. Visual session (Vega):
+   - Generates/edits 3D scenes, graphics and interactive visuals."""
+
+
 def _system_rules_context(key: str) -> tuple[str, str]:
     if key == "decider":
-        rules = "# Rules for Decider session\n\n" + _DECIDER_RULES + "\n\n- Return only TASK, CHAT, or VISUAL."
-        ctx = "# Context for Decider session\n\nFresh session. Classify messages using rules only."
+        rules = "# Rules for Decider session\n\n" + _DECIDER_RULES + "\n\n- Return only one word: WHATSAPP, SPOTIFY, PC_CONTROL, TASK, CHAT, or VISUAL."
+        ctx = "# Context for Decider session\n\nFresh session. Classify messages using the hard-coded rules and connections only."
         return rules, ctx
     if key == "visual":
         rules = "# Rules for Visual session\n\n" + _VISUAL_RULES
@@ -436,8 +470,11 @@ def _system_rules_context(key: str) -> tuple[str, str]:
             "- If the user is just chatting/asking a normal question, reply yourself briefly.",
             "- If the user requests an action/task, assign it to the best character based on skillset and availability.",
             "- If a specific character is explicitly requested by name, assign to that character.",
+            "- WhatsApp (including implicit messages like 'tell Ali I'll be late'), Spotify playback, and Agent S3 PC control are handled by PIXI's own connections; never assign WhatsApp to browser/screen control.",
             "- Return ONLY JSON with keys: action ('reply' or 'assign'), target (character id or empty), task (short task text), reply (short user-facing message).",
             "- For assign, reply must clearly say which character is doing the task. Keep reply concise.",
+            "",
+            _PIXI_CONNECTIONS,
         ])
         ctx = f"# Context for Director session ({name})\n\nFresh session. Use team roster provided at runtime."
         return rules, ctx
@@ -1095,14 +1132,26 @@ def _mentioned_persona(text: str) -> dict[str, Any] | None:
 
 _DECIDER_SESSION_KEY = "opencode_decider_session_id"
 _DECIDER_PRIMED = False
-_DECIDER_RULES = """You are PIXI's routing decider. Your only job is to classify the user's message.
-Reply with exactly one word: TASK, CHAT, or VISUAL.
+_DECIDER_RULES = f"""You are PIXI's routing decider — the brain that decides what a user's message is asking for before any task is assigned or executed. Classify the message using the hard-coded connections and rules below.
+Reply with EXACTLY ONE WORD from: WHATSAPP, SPOTIFY, PC_CONTROL, TASK, CHAT, VISUAL.
 
-- TASK = the user wants the computer to do something or wants an action/result: automation, control, open/run apps, change settings (brightness/volume/wifi etc.), files, commands, web actions, reminders, searches, coding/help that requires doing work.
-- CHAT = normal conversation, question, greeting, opinion, explanation, or discussion with no requested action.
-- VISUAL = the user wants to generate/create/edit/draw/visualize a 3D visual/scene/graphic.
+{_PIXI_CONNECTIONS}
 
-Reply with only TASK, CHAT, or VISUAL."""
+Decision rules (apply even when the user does not name the service):
+- WHATSAPP = any request to communicate with a person or group on WhatsApp: send/text/message/tell/say/ask a contact or group something, schedule a WhatsApp message, list WhatsApp contacts/groups or scheduled messages, or pick from a contact list. Treat "tell Ali I'll be late", "message Mom I reached home", "ask Sara if she is coming", "say to the family group dinner is at 8", "whatsapp Ali that I reached home" as WHATSAPP even though the word "WhatsApp" is absent. Do NOT confuse with "tell me a joke", "say that again", "text summarization", or "message me the result" (those are CHAT or TASK).
+- SPOTIFY = playback/music control (play, pause, resume, next, previous, loop/repeat, shuffle, play a playlist/song/artist/album, stop the music), including implicit commands like "put on the Zd playlist", "repeat this song", "skip this track".
+- PC_CONTROL = wants something done on the Windows desktop through GUI/screen control: open/launch/switch/close apps, click, type, scroll, drag, keyboard shortcuts, change system settings (volume/brightness/wifi/bluetooth), look at the screen, operate another app's window.
+- TASK = an action/result not covered directly above: coding, files/folders, terminal commands, web searches/research, writing/editing content, local reminders/notes, multi-step work via opencode.
+- CHAT = normal conversation, greeting, opinion, explanation, general question, or discussion with no requested action.
+- VISUAL = the user wants to generate/create/edit/draw/visualize a 3D scene, visual, or graphic.
+
+If a message mixes several things, choose the main requested outcome. Never explain; reply with only the single category word."""
+
+
+_DECIDER_VERSION_KEY = "opencode_decider_rules_version"
+# Bump when _DECIDER_RULES / _PIXI_CONNECTIONS change so the stored opencode
+# decider session is discarded and re-primed with the new hard-coded brain.
+_DECIDER_RULES_VERSION = "2026-12-v2-six-routes"
 
 
 def _decider_session_id() -> str:
@@ -1110,14 +1159,44 @@ def _decider_session_id() -> str:
     return sid if _is_real_session(sid) else ""
 
 
-async def ensure_decider_session() -> str:
-    """Prime the decider session with rules (boot-time, fire-and-forget)."""
+def _sync_decider_session_files() -> None:
+    rules, ctx = _system_rules_context("decider")
+    _write_text_file(_session_rules_path("decider"), rules)
+    _write_text_file(_session_context_path("decider"), ctx)
+
+
+def _decider_version_changed() -> bool:
+    stored = (db.get_setting(_DECIDER_VERSION_KEY, "") or "").strip()
+    return stored != _DECIDER_RULES_VERSION
+
+
+def _reset_decider_session() -> None:
     global _DECIDER_PRIMED
+    try:
+        with db.connect() as conn:
+            db.set_setting(conn, _DECIDER_SESSION_KEY, "")
+            db.set_setting(conn, _DECIDER_VERSION_KEY, _DECIDER_RULES_VERSION)
+            conn.commit()
+    except Exception:
+        log.warning("failed resetting decider session", exc_info=True)
+    _DECIDER_PRIMED = False
+
+
+async def ensure_decider_session() -> str:
+    """Prime the decider session with the hard-coded rules (boot-time, fire-and-forget)."""
+    global _DECIDER_PRIMED
+    if _decider_version_changed():
+        # Hard-coded rules/connections changed: refresh the saved rules file and
+        # drop the old session so it adopts the new six-route brain cleanly.
+        _reset_decider_session()
+        _sync_decider_session_files()
     sid = _decider_session_id()
     if _DECIDER_PRIMED:
         return sid
-    decider_bundle = load_session_bundle("decider")
-    rules_text = ((decider_bundle + "\n\n") if decider_bundle else "") + _DECIDER_RULES
+    _DECIDER_PRIMED = True
+    # The decider is driven by hard-coded rules only; the saved rules.md is
+    # kept in sync for visibility but never allowed to override them.
+    rules_text = _DECIDER_RULES
     # Don't block startup on model responses — the decider session will be
     # primed properly on first actual use.
     asyncio.create_task(_run_opencode_prompt(
@@ -1141,14 +1220,13 @@ def _maybe_context(text: str) -> str:
 
 
 async def decide_route(text: str) -> str:
-    """Decide whether a message is a task, normal chat, or visual make command via a dedicated opencode decider session."""
+    """Classify a message as whatsapp, spotify, pc_control, task, chat, or visual via the hard-coded decider brain."""
     msg = (text or "").strip()
     if not msg:
         return "chat"
 
     sid = await ensure_decider_session()
-    decider_bundle = load_session_bundle("decider")
-    rules_text = ((decider_bundle + "\n\n") if decider_bundle else "") + _DECIDER_RULES
+    rules_text = _DECIDER_RULES
     prompt = f"{rules_text}\n\nMessage: {msg}\n\nAnswer with one word only:"
     result = await _run_opencode_prompt(
         prompt,
@@ -1162,17 +1240,21 @@ async def decide_route(text: str) -> str:
     )
     out = ((result.get("output") or "").strip().upper())
     # Be tolerant of extra punctuation/whitespace.
-    token = re.findall(r"\b(TASK|CHAT|VISUAL)\b", out)
+    token = re.findall(r"\b(WHATSAPP|SPOTIFY|PC_CONTROL|PC|TASK|CHAT|VISUAL)\b", out)
     kind = token[0] if token else ""
-
-    if kind == "VISUAL":
-        return "visual"
-    if kind in ("TASK", "CHAT"):
-        return kind
+    mapped = {
+        "WHATSAPP": "whatsapp",
+        "SPOTIFY": "spotify",
+        "PC_CONTROL": "pc_control",
+        "PC": "pc_control",
+        "TASK": "task",
+        "CHAT": "chat",
+        "VISUAL": "visual",
+    }.get(kind, "")
+    if mapped:
+        return mapped
 
     # Fallback: if decider failed, ask once inline (no session) with rules included.
-    decider_bundle = load_session_bundle("decider")
-    rules_text = ((decider_bundle + "\n\n") if decider_bundle else "") + _DECIDER_RULES
     inline = await _run_opencode_prompt(
         rules_text + f"\n\nMessage: {msg}\n\nAnswer:",
         cwd=str(config.ROOT.parent),
@@ -1182,11 +1264,17 @@ async def decide_route(text: str) -> str:
         prefer_direct=True,
     )
     out2 = ((inline.get("output") or "").strip().upper())
-    token2 = re.findall(r"\b(TASK|CHAT|VISUAL)\b", out2)
+    token2 = re.findall(r"\b(WHATSAPP|SPOTIFY|PC_CONTROL|PC|TASK|CHAT|VISUAL)\b", out2)
     kind2 = token2[0] if token2 else "TASK"
-    if kind2 == "VISUAL":
-        return "visual"
-    return kind2 if kind2 in ("TASK", "CHAT") else "task"
+    return {
+        "WHATSAPP": "whatsapp",
+        "SPOTIFY": "spotify",
+        "PC_CONTROL": "pc_control",
+        "PC": "pc_control",
+        "TASK": "task",
+        "CHAT": "chat",
+        "VISUAL": "visual",
+    }.get(kind2, "task")
 
 
 VISUAL_HTML_KEY = "visual_last_html"
@@ -1696,29 +1784,30 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     target = persona(pid)
     if not target:
         target = {"id": pid, "name": name}
+    route_hint = str(rec.get("route") or "").strip().lower()
     # WhatsApp requests are handled directly through the bridge (never GUI or
     # the opencode agent).  Perform this before any desktop-control routing.
     try:
-        wa_probe = await whatsapp.maybe_handle(task)
+        wa_probe = await whatsapp.maybe_handle(task, force=(route_hint == "whatsapp"))
     except Exception:
         log.warning("whatsapp intent handling failed", exc_info=True)
         wa_probe = (
             {"ok": False, "reply": "I hit an error handling the WhatsApp request. Please try again."}
-            if whatsapp._prefilter(task) else None
+            if (whatsapp._prefilter(task) or route_hint == "whatsapp") else None
         )
     if wa_probe is not None:
         await _run_character_task_whatsapp(rec, task, name, requested_by, wa_probe)
         return
     # Spotify commands are handled directly through the Web API (never GUI).
     try:
-        sp_probe = await spotify.maybe_handle(task)
+        sp_probe = await spotify.maybe_handle(task, force=(route_hint == "spotify"))
     except Exception:
         log.warning("spotify intent handling failed", exc_info=True)
         sp_probe = None
     if sp_probe is not None:
         await _run_character_task_spotify(rec, task, name, requested_by, sp_probe)
         return
-    if _looks_like_pc_control(task) and agent_s.available():
+    if (route_hint == "pc_control" or _looks_like_pc_control(task)) and agent_s.available():
         # Whole-PC GUI tasks go through the Agent S3 desktop-control runtime.
         await _run_character_task_pc_control(rec, task, name, requested_by)
         return
@@ -2007,7 +2096,8 @@ async def _run_character_task_spotify(rec: dict[str, Any], task: str, name: str,
 
 
 async def _enqueue_character_task(target: dict[str, Any], task: str, requested_by: str,
-                                  origin_persona_id: str, origin_name: str = "") -> dict[str, Any]:
+                                  origin_persona_id: str, origin_name: str = "",
+                                  route: str = "") -> dict[str, Any]:
     pid = str(target.get("id") or "pixi")
     name = str(target.get("name") or pid)
     now_ts = _task_now()
@@ -2018,6 +2108,7 @@ async def _enqueue_character_task(target: dict[str, Any], task: str, requested_b
         "origin_id": str(origin_persona_id or ""),
         "origin_name": str(origin_name or requested_by or "Manager"),
         "requested_by": str(requested_by or origin_name or "Manager"),
+        "route": str(route or "").strip().lower(),
         "task": (task or "").strip(),
         "status": "queued",
         "message": "Queued.",
@@ -2064,8 +2155,11 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
         "If the user is just chatting/asking a normal question, reply yourself briefly. "
         "If the user requests an action/task, assign it to the best character based on skillset and availability. "
         "If a specific character is explicitly requested by name, assign to that character. "
+        "WhatsApp (including implicit messages like 'tell Ali I'll be late'), Spotify playback, "
+        "and Agent S3 PC control are handled by PIXI's own connections; never route WhatsApp to a browser or screen control. "
         "Return ONLY JSON with keys: action ('reply' or 'assign'), target (character id or empty), task (short task text), reply (short user-facing message). "
         "For assign, reply must clearly say which character is doing the task. Keep reply concise.\n\n"
+        f"{_PIXI_CONNECTIONS}\n\n"
         f"Team (available workers, not you):\n{roster_txt}\n\n"
         f"User message: {text}\n"
         "JSON:"
@@ -2096,7 +2190,8 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
     return {"action": "reply", "target": "", "task": text, "reply": clean or "Okay."}
 
 
-async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: bool = False) -> dict[str, Any]:
+async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: bool = False,
+                           route: str = "") -> dict[str, Any]:
     """A single character (manager small-talk or a directly-addressed teammate) replies."""
     pid = str(main.get("id") or "pixi")
     name = str(main.get("name") or pid)
@@ -2152,7 +2247,9 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     }
     _save_task(rec)
     await _emit_task(rec, "started")
-    use_pc_control = _looks_like_pc_control(text) and agent_s.available()
+    use_pc_control = (
+        str(route or "").strip().lower() == "pc_control" or _looks_like_pc_control(text)
+    ) and agent_s.available()
     heartbeat = None if use_pc_control else asyncio.create_task(_task_heartbeat(rec))
     error = ""
     try:
@@ -2212,25 +2309,30 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
 async def respond(text: str, persona_id: str | None = None,
                   lang: str = "auto", allow_tools: bool = True,
                   mood_info: dict[str, Any] | None = None,
-                  context_key: str = "") -> dict[str, Any]:
+                  context_key: str = "",
+                  route: str = "") -> dict[str, Any]:
     main = persona(persona_id)
     persona_id = str(main["id"])
+    route_hint = str(route or "").strip().lower().replace("-", "_")
     await _add("user", text, persona_id)
 
     # WhatsApp requests (send / schedule / contacts / numbered disambiguation
     # pick) are handled directly through the bridge — never via screen control.
+    # The routing decider may mark an implicit message ("tell Ali I'll be
+    # late") as WHATSAPP even when the word "WhatsApp" is not present.
+    force_wa = route_hint in ("whatsapp", "wa", "message", "whatsapp_bridge")
     try:
-        wa_result = await whatsapp.maybe_handle(text, context_key=context_key)
+        wa_result = await whatsapp.maybe_handle(text, context_key=context_key, force=force_wa)
     except Exception:
         log.warning("whatsapp intent handling failed", exc_info=True)
         wa_result = (
             {"ok": False, "reply": "I hit an error handling the WhatsApp request. Please try again."}
-            if whatsapp._prefilter(text) else None
+            if (whatsapp._prefilter(text) or force_wa) else None
         )
     # Safety net: any WhatsApp request must never fall through to PC control /
     # browser WhatsApp Web.  If it could not be parsed, answer via the bridge
     # flow with guidance instead.
-    if wa_result is None and whatsapp._prefilter(text):
+    if wa_result is None and (whatsapp._prefilter(text) or force_wa):
         wa_result = {
             "ok": False,
             "reply": "WhatsApp messages go through the connected WhatsApp bridge. "
@@ -2255,7 +2357,9 @@ async def respond(text: str, persona_id: str | None = None,
     # Spotify's Web API — never through screen control. Show the task in the
     # PIXI GUI like any other task so progress/result are visible.
     try:
-        sp_result = await spotify.maybe_handle(text, context_key=context_key)
+        sp_result = await spotify.maybe_handle(
+            text, context_key=context_key, force=(route_hint == "spotify")
+        )
     except Exception:
         log.warning("spotify intent handling failed", exc_info=True)
         sp_result = None
@@ -2308,13 +2412,13 @@ async def respond(text: str, persona_id: str | None = None,
     # Only the chosen manager character directs/delegates tasks. Everyone else
     # just talks directly with the user in their own persona and session.
     if not is_manager(main):
-        return await _character_reply(main, text, manager_chat=False)
+        return await _character_reply(main, text, manager_chat=False, route=route_hint)
 
     workers = [p for p in roster if str(p.get("id")) != persona_id]
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
 
     if not workers:
-        return await _character_reply(main, text, manager_chat=True)
+        return await _character_reply(main, text, manager_chat=True, route=route_hint)
 
     # If the user explicitly mentioned a teammate (not the manager), force
     # assignment to that character.
@@ -2347,7 +2451,7 @@ async def respond(text: str, persona_id: str | None = None,
             target = (free[0] if free else workers[0])
         info = await _enqueue_character_task(
             target, task, str(main.get("name") or "Pixi"), persona_id,
-            origin_name=str(main.get("name") or "Pixi"),
+            origin_name=str(main.get("name") or "Pixi"), route=route_hint,
         )
         status = str(info.get("status") or "started")
         task_rec = info.get("task") or {}
@@ -2371,7 +2475,7 @@ async def respond(text: str, persona_id: str | None = None,
 
     # normal conversation reply by the manager character
     if not reply:
-        direct = await _character_reply(main, text, manager_chat=True)
+        direct = await _character_reply(main, text, manager_chat=True, route=route_hint)
         return direct
     await _add("assistant", reply, persona_id)
     return {"reply": reply, "persona": main, "persona_id": persona_id, "tools": [], "model": model_used, "error": ""}

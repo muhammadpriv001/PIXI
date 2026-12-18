@@ -560,6 +560,9 @@ Rules:
 - If the user says "send Ali a WhatsApp saying I'll be late" -> target "Ali", message "I'll be late".
 - If the user says "tell Ali on WhatsApp that I will be late" -> action "send", target "Ali", message "I will be late".
 - If the user says "whatsapp Ali that I reached home" -> action "send", target "Ali", message "I reached home".
+- If the user says "tell Ali I will be late" or "message Mom I reached home" (even without the word WhatsApp) -> action "send" to that contact with that message.
+- If the user says "ask Ali if he is coming" -> action "send", target "Ali", message "if he is coming" (or a polite equivalent).
+- If the user says "open WhatsApp and send ..." still use action "send" through the bridge, never a browser or desktop action.
 - If the user says "open WhatsApp and send message to Ali hi" -> still action "send", target "Ali", message "hi" (never a browser/desktop action).
 - If the user says "schedule a WhatsApp message to Ali tomorrow at 9am saying good morning" -> action "schedule", target "Ali", message "good morning", when is tomorrow 09:00."""
 
@@ -652,10 +655,10 @@ _TIME_TOKEN = (
 _TIME_PHRASE = rf"{_TIME_TOKEN}(?:\s+{_TIME_TOKEN})*"
 
 
-def _parse_intent_fallback(text: str) -> dict[str, Any] | None:
+def _parse_intent_fallback(text: str, force: bool = False) -> dict[str, Any] | None:
     raw = str(text or "").strip()
     low = raw.lower()
-    if not _prefilter(raw):
+    if not force and not _prefilter(raw):
         return None
     list_verb = bool(
         re.search(r"\b(list|show|find|search|lookup|look up|saved|have)\b", low)
@@ -971,11 +974,13 @@ async def _handle_intent_dict(intent: dict[str, Any], text: str, context_key: st
     return None
 
 
-async def handle_intent(text: str, context_key: str = "") -> dict[str, Any] | None:
+async def handle_intent(text: str, context_key: str = "", force: bool = False) -> dict[str, Any] | None:
     """Handle pending disambiguation picks and WhatsApp intents.
 
     Returns ``None`` when the message is not a WhatsApp request (so the normal
-    agent pipeline can handle it).
+    agent pipeline can handle it).  ``force=True`` is used when the routing
+    decider has already classified the message as a WhatsApp request even
+    though it does not contain the word "WhatsApp" (e.g. "tell Ali I'll be late").
     """
     key = context_key or "local"
     pending = _pending_get(key)
@@ -1002,7 +1007,7 @@ async def handle_intent(text: str, context_key: str = "") -> dict[str, Any] | No
         # Any other message abandons the old pending choice.
         _pending.pop(key, None)
 
-    if not _prefilter(text):
+    if not force and not _prefilter(text):
         return None
     intent = await _parse_intent_llm(text)
     llm_ok = bool(
@@ -1010,7 +1015,7 @@ async def handle_intent(text: str, context_key: str = "") -> dict[str, Any] | No
         and str(intent.get("action") or "none").lower().strip() not in ("", "none")
     )
     if not llm_ok:
-        fb = _parse_intent_fallback(text)
+        fb = _parse_intent_fallback(text, force=force)
         if fb is not None:
             intent = fb
     if not intent or not intent.get("is_whatsapp") or str(intent.get("action") or "none").lower().strip() in ("", "none"):
@@ -1021,10 +1026,10 @@ async def handle_intent(text: str, context_key: str = "") -> dict[str, Any] | No
     return handled if handled is not None else {"ok": False, "reply": _WHATSAPP_HELP}
 
 
-async def maybe_handle(text: str, context_key: str = "") -> dict[str, Any] | None:
+async def maybe_handle(text: str, context_key: str = "", force: bool = False) -> dict[str, Any] | None:
     """Non-throwing wrapper used by the agent."""
     try:
-        return await handle_intent(text, context_key)
+        return await handle_intent(text, context_key, force=force)
     except Exception as exc:
         log.exception("whatsapp intent handling failed")
         return {"ok": False, "reply": f"I hit an error handling the WhatsApp request: {str(exc)[:300]}"}

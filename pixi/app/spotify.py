@@ -619,10 +619,10 @@ def _resolve_playlist(playlists_list: list[dict[str, Any]], name: str) -> tuple[
     )
 
 
-async def maybe_handle(text: str, context_key: str = "") -> dict[str, Any] | None:
+async def maybe_handle(text: str, context_key: str = "", force: bool = False) -> dict[str, Any] | None:
     """Handle a Spotify playback/playlist/loop command directly via the Web API."""
     raw = (text or "").strip()
-    if not looks_like_command(raw):
+    if not force and not looks_like_command(raw):
         return None
     if not connected():
         return {
