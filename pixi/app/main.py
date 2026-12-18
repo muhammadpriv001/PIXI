@@ -32,7 +32,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -309,6 +309,13 @@ async def _startup() -> None:
         asyncio.create_task(whatsapp_ws_server.start())
     except Exception:
         pass
+    # Launch (and supervise) the Node.js WhatsApp bridge automatically so
+    # starting PIXI also brings WhatsApp online. QR is only fetched when the
+    # user clicks "Connect Mobile Device" in the UI.
+    try:
+        whatsapp_bridge.start()
+    except Exception:
+        pass
 
 
 @app.on_event("shutdown")
@@ -319,6 +326,10 @@ async def _shutdown() -> None:
         pass
     try:
         await freefall_verify.stop_all()
+    except Exception:
+        pass
+    try:
+        await whatsapp_bridge.stop()
     except Exception:
         pass
     try:
@@ -405,6 +416,8 @@ def whatsapp_status() -> dict[str, Any]:
         "running": whatsapp_ws_server.is_running(),
         "ws_host": os.environ.get("WHATSAPP_WS_HOST", "0.0.0.0"),
         "ws_port": int(os.environ.get("WHATSAPP_WS_PORT") or "8766"),
+        "bridge_running": whatsapp_bridge.is_running(),
+        "bridge_connected": whatsapp_ws_server.has_bridge(),
     }
 
 

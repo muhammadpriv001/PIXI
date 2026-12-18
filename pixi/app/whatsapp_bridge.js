@@ -1,9 +1,41 @@
 const { Client, LocalAuth } = require('whatsapp-web.js');
 const QRCode = require('qrcode');
 const WebSocket = require('ws');
+const fs = require('fs');
+const path = require('path');
 
 const WS_URL = process.env.WS_URL || 'ws://127.0.0.1:8766/?role=bridge';
 const GROUP_NAME = process.env.WHATSAPP_GROUP || 'PIXI';
+const LOCK_PATH = path.join(__dirname, '..', 'data', 'whatsapp_bridge.lock');
+
+// Single-instance guard: PIXI starts this bridge automatically, so avoid a
+// second copy (e.g. if an old one is still alive) hijacking the session.
+function acquireLock() {
+  try { fs.mkdirSync(path.dirname(LOCK_PATH), { recursive: true }); } catch {}
+  try {
+    const pid = parseInt(fs.readFileSync(LOCK_PATH, 'utf8').trim(), 10);
+    if (pid && pid !== process.pid) {
+      try {
+        process.kill(pid, 0);
+        console.log('[bridge] Already running (pid ' + pid + '), exiting.');
+        process.exit(0);
+      } catch {}
+    }
+  } catch {}
+  try { fs.writeFileSync(LOCK_PATH, String(process.pid)); } catch {}
+  const cleanup = () => {
+    try {
+      if (parseInt(fs.readFileSync(LOCK_PATH, 'utf8').trim(), 10) === process.pid) {
+        fs.unlinkSync(LOCK_PATH);
+      }
+    } catch {}
+  };
+  process.on('exit', cleanup);
+  process.on('SIGINT', () => process.exit(0));
+  process.on('SIGTERM', () => process.exit(0));
+}
+
+acquireLock();
 
 let ws = null;
 let client = null;
@@ -68,19 +100,50 @@ function sendQrToFrontend(qr) {
     });
 }
 
+async function destroyClient() {
+  const old = client;
+  client = null;
+  if (!old) return;
+  try {
+    await old.destroy();
+  } catch (e) {
+    console.error('[bridge] Failed to destroy WhatsApp client:', e.message);
+  }
+}
+
+// WhatsApp Web's bleeding-edge live build can break whatsapp-web.js's internal
+// module injection (WAWebSocketModel unresolved dependencies). Pin a matching
+// cached build from the wppconnect wa-version archive instead.
+const WEB_VERSION = process.env.WA_WEB_VERSION || '2.3000.1059767802-alpha';
+
 function initClient() {
   client = new Client({
     authStrategy: new LocalAuth(),
+    // Use the real installed Chrome user-agent (whatsapp-web.js's bundled
+    // default is an old Chrome 101 UA that can stall web.whatsapp.com login).
+    userAgent: false,
+    // Allow slower networks more time for WhatsApp Web to become ready.
+    authTimeoutMs: 60000,
+    webVersion: WEB_VERSION,
+    webVersionCache: {
+      type: 'local',
+      path: path.join(__dirname, '..', '.wwebjs_cache'),
+      strict: true,
+    },
     puppeteer: {
-      headless: false,
+      headless: true,
       executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-      args: ['--no-sandbox', '--disable-setuid-sandbox'],
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu'],
     },
   });
 
   client.on('qr', (qr) => {
     console.log('[bridge] WhatsApp QR code received');
     sendQrToFrontend(qr);
+  });
+
+  client.on('loading_screen', (percent, message) => {
+    console.log(`[bridge] Loading WhatsApp Web: ${percent}% ${message || ''}`.trim());
   });
 
   client.on('ready', () => {
@@ -140,16 +203,17 @@ function initClient() {
     console.error('[bridge] Auth failure:', msg);
   });
 
-  client.on('disconnected', (reason) => {
+  client.on('disconnected', async (reason) => {
     console.log('[bridge] WhatsApp disconnected:', reason);
-    client = null;
     currentQr = null;
+    await destroyClient();
     // Re-initialize after disconnect
     setTimeout(initClient, 5000);
   });
 
-  client.initialize().catch((e) => {
-    console.error('[bridge] Failed to initialize WhatsApp client:', e.message);
+  client.initialize().catch(async (e) => {
+    console.error('[bridge] Failed to initialize WhatsApp client:', (e && (e.stack || e.message)) || e);
+    await destroyClient();
     setTimeout(initClient, 10000);
   });
 }

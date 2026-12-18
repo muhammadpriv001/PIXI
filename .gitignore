@@ -33,3 +33,9 @@ test.txt
 # Node.js dependencies (do not commit)
 pixi/node_modules/
 pixi/package-lock.json
+
+# WhatsApp Web runtime profile and version cache
+.wwebjs_auth/
+.wwebjs_cache/
+pixi/.wwebjs_auth/
+pixi/.wwebjs_cache/
