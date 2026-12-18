@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge, whatsapp
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -2359,6 +2359,182 @@ async def google_contacts(token: str = Header("", alias="X-Pixi-Token")) -> dict
         return {"ok": True, "items": items, "count": len(items)}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "items": []}
+
+
+# --------------------------------------------------------------------------- #
+# media player (system media sessions + Spotify Web API)
+# --------------------------------------------------------------------------- #
+class MediaControlIn(BaseModel):
+    action: str
+    scope: str = "auto"
+
+
+class SpotifyConfigIn(BaseModel):
+    client_id: str | None = None
+    client_secret: str | None = None
+
+
+class SpotifyPlayIn(BaseModel):
+    context_uri: str = ""
+    uris: list[str] | None = None
+    offset_uri: str = ""
+    position_ms: int = 0
+
+
+def _spotify_redirect_uri() -> str:
+    return f"http://{config.HOST}:{config.PORT}/api/spotify/callback"
+
+
+@app.get("/api/media/now")
+async def media_now(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    snap = await media.snapshot()
+    sp = spotify.status()
+    session = snap.get("session")
+    if sp.get("connected"):
+        web_play = await spotify.playback_summary()
+        # A live SMTC session wins, except when it is only a paused session
+        # while Spotify is actively playing through another route (browser).
+        if web_play and (not session or not session.get("playing")):
+            session = web_play
+    return {
+        "ok": True,
+        "available": snap.get("available", False),
+        "session": session,
+        "sessions": snap.get("sessions") or [],
+        "spotify": sp,
+    }
+
+
+@app.post("/api/media/control")
+async def media_control(body: MediaControlIn,
+                        token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    action = (body.action or "").strip().lower()
+    scope = (body.scope or "auto").strip().lower()
+    if scope not in ("auto", "spotify", "local"):
+        scope = "auto"
+    res = await media.control(action, scope=scope)
+    if res.get("handled"):
+        return {"ok": True, **res}
+    if spotify.connected() and scope in ("auto", "spotify"):
+        try:
+            await spotify.control(action)
+            return {"ok": True, "handled": True, "source": "web", "action": action}
+        except Exception as exc:
+            return {"ok": False, "handled": False, "error": str(exc)}
+    return res
+
+
+@app.get("/api/spotify/status")
+def spotify_status(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, **spotify.status()}
+
+
+@app.post("/api/spotify/config")
+def spotify_config(body: SpotifyConfigIn,
+                   token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, **spotify.save_config(body.client_id, body.client_secret)}
+
+
+@app.get("/api/spotify/connect")
+def spotify_connect(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    try:
+        url = spotify.auth_url(_spotify_redirect_uri())
+    except Exception as exc:
+        raise HTTPException(400, str(exc))
+    return {"ok": True, "url": url, "redirect_uri": _spotify_redirect_uri()}
+
+
+@app.get("/api/spotify/callback")
+async def spotify_callback(code: str = "", state: str = "", error: str = ""):
+    def page(title: str, message: str, ok: bool) -> HTMLResponse:
+        accent = "#ffb454" if ok else "#ff6b8b"
+        body = f"""<!doctype html><html><head><meta charset="utf-8"><title>{html.escape(title)}</title>
+<style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#07131a;color:#e6f6fb;font-family:system-ui,Segoe UI,sans-serif}}
+.card{{max-width:460px;padding:30px 34px;border-radius:16px;border:1px solid {accent}55;background:linear-gradient(160deg,#0c1d27,#081018);box-shadow:0 20px 60px #0008}}
+h2{{margin:0 0 10px;color:{accent};letter-spacing:.08em;text-transform:uppercase;font-size:16px}}p{{margin:0;color:#9fc3d2;line-height:1.6;font-size:14px}}
+button{{margin-top:18px;background:{accent}22;color:{accent};border:1px solid {accent}66;border-radius:9px;padding:8px 14px;cursor:pointer;font:inherit}}</style></head>
+<body><div class="card"><h2>{html.escape(title)}</h2><p>{html.escape(message)}</p>
+<button onclick="window.close()">Close this tab</button></div>
+<script>setTimeout(function(){{try{{window.close()}}catch(e){{}}}}, 2200);</script></body></html>"""
+        return HTMLResponse(body)
+
+    if error:
+        return page("Spotify connection failed", error, False)
+    if not code:
+        return page("Missing authorization code", "Spotify did not return an authorization code.", False)
+    if not spotify.check_state(state):
+        return page("Spotify connection failed", "The OAuth state did not match. Try connecting again from PIXI.", False)
+    try:
+        res = await spotify.exchange_code(code, _spotify_redirect_uri())
+        user = res.get("user") or "Spotify account"
+        return page("Spotify connected", f"{user} is now connected to PIXI. You can close this window.", True)
+    except Exception as exc:
+        return page("Spotify connection failed", str(exc), False)
+
+
+@app.post("/api/spotify/disconnect")
+def spotify_disconnect(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    spotify.disconnect()
+    return {"ok": True, **spotify.status()}
+
+
+@app.get("/api/spotify/playlists")
+async def spotify_playlists(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    try:
+        items = await spotify.playlists()
+        return {"ok": True, "items": items}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "items": []}
+
+
+@app.get("/api/spotify/playlist/{playlist_id}/tracks")
+async def spotify_playlist_tracks(playlist_id: str,
+                                  token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    try:
+        data = await spotify.playlist_tracks(playlist_id)
+        return {"ok": True, **data}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "tracks": []}
+
+
+@app.post("/api/spotify/play")
+async def spotify_play(body: SpotifyPlayIn,
+                       token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    try:
+        res = await spotify.play(
+            context_uri=(body.context_uri or "").strip(),
+            uris=body.uris,
+            offset_uri=(body.offset_uri or "").strip(),
+            position_ms=body.position_ms or 0,
+        )
+        return {"ok": True, **res}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+@app.post("/api/spotify/control")
+async def spotify_control(body: MediaControlIn,
+                          token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    action = (body.action or "").strip().lower()
+    # Prefer the desktop app session when present (instant, works for free accounts).
+    res = await media.control(action, scope="spotify")
+    if res.get("handled"):
+        return {"ok": True, **res}
+    try:
+        out = await spotify.control(action)
+        return {"ok": True, "handled": True, "source": "web", **out}
+    except Exception as exc:
+        return {"ok": False, "handled": False, "error": str(exc)}
 
 
 # --------------------------------------------------------------------------- #

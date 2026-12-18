@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
-<link rel="stylesheet" href="/static/style.css?v=7.2" />
+<link rel="stylesheet" href="/static/style.css?v=7.3" />
 <link rel="icon" href="/static/favicon.png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" sizes="180x180" />
 </head>
@@ -368,9 +368,34 @@
           <button class="orb" id="orb" title="Hold to talk">
             <canvas id="orb-canvas" class="orb-canvas" width="320" height="320" aria-hidden="true"></canvas>
           </button>
-          <div class="orb-copy">
-            <div class="orb-status" id="orb-status">SYSTEM READY</div>
-            <div class="orb-sub" id="orb-sub">Your voice opens the channel.</div>
+          <div class="media-window" id="media-window" data-mode="spotify">
+            <div class="media-head">
+              <button class="media-back hidden" id="media-back" type="button" aria-label="Back to playlists" title="Back to playlists">
+                <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>
+              </button>
+              <div class="media-title-wrap">
+                <span class="media-eq" id="media-eq" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+                <span class="media-label" id="media-label">MEDIA</span>
+                <span class="media-sub" id="media-sub">Spotify</span>
+              </div>
+              <span class="media-badge" id="media-badge">Spotify</span>
+            </div>
+            <div class="media-body" id="media-body"></div>
+            <div class="media-now" id="media-now">
+              <div class="media-now-art" id="media-now-art">
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>
+              </div>
+              <div class="media-now-text">
+                <b id="media-now-title">Nothing playing</b>
+                <span id="media-now-artist">Pick a track to start</span>
+              </div>
+              <div class="media-controls">
+                <button class="media-ctrl" id="media-prev" type="button" title="Previous" aria-label="Previous" disabled></button>
+                <button class="media-ctrl play" id="media-toggle" type="button" title="Play / pause" aria-label="Play or pause" disabled></button>
+                <button class="media-ctrl" id="media-next" type="button" title="Next" aria-label="Next" disabled></button>
+              </div>
+            </div>
+            <div class="media-progress"><i id="media-progress-bar"></i></div>
           </div>
         </div>
       </div>
@@ -611,6 +636,22 @@
           <label class="field" style="margin-top:8px"><span>Google OAuth Client ID</span><input id="set-google-client-id" placeholder="...apps.googleusercontent.com" /></label>
           <label class="field"><span>Google OAuth Client Secret</span><input id="set-google-client-secret" type="password" placeholder="Client secret (leave blank to keep)" /></label>
           <p class="muted small">Manual redirect URI: <code>http://127.0.0.1:8765/api/google/callback</code></p>
+        </details>
+      </section>
+
+      <section>
+        <h3>Spotify player</h3>
+        <p class="muted small" id="spotify-status">Not connected.</p>
+        <p class="muted small">Connect a Spotify developer app to list your playlists and play tracks from the media window beside the orb. Anything playing on this PC (Spotify desktop, browser, YouTube, voice messages) is detected automatically.</p>
+        <div class="row">
+          <button class="btn primary" id="spotify-connect">Connect Spotify</button>
+          <button class="btn ghost" id="spotify-disconnect">Disconnect</button>
+        </div>
+        <details style="margin-top:8px">
+          <summary class="muted small">Spotify developer app credentials</summary>
+          <label class="field" style="margin-top:8px"><span>Spotify Client ID</span><input id="set-spotify-client-id" placeholder="Spotify Client ID" /></label>
+          <label class="field"><span>Spotify Client Secret</span><input id="set-spotify-client-secret" type="password" placeholder="Client secret (leave blank to keep)" /></label>
+          <p class="muted small">Add this Redirect URI in your Spotify app: <code id="spotify-redirect-uri">http://127.0.0.1:8765/api/spotify/callback</code></p>
         </details>
       </section>
 
@@ -859,7 +900,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.14"></script>
+<script src="/static/app.js?v=7.15"></script>
 </body>
 </html>
 
