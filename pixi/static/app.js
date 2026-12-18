@@ -42,6 +42,7 @@ const S = {
   clockTimer: null,
   weatherTemp: null,
   weatherCode: null,
+  weatherPromise: null,
   startupGreetingSeq: 0,
   hubRot: { x: 56, z: -42, zoom: 1 },
   hubDragging: null,
@@ -2240,7 +2241,7 @@ async function greetOnStartup(greetName = "") {
     || (S.personas || []).find(p => p.id === S.personaId)
     || (S.personas || [])[0]
     || { voice_id: "pixi", name: "PIXI" };
-  const weatherPromise = S.weatherTemp != null ? Promise.resolve(S.weatherTemp) : fetchWeather();
+  const weatherPromise = S.weatherTemp != null ? Promise.resolve(S.weatherTemp) : (S.weatherPromise || fetchWeather());
   const [gRes, spRes, waRes, awRes, wxRes] = await Promise.allSettled([
     api("/api/google/status"),
     api("/api/spotify/status"),
@@ -3854,9 +3855,9 @@ async function fetchWeather() {
 }
 function startClock() {
   tickClock();
-  fetchWeather();
+  S.weatherPromise = fetchWeather();
   clearInterval(S.clockTimer);
-  S.clockTimer = setInterval(() => { tickClock(); fetchWeather(); }, 60000);
+  S.clockTimer = setInterval(() => { tickClock(); S.weatherPromise = fetchWeather(); }, 60000);
 }
 
 async function refreshAwareness() {
