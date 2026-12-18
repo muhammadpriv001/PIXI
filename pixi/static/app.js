@@ -44,6 +44,7 @@ const S = {
   weatherCode: null,
   weatherPromise: null,
   startupGreetingSeq: 0,
+  inputSeq: 0,
   hubRot: { x: 56, z: -42, zoom: 1 },
   hubDragging: null,
   ob: { step: 1, faceShots: [], faceUploaded: false, voiceReady: false, busy: false },
@@ -636,7 +637,10 @@ async function _playSpeechItem(item) {
   if (S.neuralTts && profile.kind !== "browser") {
     const ctrl = new AbortController();
     S._ttsFetchCtrl = ctrl;
-    const timer = setTimeout(() => ctrl.abort(), 8000);
+    // Edge neural TTS can take up to 18s on the backend; give it room so we
+    // don't silently fall back to a different browser voice (losing the
+    // character's voice/tone) or drop the line.
+    const timer = setTimeout(() => ctrl.abort(), 25000);
     try {
       const res = await fetch("/api/tts", {
         method: "POST",
@@ -2212,8 +2216,27 @@ async function enterApp(message = "", opts = {}) {
 // briefing. Hardware, connections and time/weather are composed by small
 // backend workers (no opencode/LLM round-trip). Speech stays in the normal
 // queue so voice or text input interrupts it via stopSpeech().
+function managerStyleFor(persona) {
+  const blob = ["id", "name", "role", "tagline", "system_prompt", "skillset"]
+    .map(k => String(persona?.[k] || "")).join(" ").toLowerCase();
+  if (/(mission control|butler|precise|composed|systems\/operator|operator|jarvis)/.test(blob)) return "precise";
+  if (/(gentle|nurturing|soft|empathetic|emotionally aware|steady voice)/.test(blob)) return "gentle";
+  if (/(bright|energetic|creative|upbeat)/.test(blob)) return "bright";
+  return "warm";
+}
+
+function fallbackManagerGreeting(persona, who) {
+  const name = String(persona?.name || "PIXI").trim() || "PIXI";
+  const style = managerStyleFor(persona);
+  const addr = who ? `, ${who}` : "";
+  if (style === "precise") return `${name} online. Welcome back${addr}. All local systems are responding. Standing by.`;
+  if (style === "gentle") return `Welcome back${addr}. ${name} here. I'm right here with you.`;
+  if (style === "bright") return `Hey${addr}, ${name} here! Everything's up and running.`;
+  return `${name} here. Welcome back${addr}. I'm ready when you are.`;
+}
+
 async function greetOnStartup(greetName = "") {
-  const token = S.ttsToken;
+  const inputSeq = S.inputSeq;
   const seq = ++S.startupGreetingSeq;
   const manager = (S.personas || []).find(p => p.id === S.managerId)
     || (S.personas || []).find(p => p.is_manager)
@@ -2228,18 +2251,21 @@ async function greetOnStartup(greetName = "") {
   let data = null;
   try {
     data = await api(`/api/greeting/startup?${qs.toString()}`);
-  } catch { /* fall back to a short local line below */ }
-  // A user input (voice or text) interrupted/closed this greeting while the
-  // briefing was loading: stay silent.
-  if (seq !== S.startupGreetingSeq || token !== S.ttsToken) return;
+  } catch { /* fall back to a manager-toned local line below */ }
+  // Only a real voice/text input cancels the greeting while it is loading.
+  if (seq !== S.startupGreetingSeq || inputSeq !== S.inputSeq) return;
+  // If the session was rejected/locked while loading, don't speak over the lock screen.
+  if (!S.token && S.appLock) return;
   let spoken = stringOrEmpty(data?.text);
   let speaker = manager;
   if (data?.manager_id) {
     speaker = (S.personas || []).find(p => p.id === data.manager_id) || manager;
   }
-  if (!spoken) {
-    spoken = `${manager.name || "PIXI"} here. Welcome back${who ? ", " + who : ""}.`;
+  // Trust the backend's manager voice id if the local persona list is stale.
+  if (data?.voice_id && (!speaker.voice_id || speaker.voice_id !== data.voice_id)) {
+    speaker = { ...speaker, voice_id: data.voice_id };
   }
+  if (!spoken) spoken = fallbackManagerGreeting(speaker, who);
   setCharacterPose("happy", spoken.slice(0, 80));
   speak(spoken, speaker);
 }
@@ -2357,6 +2383,7 @@ async function sendText(text, voiceMood = null) {
   text = (text || "").trim();
   if (!text) return;
   // Interrupt any ongoing speech/queued TTS when user gives a new input.
+  S.inputSeq++;
   stopSpeech();
   const pid = S.personaId;
   const senderPersona = S.personas.find(x => x.id === pid) || null;
@@ -2441,6 +2468,7 @@ async function sendText(text, voiceMood = null) {
 
 async function talk(button, mode = "hold") {
   // Opening mic / starting voice input interrupts any character speech.
+  S.inputSeq++;
   stopSpeech();
   if (S.busy) {
     if (mode === "space" && S.micStop) S.micStop();

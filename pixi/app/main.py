@@ -1286,13 +1286,18 @@ async def greeting_startup(
         except Exception:
             snap = snap or {}
     greet_name = (name or "").strip() or db.get_setting("user_name", "")
-    return await startup_brief.build_briefing(
+    brief = await startup_brief.build_briefing(
         persona=persona,
         greet_name=greet_name,
         weather_temp=weather_temp,
         weather_code=weather_code,
         snapshot=snap,
     )
+    log.info(
+        "startup greeting: manager=%s voice=%s style=%s chars=%d",
+        brief.get("manager_id"), brief.get("voice_id"), brief.get("style"), len(brief.get("text") or ""),
+    )
+    return brief
 
 
 # --------------------------------------------------------------------------- #
@@ -2095,15 +2100,22 @@ async def tts(body: TTSIn) -> FileResponse:
                 import edge_tts
             except Exception as exc:  # pragma: no cover
                 raise HTTPException(503, f"Neural voices unavailable: {exc}") from exc
-            try:
-                comm = edge_tts.Communicate(text, voice, rate=prof["rate"], pitch=prof["pitch"])
-                await __import__("asyncio").wait_for(comm.save(str(out)), timeout=18)
-            except Exception as exc:
+            last_exc: Exception | None = None
+            for _attempt in range(2):
                 try:
-                    out.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise HTTPException(502, f"Cloud voice failed: {exc}") from exc
+                    comm = edge_tts.Communicate(text, voice, rate=prof["rate"], pitch=prof["pitch"])
+                    await asyncio.wait_for(comm.save(str(out)), timeout=10)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    try:
+                        out.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    await asyncio.sleep(0.25)
+            if last_exc is not None:
+                raise HTTPException(502, f"Cloud voice failed: {last_exc}") from last_exc
     return FileResponse(out, media_type="audio/mpeg", filename="reply.mp3")
 
 
