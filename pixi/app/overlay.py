@@ -287,60 +287,33 @@ def _premultiply_bgra(img: Image.Image) -> bytes:
     return out.tobytes()
 
 
-class Overlay:
-    def __init__(self, port: int) -> None:
-        _ensure_dpi_aware()
-        self.port = port
-        self.x = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
-        self.y = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
-        self.w = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
-        self.h = max(1, user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
-        self.hwnd = 0
-        self.memdc = 0
-        self.dib = 0
-        self.bits = ctypes.c_void_p()
-        self.visible = False
-        self._msg = WNDPROC(self._wndproc)
-        self._sprite, self._tip_base, _ = _build_drop_sprite()
-        self._sprite_cache: dict[float, tuple[Image.Image, float, float]] = {}
-        # Opensky-inspired pointer borrowing: remember where the user's hand
-        # was so we can return the cursor there after acting.
-        self._user_hand: tuple[int, int] | None = None
-        # Numbered badges for targeting (opensky "numbers" feature).
-        self._badges: list[tuple[int, int, int]] = []  # (x, y, number)
-        self._create_window()
-        self._create_surface()
+class _LayerWindow:
+    """One small click-through layered popup window.
 
-    def _wndproc(self, hwnd, msg, wparam, lparam):
-        if msg == 0x0083:  # WM_NCCALCSIZE
-            return 0
-        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+    The control indicator is built from several small windows (four thin edge
+    strips + a cursor sprite) instead of one full-screen window, so even if a
+    compositor or capture API mishandles a layered window it can never mask the
+    desktop, swallow clicks, or turn screenshots black.
+    """
 
-    def _create_window(self) -> None:
-        hinst = kernel32.GetModuleHandleW(None)
-        cls_name = f"PixiControlOverlay{os.getpid()}"
-        wc = WNDCLASSW()
-        wc.lpfnWndProc = self._msg
-        wc.hInstance = hinst
-        wc.lpszClassName = cls_name
-        user32.RegisterClassW(ctypes.byref(wc))
+    def __init__(self, cls_name: str, hinst, wndproc, x: int, y: int, w: int, h: int) -> None:
         ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         self.hwnd = user32.CreateWindowExW(
             ex, cls_name, "PIXI Control Overlay", WS_POPUP,
-            self.x, self.y, self.w, self.h, None, None, hinst, None,
+            int(x), int(y), int(w), int(h), None, None, hinst, None,
         )
         if not self.hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
-        # Exclude the helper overlay from screen capture when Windows supports
-        # it, so Freefall's planner still sees the real apps without artifacts.
-        try:
-            user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
-        except Exception:
-            pass
-
-    def _create_surface(self) -> None:
         self.screen_dc = user32.GetDC(None)
         self.memdc = gdi32.CreateCompatibleDC(self.screen_dc)
+        self.w = int(w)
+        self.h = int(h)
+        self.x = int(x)
+        self.y = int(y)
+        self._create_surface()
+        self._visible = False
+
+    def _create_surface(self) -> None:
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = self.w
@@ -348,6 +321,7 @@ class Overlay:
         bmi.bmiHeader.biPlanes = 1
         bmi.bmiHeader.biBitCount = 32
         bmi.bmiHeader.biCompression = BI_RGB
+        self.bits = ctypes.c_void_p()
         self.dib = gdi32.CreateDIBSection(self.memdc, ctypes.byref(bmi), DIB_RGB_COLORS,
                                           ctypes.byref(self.bits), None, 0)
         if not self.dib:
@@ -358,16 +332,119 @@ class Overlay:
         self._size = SIZE(self.w, self.h)
         self._blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
 
+    def set_position(self, x: int, y: int) -> None:
+        self.x = int(x)
+        self.y = int(y)
+        self._pt_dst = POINT(self.x, self.y)
+
+    def resize(self, w: int, h: int) -> None:
+        w, h = max(1, int(w)), max(1, int(h))
+        if w == self.w and h == self.h:
+            return
+        try:
+            gdi32.DeleteObject(self.dib)
+        except Exception:
+            pass
+        self.w, self.h = w, h
+        self._create_surface()
+
+    def show(self, on: bool, x: int | None = None, y: int | None = None) -> None:
+        if x is not None and y is not None:
+            self.set_position(x, y)
+        if on == self._visible:
+            if on:
+                user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y, 0, 0,
+                                    SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+            return
+        self._visible = on
+        if on:
+            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
+            user32.SetWindowPos(self.hwnd, HWND_TOPMOST, self.x, self.y, 0, 0,
+                                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
+        else:
+            user32.ShowWindow(self.hwnd, SW_HIDE)
+
+    def upload(self, img: Image.Image) -> None:
+        if img.size != (self.w, self.h):
+            self.resize(img.width, img.height)
+        data = _premultiply_bgra(img)
+        ctypes.memmove(self.bits, data, len(data))
+        user32.UpdateLayeredWindow(
+            self.hwnd, self.screen_dc, ctypes.byref(self._pt_dst), ctypes.byref(self._size),
+            self.memdc, ctypes.byref(self._pt_src), 0, ctypes.byref(self._blend), ULW_ALPHA,
+        )
+
+
+class Overlay:
+    # Thickness of each edge strip window.  Wide enough for the 22px glow and
+    # the 34px rounded corner radius, but still just a border.
+    STRIP = 40
+
+    def __init__(self, port: int) -> None:
+        _ensure_dpi_aware()
+        self.port = port
+        self.x = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        self.y = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        self.w = max(1, user32.GetSystemMetrics(SM_CXVIRTUALSCREEN))
+        self.h = max(1, user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
+        self.visible = False
+        self._msg = WNDPROC(self._wndproc)
+        self._sprite, self._tip_base, _ = _build_drop_sprite()
+        self._sprite_cache: dict[float, tuple[Image.Image, float, float]] = {}
+        # Opensky-inspired pointer borrowing: remember where the user's hand
+        # was so we can return the cursor there after acting.
+        self._user_hand: tuple[int, int] | None = None
+        # Numbered badges for targeting (opensky "numbers" feature).
+        self._badges: list[tuple[int, int, int]] = []  # (x, y, number)
+        self._badge_wins: list[_LayerWindow] = []
+        self._class_name = f"PixiControlOverlay{os.getpid()}"
+        self._hinst = kernel32.GetModuleHandleW(None)
+        self._register_class()
+        self._create_windows()
+
+    def _wndproc(self, hwnd, msg, wparam, lparam):
+        if msg == 0x0083:  # WM_NCCALCSIZE
+            return 0
+        return user32.DefWindowProcW(hwnd, msg, wparam, lparam)
+
+    def _register_class(self) -> None:
+        wc = WNDCLASSW()
+        wc.lpfnWndProc = self._msg
+        wc.hInstance = self._hinst
+        wc.lpszClassName = self._class_name
+        user32.RegisterClassW(ctypes.byref(wc))
+
+    def _new_window(self, x: int, y: int, w: int, h: int) -> _LayerWindow:
+        return _LayerWindow(self._class_name, self._hinst, self._msg, x, y, w, h)
+
+    def _create_windows(self) -> None:
+        s = min(self.STRIP, max(1, self.w // 4), max(1, self.h // 4))
+        self._strip = s
+        x, y, w, h = self.x, self.y, self.w, self.h
+        self._strip_wins: dict[str, _LayerWindow] = {
+            "top": self._new_window(x, y, w, s),
+            "bottom": self._new_window(x, y + h - s, w, s),
+            "left": self._new_window(x, y + s, s, max(1, h - 2 * s)),
+            "right": self._new_window(x + w - s, y + s, s, max(1, h - 2 * s)),
+        }
+        side = max(48, int(round(self._sprite.width * 1.05)) + 8)
+        self._cursor_side = side
+        self._cursor_win = self._new_window(x, y, side, side)
+        # Small badge windows are created lazily when badges are set.
+
     def show(self, on: bool) -> None:
         if on == self.visible:
             return
         self.visible = on
-        if on:
-            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
-            user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
-        else:
-            user32.ShowWindow(self.hwnd, SW_HIDE)
+        for win in self._strip_wins.values():
+            win.show(on)
+        self._cursor_win.show(on)
+        for win in self._badge_wins:
+            win.show(on)
+
+    def hide(self) -> None:
+        """Hide the indicator (e.g. while capturing a clean screenshot)."""
+        self.show(False)
 
     def _sprite_for(self, scale: float) -> tuple[Image.Image, float, float]:
         key = round(scale, 3)
@@ -416,42 +493,22 @@ class Overlay:
     # ------------------------------------------------------------------ #
     def set_badges(self, badges: list[tuple[int, int, int]]) -> None:
         """Set numbered targeting badges: [(x, y, number), ...]."""
-        self._badges = badges
+        self._badges = list(badges or [])[:48]
 
     def clear_badges(self) -> None:
         self._badges = []
 
     # ------------------------------------------------------------------ #
-    # Unseen capture (opensky "Unseen" feature)
+    # Rendering
     # ------------------------------------------------------------------ #
-    def hide(self) -> None:
-        """Hide the overlay so it doesn't appear in screen captures."""
-        try:
-            user32.ShowWindow(self.hwnd, SW_HIDE)
-            self.visible = False
-        except Exception:
-            pass
-
-    def show(self, on: bool) -> None:
-        if on == self.visible:
-            return
-        self.visible = on
-        if on:
-            user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
-            user32.SetWindowPos(self.hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)
-        else:
-            user32.ShowWindow(self.hwnd, SW_HIDE)
-
-    def render(self, t: float) -> None:
+    def _border_frame(self, t: float) -> Image.Image:
         w, h = self.w, self.h
         frame = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(frame, "RGBA")
         # Slow breathing (~4.8 s period), 0..1.
         breath = 0.5 - 0.5 * math.cos(2.0 * math.pi * t / 4.8)
-        # Outer glow + inner line, matching the Freefall Drop cursor (PIXI dark teal).
         # Breathing border is fully transparent background so it never darkens or
-        # blacks out the controlled screen; it is also excluded from capture.
+        # blacks out the controlled screen.
         inset = 7
         radius = max(10, min(34, h // 28))
         box = [inset, inset, w - 1 - inset, h - 1 - inset]
@@ -460,9 +517,10 @@ class Overlay:
         c_top = (94, 200, 198)   # light teal
         c_mid = (15, 118, 119)   # PIXI teal
         c_bot = (12, 80, 82)     # deep teal
+
         def lerpc(a, b, k):
             return tuple(int(a[i] + (b[i] - a[i]) * k) for i in range(3))
-        # Vertical gradient alpha so the border matches the Drop's glow.
+
         d.rounded_rectangle(box, radius=radius, outline=lerpc(c_top, c_mid, breath) + (ga,), width=22)
         d.rounded_rectangle(box, radius=radius, outline=lerpc(c_mid, c_bot, breath) + (int(ga * 1.25),), width=13)
         d.rounded_rectangle(box, radius=radius, outline=c_bot + (int(70 + 60 * breath),), width=8)
@@ -470,43 +528,62 @@ class Overlay:
         # Subtle inner highlight line.
         box2 = [inset + 4, inset + 4, w - 1 - inset - 4, h - 1 - inset - 4]
         d.rounded_rectangle(box2, radius=max(6, radius - 4), outline=(94, 200, 198, int(30 + 45 * breath)), width=1)
+        return frame
 
-        # Freefall-style Drop cursor: slightly larger than the real cursor,
-        # tip anchored exactly at the pointer, breathing like the companion.
+    def render(self, t: float) -> None:
+        w, h, s = self.w, self.h, self._strip
+        frame = self._border_frame(t)
+        # Upload only the four thin edge strips; the screen interior is never
+        # covered by any overlay window.
+        self._strip_wins["top"].upload(frame.crop((0, 0, w, s)))
+        self._strip_wins["bottom"].upload(frame.crop((0, h - s, w, h)))
+        self._strip_wins["left"].upload(frame.crop((0, s, s, h - s)))
+        self._strip_wins["right"].upload(frame.crop((w - s, s, w, h - s)))
+
+        # Freefall-style Drop cursor in its own tiny layered window tracking
+        # the pointer.  Click-through, never steals focus.
+        breath = 0.5 - 0.5 * math.cos(2.0 * math.pi * t / 4.8)
         cx, cy = self._cursor_pos()
         scale = 1.0 + 0.035 * breath
         sprite, tip_x, tip_y = self._sprite_for(scale)
-        px = int(round(cx - tip_x))
-        py = int(round(cy - tip_y - 1.5 * breath))
-        frame.alpha_composite(sprite, (px, py)) if (0 <= px <= w - sprite.width and 0 <= py <= h - sprite.height) else self._paste_clipped(frame, sprite, px, py)
+        side = self._cursor_side
+        cimg = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+        ox = int(round(side / 2 - tip_x))
+        oy = int(round(side / 2 - tip_y - 1.5 * breath))
+        self._paste_clipped(cimg, sprite, ox, oy)
+        self._cursor_win.set_position(self.x + cx - side // 2, self.y + cy - side // 2)
+        self._cursor_win.upload(cimg)
 
-        # Numbered badges (opensky "numbers" targeting feature).
+        # Numbered badges (opensky "numbers" targeting feature): one small
+        # window per badge.
         if self._badges:
-            bd = ImageDraw.Draw(frame, "RGBA")
-            badge_font_size = max(10, min(24, h // 40))
-            try:
-                bfont = ImageFont.truetype("segoeuib.ttf", badge_font_size)
-            except Exception:
-                bfont = ImageFont.load_default()
-            for bx, by, num in self._badges:
+            while len(self._badge_wins) < len(self._badges):
+                bw = self._new_window(self.x, self.y, 44, 44)
+                if self.visible:
+                    bw.show(True)
+                self._badge_wins.append(bw)
+            for idx, (bx, by, num) in enumerate(self._badges):
+                bw = self._badge_wins[idx]
+                bimg = Image.new("RGBA", (44, 44), (0, 0, 0, 0))
+                bd = ImageDraw.Draw(bimg, "RGBA")
                 r = 14
-                # badge circle
-                bd.ellipse([bx - r, by - r, bx + r, by + r], fill=(15, 118, 119, 235))
-                # number text
+                bd.ellipse([22 - r, 22 - r, 22 + r, 22 + r], fill=(15, 118, 119, 235))
+                try:
+                    bfont = ImageFont.truetype("segoeuib.ttf", 14)
+                except Exception:
+                    bfont = ImageFont.load_default()
                 tb = bd.textbbox((0, 0), str(num), font=bfont)
                 tw = tb[2] - tb[0]
                 th = tb[3] - tb[1]
-                bd.text((bx - tw // 2, by - th // 2), str(num), fill=(255, 255, 255, 255), font=bfont)
-
-        data = _premultiply_bgra(frame)
-        ctypes.memmove(self.bits, data, len(data))
-        ok = user32.UpdateLayeredWindow(
-            self.hwnd, self.screen_dc, ctypes.byref(self._pt_dst), ctypes.byref(self._size),
-            self.memdc, ctypes.byref(self._pt_src), 0, ctypes.byref(self._blend), ULW_ALPHA,
-        )
-        if not ok:
-            # Transient failure is not fatal; next frame retries.
-            pass
+                bd.text((22 - tw // 2, 22 - th // 2), str(num), fill=(255, 255, 255, 255), font=bfont)
+                bw.set_position(self.x + bx - 22, self.y + by - 22)
+                bw.show(self.visible)
+                bw.upload(bimg)
+            for bw in self._badge_wins[len(self._badges):]:
+                bw.show(False)
+        else:
+            for bw in self._badge_wins:
+                bw.show(False)
 
     @staticmethod
     def _paste_clipped(frame: Image.Image, sprite: Image.Image, x: int, y: int) -> None:
@@ -549,12 +626,14 @@ def main() -> int:
             now = time.time()
             if now >= next_poll:
                 st = _poll_state(args.port)
-                new_active = bool(st.get("active"))
-                if new_active != active:
-                    active = new_active
+                # Hide while a screenshot is being captured so the border and
+                # cursor never contaminate or block screen understanding.
+                want = bool(st.get("active")) and not bool(st.get("capture"))
+                if want != active:
+                    active = want
                     overlay.show(active)
                     last_frame = 0.0
-                next_poll = now + (0.15 if active else 0.35)
+                next_poll = now + (0.05 if active else 0.35)
             if active and now - last_frame >= 1.0 / 24.0:
                 overlay.render(now - start)
                 last_frame = now
@@ -563,6 +642,15 @@ def main() -> int:
                 time.sleep(0.008 if active else 0.05)
     except KeyboardInterrupt:
         pass
+    except Exception as exc:
+        try:
+            import traceback
+
+            print(f"[overlay] fatal: {exc}", flush=True)
+            traceback.print_exc()
+            sys.stdout.flush()
+        except Exception:
+            pass
     finally:
         try:
             overlay.show(False)

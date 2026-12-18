@@ -436,8 +436,15 @@ async def capture_screenshot(name: str | None = None) -> str:
     if name is None:
         name = f"verify-{time.strftime('%Y%m%d-%H%M%S')}.png"
     path = SCREENSHOTS / name
-    img = await asyncio.to_thread(ImageGrab.grab, all_screens=True)
-    await asyncio.to_thread(img.save, path)
+    # Ask the separate overlay process to hide its border/cursor for the
+    # capture, then wait briefly for it to poll the state flag.
+    freefall.STATE["capture"] = True
+    try:
+        await asyncio.sleep(0.12)
+        img = await asyncio.to_thread(ImageGrab.grab, all_screens=True)
+        await asyncio.to_thread(img.save, path)
+    finally:
+        freefall.STATE["capture"] = False
     return str(path)
 
 
