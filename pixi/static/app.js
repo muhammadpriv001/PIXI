@@ -736,10 +736,11 @@ function refreshLockButtons() {
   // Show all available unlock methods as equal alternatives.
   const hasFace = !!S.faceEnrolled;
   const hasPin = !!S.hasPin;
-  const hasVoice = S.voiceCount > 0;
 
   $("#unlock-method-face").style.display = hasFace ? "flex" : "none";
   $("#unlock-method-pin").style.display = hasPin ? "flex" : "none";
+  const div = $("#unlock-divider");
+  if (div) div.style.display = (hasFace || hasPin) ? "flex" : "none";
   // Voice mic is always shown (voice packages can be scanned/imported).
   $("#unlock-mic").style.display = "grid";
 
@@ -835,14 +836,6 @@ async function unlockVoice(button) {
   form.append("audio", blob, "unlock.wav");
   const res = await apiForm("/api/voice/verify", form);
   if (res.ok) {
-    // Voice matched. If face is required, ask for face as a second factor.
-    if (S.faceRequired && S.faceEnrolled) {
-      S.partial = res.token;
-      $("#unlock-status").textContent = "Voice matched. Scan your face to complete.";
-      $("#unlock-status").className = "status";
-      openCamera("unlock");
-      return;
-    }
     S.token = res.token;
     sessionStorage.setItem("pixi_token", S.token);
     S.partial = "";
@@ -887,15 +880,23 @@ async function openCamera(mode, name = "") {
   camera.shots = [];
   camera.name = name;
   camera.need = mode === "enroll" ? 3 : 1;
-  $("#camera-title").textContent = mode === "enroll" ? "Enroll your face" : "Face check";
+  $("#camera-title").textContent = mode === "enroll" ? "Enroll your face" : "Face scan";
+  const sub = $("#camera-sub");
+  if (sub) sub.textContent = mode === "enroll" ? "Take three angles for your face profile" : "Face unlock";
   $("#camera-hint").textContent = mode === "enroll"
     ? "Capture three angles: straight, slightly left, slightly right."
     : "Look straight at the camera in good light.";
   $("#camera-count").textContent = "";
+  const st = $("#camera-status");
+  if (st) { st.textContent = ""; st.className = "face-status"; }
+  const shoot = $("#camera-shoot");
+  if (shoot) shoot.disabled = false;
   $("#camera-modal").classList.remove("hidden");
   try {
     camera.stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" } });
-    $("#camera").srcObject = camera.stream;
+    const v = $("#camera");
+    v.srcObject = camera.stream;
+    try { await v.play(); } catch { /* autoplay attr handles it */ }
   } catch (err) {
     toast("Camera unavailable: " + err.message, "bad");
     closeCamera();
@@ -905,46 +906,83 @@ async function openCamera(mode, name = "") {
 function closeCamera() {
   if (camera.stream) camera.stream.getTracks().forEach(t => t.stop());
   camera.stream = null;
+  const v = $("#camera");
+  if (v) v.srcObject = null;
   $("#camera-modal").classList.add("hidden");
 }
 
 async function captureShot() {
   const v = $("#camera");
-  const c = document.createElement("canvas");
-  c.width = v.videoWidth || 640;
-  c.height = v.videoHeight || 480;
-  c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
-  const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.92));
-  camera.shots.push(blob);
-  $("#camera-count").textContent = `${camera.shots.length}/${camera.need} captured`;
-  if (camera.shots.length < camera.need) return;
-
-  if (camera.mode === "enroll") {
-    const form = new FormData();
-    form.append("name", camera.name || "owner");
-    camera.shots.forEach((b, i) => form.append("files", b, `face-${i}.jpg`));
-    const res = await apiForm("/api/face/enroll", form);
-    closeCamera();
-    if (res.ok) { toast("Face enrolled.", "ok"); S.faceEnrolled = true; }
-    else toast(res.error || "Face enrollment failed", "bad");
+  const btn = $("#camera-shoot");
+  const status = $("#camera-status");
+  const setStatus = (msg, kind = "") => {
+    if (!status) return;
+    status.textContent = msg;
+    status.className = "face-status" + (kind ? " " + kind : "");
+  };
+  if (!camera.stream || !v || !v.videoWidth) {
+    setStatus("Camera is still warming up — wait a moment and try again.", "bad");
     return;
   }
+  if (btn) btn.disabled = true;
+  setStatus("Capturing…");
+  try {
+    const c = document.createElement("canvas");
+    c.width = v.videoWidth || 640;
+    c.height = v.videoHeight || 480;
+    c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+    const blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.92));
+    camera.shots.push(blob);
+    $("#camera-count").textContent = `${camera.shots.length}/${camera.need} captured`;
+    if (camera.shots.length < camera.need) {
+      setStatus(`Angle captured — now take angle ${camera.shots.length + 1} of ${camera.need}.`);
+      return;
+    }
 
-  const form = new FormData();
-  form.append("image", camera.shots[0], "face.jpg");
-  const headers = {};
-  if (S.partial) headers["X-Pixi-Token"] = S.partial;
-  const raw = await fetch("/api/face/verify", { method: "POST", headers, body: form });
-  const res = await raw.json().catch(() => ({}));
-  closeCamera();
-  if (res.ok) {
-    S.token = res.token;
-    sessionStorage.setItem("pixi_token", S.token);
-    S.partial = "";
-    await enterApp(`Welcome back, ${res.name || "owner"}.`);
-  } else {
-    $("#unlock-status").textContent = "Face didn't match. Try again or use your voice.";
-    $("#unlock-status").className = "status bad";
+    if (camera.mode === "enroll") {
+      setStatus("Enrolling your face…");
+      const form = new FormData();
+      form.append("name", camera.name || "owner");
+      camera.shots.forEach((b, i) => form.append("files", b, `face-${i}.jpg`));
+      const res = await apiForm("/api/face/enroll", form);
+      closeCamera();
+      if (res.ok) { toast("Face enrolled.", "ok"); S.faceEnrolled = true; }
+      else toast(res.error || "Face enrollment failed", "bad");
+      return;
+    }
+
+    setStatus("Checking your face…");
+    const form = new FormData();
+    form.append("image", camera.shots[0], "face.jpg");
+    const headers = {};
+    if (S.partial) headers["X-Pixi-Token"] = S.partial;
+    const raw = await fetch("/api/face/verify", { method: "POST", headers, body: form });
+    const res = await raw.json().catch(() => ({}));
+    if (res.ok) {
+      setStatus("Face recognised — unlocking…", "ok");
+      closeCamera();
+      S.token = res.token;
+      sessionStorage.setItem("pixi_token", S.token);
+      S.partial = "";
+      await enterApp(`Welcome back, ${res.name || "owner"}.`);
+      return;
+    }
+    camera.shots = [];
+    $("#camera-count").textContent = "";
+    if (res.reason === "not_enrolled") {
+      setStatus("No face is enrolled yet. Enroll one in Settings → Face identity.", "bad");
+    } else if (raw.status && raw.status >= 400 && res.detail) {
+      setStatus(String(res.detail), "bad");
+    } else if (res.message) {
+      setStatus(res.message, "bad");
+    } else {
+      setStatus("Face didn't match. Try again with better light, or use voice / PIN.", "bad");
+    }
+  } catch (err) {
+    camera.shots = [];
+    setStatus("Face check failed: " + (err.message || "unknown error"), "bad");
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -4795,7 +4833,6 @@ function bind() {
 
   /* unlock */
   $("#unlock-mic").addEventListener("pointerdown", (e) => { e.preventDefault(); unlockVoice($("#unlock-mic")); });
-  $("#unlock-retry").onclick = importPackages;
   $("#unlock-face").onclick = () => openCamera("unlock");
   $("#unlock-pin-go").onclick = unlockPin;
   $("#unlock-pin-input").addEventListener("keydown", (e) => {
@@ -5120,7 +5157,11 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
   $("#persona-modal").addEventListener("click", (e) => { if (e.target.id === "persona-modal") $("#persona-modal").classList.add("hidden"); });
   $("#p-save").onclick = savePersona;
   $("#p-delete").onclick = deletePersona;
-  $$("[data-close]").forEach(b => b.onclick = () => b.closest(".modal").classList.add("hidden"));
+  $$("[data-close]").forEach(b => b.onclick = () => {
+    const m = b.closest(".modal");
+    if (m && m.id === "camera-modal") closeCamera();
+    else if (m) m.classList.add("hidden");
+  });
 
   /* whatsapp */
   const wmc = $("#whatsapp-modal-close");

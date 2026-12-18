@@ -1273,12 +1273,9 @@ async def voice_verify(audio: UploadFile = File(...), token: str = Header("", al
     result = await __import__("asyncio").to_thread(voice.verify, raw)
     result["needs_setup"] = not voice.any_voice()
     if result.get("ok"):
-        require_face = db.get_setting("face_required", "0") == "1" and face.any_face()
-        stage = "voice" if require_face else "full"
+        stage = "full"
         result["token"] = issue_token(result.get("speaker") or "owner", stage)
         result["stage"] = stage
-        if require_face:
-            result["next"] = "face"
     return result
 
 
@@ -1410,10 +1407,6 @@ async def face_verify(image: UploadFile = File(...), token: str = Header("", ali
     raw = await image.read()
     result = await __import__("asyncio").to_thread(face.verify, raw)
     if result.get("ok"):
-        info = token_info(token)
-        if db.get_setting("face_required", "0") == "1" and not (info and info.get("stage") == "voice"):
-            return {"ok": False, "reason": "verify_voice_first",
-                    "message": "Speak first, then the face check."}
         result["token"] = issue_token(result.get("name") or "owner")
         result["stage"] = "full"
     return result
