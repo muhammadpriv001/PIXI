@@ -1,10 +1,8 @@
 # PIXI local runtime
 pixi/.venv/
 pixi/venv/
-pixi/freefall_runtime/.venv/
-pixi/freefall_runtime/src/freefall.egg-info/
-pixi/freefall_runtime/runs/
-pixi/data/freefall_runs/
+pixi/agent_s_runtime/.venv/
+pixi/data/agent_s_runs/
 pixi/data/
 pixi/models/
 pixi/backups/

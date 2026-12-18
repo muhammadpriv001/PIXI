@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -298,9 +298,9 @@ async def _startup() -> None:
         _asyncio.create_task(_monitor_loop())
     except Exception:
         pass
-    # Native control overlay (hidden until Freefall takes control of the PC).
+    # Native control overlay (hidden until Agent S3 takes control of the PC).
     try:
-        freefall.ensure_overlay(force=True)
+        agent_s.ensure_overlay(force=True)
     except Exception:
         pass
     # WhatsApp WebSocket bridge server: accepts connections from the Node.js
@@ -327,7 +327,7 @@ async def _startup() -> None:
 @app.on_event("shutdown")
 async def _shutdown() -> None:
     try:
-        await freefall.stop_all()
+        await agent_s.stop_all()
     except Exception:
         pass
     try:
@@ -349,7 +349,7 @@ async def _shutdown() -> None:
 
 
 # --------------------------------------------------------------------------- #
-# Freefall whole-PC control
+# Agent S3 whole-PC control
 # --------------------------------------------------------------------------- #
 class ControlIn(BaseModel):
     task: str = ""
@@ -359,7 +359,7 @@ class ControlIn(BaseModel):
 @app.get("/api/control/state")
 def control_state() -> dict[str, Any]:
     """State polled by the desktop overlay and the UI (no auth: localhost only)."""
-    return {"ok": True, **freefall.get_state(), "available": freefall.available()}
+    return {"ok": True, **agent_s.get_state(), "available": agent_s.available()}
 
 
 @app.post("/api/control/start")
@@ -368,31 +368,45 @@ async def control_start(body: ControlIn, token: str = Header("", alias="X-Pixi-T
     task = (body.task or "").strip()
     if not task:
         raise HTTPException(400, "No task text.")
-    if freefall.is_active():
-        raise HTTPException(409, "Freefall is already controlling the PC.")
-    if not freefall.available():
-        raise HTTPException(503, "Freefall runtime or model provider is unavailable.")
-    asyncio.create_task(freefall.run_task(task, max_turns=body.max_turns))
+    if agent_s.is_active():
+        raise HTTPException(409, "Agent S3 is already controlling the PC.")
+    if not agent_s.available():
+        raise HTTPException(503, "Agent S3 runtime, OCR or model provider is unavailable.")
+    asyncio.create_task(agent_s.run_task(task, max_turns=body.max_turns))
     await asyncio.sleep(0)
-    return {"ok": True, **freefall.get_state()}
+    return {"ok": True, **agent_s.get_state()}
 
 
 @app.post("/api/control/stop")
 async def control_stop(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
-    await freefall.stop()
-    return {"ok": True, **freefall.get_state()}
+    await agent_s.stop()
+    return {"ok": True, **agent_s.get_state()}
 
 
-# Loopback OpenAI-compatible endpoint used by upstream Freefall's
-# `openai-compatible:<model>` provider.  Kept outside the app-lock gate because
-# it only talks to the model API for the local Freefall subprocess.
+# Loopback OpenAI-compatible endpoint used by the local Agent S3 runtime for
+# both its planner and visual grounding model.  Kept outside the app-lock gate
+# because it only talks to the model API for the local Agent S3 subprocess.
 @app.post("/v1/chat/completions")
-async def freefall_chat_completions(request: Request):
+async def agent_chat_completions(request: Request):
     host = request.client.host if request.client else ""
     if host not in ("127.0.0.1", "::1", "localhost"):
         raise HTTPException(403, "Loopback only.")
-    return await freefall_provider.chat_completions(request)
+    return await agent_provider.chat_completions(request)
+
+
+@app.get("/v1/models")
+async def agent_models(request: Request):
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Loopback only.")
+    return {
+        "object": "list",
+        "data": [
+            {"id": "pixi-planner", "object": "model", "owned_by": "pixi"},
+            {"id": "pixi-grounding", "object": "model", "owned_by": "pixi"},
+        ],
+    }
 
 
 @app.get("/api/whatsapp/status")

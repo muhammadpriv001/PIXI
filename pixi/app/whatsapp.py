@@ -1,7 +1,7 @@
 """Bridge-based WhatsApp messaging, scheduling, contacts and disambiguation.
 
 All WhatsApp sends go through the Node bridge over the local WebSocket relay
-(``whatsapp_ws_server.bridge_request``); no screen control / Freefall is ever
+(``whatsapp_ws_server.bridge_request``); no screen control / Agent S3 is ever
 used to send WhatsApp messages.
 
 Contacts come from two sources and are merged into one directory:
