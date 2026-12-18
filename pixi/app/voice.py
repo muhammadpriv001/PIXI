@@ -13,6 +13,7 @@ import math
 import pickle
 import re
 import shutil
+import time
 import warnings
 from pathlib import Path
 from typing import Any
@@ -397,11 +398,43 @@ def _fit(data: np.ndarray, n_components: int):
     return model
 
 
-def enroll(name: str, wavs: list[bytes], n_components: int = 16) -> dict[str, Any]:
+def enroll(name: str, wavs: list[bytes], n_components: int = 16,
+           profile_id: str | None = None) -> dict[str, Any]:
     if len(wavs) < 2:
         raise ValueError("Record at least 2 samples (3–5 is ideal).")
+    slug = _slug(name)
+    base = VOICE_DIR / slug
+    existing_row = None
+    if profile_id:
+        with db.connect() as conn:
+            existing_row = conn.execute(
+                "select id, name from profiles where id=? and kind='voice'", (profile_id,)
+            ).fetchone()
+            if existing_row:
+                vm = conn.execute(
+                    "select path from voice_models where profile_id=? limit 1", (profile_id,)
+                ).fetchone()
+                if vm and vm["path"]:
+                    old_path = Path(vm["path"])
+                    slug = old_path.stem or slug
+                    base = old_path.parent.parent
+                    try:
+                        root = VOICE_DIR.resolve()
+                        bres = base.resolve()
+                        if bres != root and root not in bres.parents:
+                            base = VOICE_DIR / slug
+                    except OSError:
+                        base = VOICE_DIR / slug
+    # Persist every sample so adding more samples later retrains on the whole set.
+    samples_dir = base / "samples"
+    samples_dir.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time() * 1000)
+    for i, raw in enumerate(wavs):
+        (samples_dir / f"{stamp}-{i:02d}.wav").write_bytes(raw)
+    all_wavs = [p.read_bytes() for p in sorted(samples_dir.glob("*.wav"))] or list(wavs)
+
     feats = []
-    for raw in wavs:
+    for raw in all_wavs:
         audio, sr = read_wav(raw)
         if audio.size < sr * 0.4:
             raise ValueError("One sample was too short. Hold for at least 1.5 seconds.")
@@ -430,39 +463,42 @@ def enroll(name: str, wavs: list[bytes], n_components: int = 16) -> dict[str, An
             heldout.append(combined_score(avg, fold_base, ubm_avg))
     suggested = round(min(heldout) - 1.0, 2) if heldout else None
 
-    slug = _slug(name)
-    base = VOICE_DIR / slug
     (base / "models").mkdir(parents=True, exist_ok=True)
     out = base / "models" / f"{slug}.gmm"
     # same wrapper the website exporter uses: {gmm, baseline}
     with open(out, "wb") as fh:
         pickle.dump({"gmm": model, "baseline": baseline}, fh)
     meta = {"speakers": [slug], "engine": "PIXI GMM+MFCC",
-            "total_samples": len(wavs), "baseline": round(baseline, 4)}
+            "total_samples": len(all_wavs), "baseline": round(baseline, 4)}
     (base / "model_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
     with db.connect() as conn:
-        row = conn.execute("select id from profiles where kind='voice' and name=?", (slug,)).fetchone()
-        profile_id = row["id"] if row else db.uid()
-        if not row:
-            conn.execute(
-                "insert into profiles(id,kind,name,meta,created_at) values(?,?,?,?,?)",
-                (profile_id, "voice", slug, json.dumps({"enrolled": True}), db.now()),
-            )
+        if existing_row:
+            profile_id = existing_row["id"]
+        else:
+            row = conn.execute("select id from profiles where kind='voice' and name=?", (slug,)).fetchone()
+            profile_id = row["id"] if row else db.uid()
+            if not row:
+                conn.execute(
+                    "insert into profiles(id,kind,name,meta,created_at) values(?,?,?,?,?)",
+                    (profile_id, "voice", slug, json.dumps({"enrolled": True}), db.now()),
+                )
         conn.execute("delete from voice_models where profile_id=?", (profile_id,))
         conn.execute(
             """insert into voice_models(id,profile_id,path,samples,threshold,meta,created_at)
                values(?,?,?,?,?,?,?)""",
-            (db.uid(), profile_id, str(out), len(wavs),
+            (db.uid(), profile_id, str(out), len(all_wavs),
              float(db.get_setting("voice_threshold", "2.5") or 2.5),
              json.dumps({"ubm": str(ubm_path) if ubm_path else None,
                          "suggested_threshold": suggested}), db.now()),
         )
         if suggested is not None:
             db.set_setting(conn, "voice_threshold", str(suggested))
-    db.log_event("voice.enroll", {"speaker": slug, "samples": len(wavs),
+    db.log_event("voice.enroll", {"speaker": slug, "samples": len(all_wavs),
+                                  "added": len(wavs),
                                   "suggested_threshold": suggested})
-    return {"speaker": slug, "model": str(out), "samples": len(wavs),
+    return {"speaker": slug, "model": str(out), "samples": len(all_wavs),
+            "added": len(wavs),
             "suggested_threshold": suggested,
             "holdout_scores": [round(x, 3) for x in heldout]}
 
