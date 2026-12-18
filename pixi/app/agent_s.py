@@ -316,6 +316,106 @@ def _set_cursor_pos(pos: tuple[int, int] | None) -> None:
 # Return focus to the PIXI app after whole-PC control finishes
 # --------------------------------------------------------------------------- #
 _PIXI_TITLE = "PIXI - Personal Interactive eXpression Interpreter"
+_PIXI_WINDOW_FILE = config.DATA / "pixi_window.json"
+_BROWSER_STEMS = {"chrome", "msedge", "firefox", "brave", "opera"}
+
+
+def _window_process_stem(hwnd: int) -> str:
+    """Lowercase executable stem (e.g. ``chrome``) owning ``hwnd``, or ''."""
+    if sys.platform != "win32" or not hwnd:
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if not pid.value:
+            return ""
+        handle = kernel32.OpenProcess(0x1000, False, pid.value)  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            size = wintypes.DWORD(1024)
+            buf = ctypes.create_unicode_buffer(size.value)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return Path(buf.value).stem.lower()
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _window_title(hwnd: int) -> str:
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        n = user32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        return buf.value.strip()
+    except Exception:
+        return ""
+
+
+def _is_pixi_title(title: str, proc: str = "") -> bool:
+    low = (title or "").strip().lower()
+    if not low:
+        return False
+    # Never match VS Code ("index.html - PIXI - Visual Studio Code") or
+    # File Explorer ("PIXI - File Explorer").  PIXI's web app lives in a browser.
+    if _PIXI_TITLE.lower() in low:
+        if not proc or proc in _BROWSER_STEMS:
+            return True
+        return False
+    if low.startswith("pixi - ") and ("chrome" in low or "edge" in low or "firefox" in low
+                                      or "brave" in low or "opera" in low):
+        return (not proc) or proc in _BROWSER_STEMS
+    return False
+
+
+def is_browser_window(hwnd: int) -> bool:
+    return bool(hwnd) and _window_process_stem(hwnd) in _BROWSER_STEMS
+
+
+def _remember_pixi_window(hwnd: int) -> None:
+    if not hwnd:
+        return
+    try:
+        _PIXI_WINDOW_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _PIXI_WINDOW_FILE.write_text(json.dumps({
+            "hwnd": int(hwnd),
+            "title": _window_title(hwnd),
+            "proc": _window_process_stem(hwnd),
+            "saved_at": time.time(),
+        }), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _load_remembered_pixi_window() -> int:
+    try:
+        data = json.loads(_PIXI_WINDOW_FILE.read_text(encoding="utf-8"))
+        hwnd = int(data.get("hwnd") or 0)
+    except Exception:
+        return 0
+    if not hwnd:
+        return 0
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        if user32.IsWindow(hwnd) and is_browser_window(hwnd):
+            return hwnd
+    except Exception:
+        pass
+    return 0
 
 
 def foreground_window() -> int:
@@ -330,8 +430,8 @@ def foreground_window() -> int:
         return 0
 
 
-def find_pixi_window() -> int:
-    """HWND of the visible PIXI browser window, or 0 when it is not open."""
+def find_pixi_window(prefer_hwnd: int = 0) -> int:
+    """HWND the PIXI web app's browser window (same profile/tab we started from)."""
     if sys.platform != "win32":
         return 0
     try:
@@ -346,32 +446,37 @@ def find_pixi_window() -> int:
             try:
                 if not user32.IsWindowVisible(hwnd):
                     return True
-                length = user32.GetWindowTextLengthW(hwnd)
-                if length <= 0:
+                h = int(hwnd)
+                title = _window_title(h)
+                if not title:
                     return True
-                buf = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buf, length + 1)
-                title = buf.value.strip()
-                low = title.lower()
-                exact = _PIXI_TITLE.lower() in low
-                browser = low.startswith("pixi - ") and any(
-                    name in low for name in ("chrome", "edge", "firefox", "brave", "opera")
-                )
-                if exact or browser:
-                    matches.append(int(hwnd))
+                proc = _window_process_stem(h)
+                if proc in _BROWSER_STEMS and _is_pixi_title(title, proc):
+                    matches.append(h)
             except Exception:
                 pass
             return True
 
         user32.EnumWindows(_enum, 0)
-        return matches[0] if matches else 0
+        preferred = int(prefer_hwnd or 0)
+        if preferred and user32.IsWindow(preferred):
+            proc = _window_process_stem(preferred)
+            if proc in _BROWSER_STEMS:
+                if preferred in matches or _is_pixi_title(_window_title(preferred), proc):
+                    return preferred
+        if matches:
+            fg = foreground_window()
+            if fg in matches:
+                return fg
+            return matches[0]
+        return 0
     except Exception:
         log.debug("could not locate PIXI window", exc_info=True)
         return 0
 
 
 def restore_pixi_window(hwnd: int = 0) -> bool:
-    """Bring the PIXI browser window/tab back to the foreground."""
+    """Bring the exact PIXI browser window/profile we started from back to the foreground."""
     if sys.platform != "win32":
         return False
     try:
@@ -380,11 +485,16 @@ def restore_pixi_window(hwnd: int = 0) -> bool:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         target = int(hwnd or 0)
-        if not target or not user32.IsWindow(target):
+        if target and not user32.IsWindow(target):
+            target = 0
+        if not target:
             target = find_pixi_window()
+        if not target:
+            target = _load_remembered_pixi_window()
         if not target:
             log.debug("PIXI window not found while restoring focus")
             return False
+        _remember_pixi_window(target)
 
         def _fg() -> int:
             return int(user32.GetForegroundWindow() or 0)
@@ -524,10 +634,21 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     json_path = run_base.with_suffix(".json")
 
     user_hand = _get_cursor_pos()
-    # Remember which window the user invoked PIXI from; if the window title
-    # changes during control (e.g. a browser tab navigates), this still lets us
-    # return them to their PIXI window.
+    # Remember the exact browser window/profile that hosts the PIXI web app
+    # (the same window/tab the user is chatting from).  Even if its title
+    # changes during control, its HWND lets us return to that exact window
+    # instead of another Chrome profile window, a new tab, or an unrelated app.
     original_foreground = foreground_window()
+    original_pixi = find_pixi_window(prefer_hwnd=original_foreground)
+    if not original_pixi and is_browser_window(original_foreground):
+        # PIXI tab may not be the active tab in that browser window; if the
+        # user invoked PIXI from the browser, that window is the one they
+        # started from.  Otherwise use the last known PIXI browser window.
+        original_pixi = original_foreground
+    if not original_pixi:
+        original_pixi = _load_remembered_pixi_window()
+    if original_pixi:
+        _remember_pixi_window(original_pixi)
     overlay_ok = await asyncio.to_thread(ensure_overlay, True)
     capture_excluded = bool(overlay_ok and overlay_capture_excluded())
     if not capture_excluded:
@@ -546,6 +667,7 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         "--max-steps", str(max_steps),
         "--max-trajectory", str(int(config.AGENT_S_MAX_TRAJECTORY or 8)),
         "--tesseract", tesseract,
+        "--pixi-hwnd", str(int(original_pixi or 0)),
     ]
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
@@ -561,6 +683,7 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         "provider": provider or "pixi-gui (Copilot GPT-4.1 / Groq Qwen fallback)",
         "pid": 0, "started_at": started, "finished_at": 0.0, "updated_at": started,
         "capture": not capture_excluded, "foreground_hwnd": original_foreground,
+        "pixi_hwnd": int(original_pixi or 0),
     })
     await _broadcast("started")
     await _emit_update(on_update, {"kind": "status", "text": "Agent S3 desktop control started.", "state": get_state()})
@@ -650,11 +773,10 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     # Pointer borrowing: return cursor to the user's hand position.
     _set_cursor_pos(user_hand)
 
-    # Give the user their PIXI tab/window back once control has ended.
+    # Give the user their exact PIXI browser window/tab back once control has ended.
+    restored = False
     try:
-        restored = await asyncio.to_thread(restore_pixi_window)
-        if not restored and original_foreground:
-            await asyncio.to_thread(restore_pixi_window, original_foreground)
+        restored = await asyncio.to_thread(restore_pixi_window, int(original_pixi or 0))
     except Exception:
         pass
 
@@ -662,6 +784,7 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         "task": task, "task_id": task_id, "started_at": started,
         "finished_at": time.time(), "returncode": code,
         "capture_excluded": capture_excluded, "result": result_text, "error": error_text,
+        "pixi_hwnd": int(original_pixi or 0), "focus_restored": bool(restored),
     }, events)
 
     ok = (not error_text and not timed_out and code == 0 and not stopped
@@ -730,11 +853,7 @@ async def stop() -> dict[str, Any]:
     STATE["updated_at"] = time.time()
     await _broadcast("stopped")
     try:
-        restored = await asyncio.to_thread(restore_pixi_window)
-        if not restored:
-            original = int(STATE.get("foreground_hwnd") or 0)
-            if original:
-                await asyncio.to_thread(restore_pixi_window, original)
+        await asyncio.to_thread(restore_pixi_window, int(STATE.get("pixi_hwnd") or 0))
     except Exception:
         pass
     return get_state()
