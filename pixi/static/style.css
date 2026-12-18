@@ -403,7 +403,7 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .node-icon { display: none; }
 .node span { flex: 1; }
 .node b { font-weight: 500; color: #a9d8e8; font-size: 10.5px; max-width: 64px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.orb-stage { display: flex; flex-direction: row; align-items: center; gap: 20px; position: relative; z-index: 1; margin-left: clamp(40px, 7.5vw, 104px); margin-top: 24px; }
+.orb-stage { display: flex; flex-direction: row; align-items: center; gap: 20px; position: relative; z-index: 1; margin-left: clamp(72px, 12.5vw, 176px); margin-top: 24px; }
 
 /* ------------------------------ media window ------------------------------ */
 .media-window {
