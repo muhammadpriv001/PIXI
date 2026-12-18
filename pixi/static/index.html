@@ -281,10 +281,6 @@
     </div>
 
     <div class="topbar-actions">
-      <label class="lang-chip topbar-lang" title="PIXI speaks this language">
-        <span>Language</span>
-        <select class="lang-select" id="lang-top"></select>
-      </label>
       <span class="mood-chip hidden" id="mood-chip" title="Detected from your words and voice">
         <i></i><span>Mood</span><b id="mood-label">calm</b>
       </span>
@@ -516,6 +512,13 @@
             <option value="prefer_not_to_say">Prefer not to say (they/them)</option>
             <option value="male">Male (he/him)</option>
             <option value="female">Female (she/her)</option>
+          </select>
+        </label>
+        <label class="field"><span>Language</span>
+          <select id="set-lang">
+            <option value="auto">Auto (detect)</option>
+            <option value="en">English</option>
+            <option value="roman">Roman Hindi/Urdu</option>
           </select>
         </label>
         <p class="muted small">Chat brain uses the local OpenCode CLI session. No Groq setup needed.</p>
@@ -793,7 +796,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.7"></script>
+<script src="/static/app.js?v=7.8"></script>
 </body>
 </html>
 

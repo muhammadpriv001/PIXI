@@ -29,7 +29,7 @@ from typing import Any
 import httpx
 from PIL import ImageGrab
 
-from . import config, db, events, opensky
+from . import config, db, events, freefall, opensky
 from .config import DATA, SCREENSHOTS
 
 log = logging.getLogger("pixi.freefall_verify")
@@ -531,6 +531,17 @@ async def run_verified_task(
         "updated_at": started,
     })
 
+    # Start and show the native desktop overlay (breathing teal border +
+    # Drop cursor) so the user can see PIXI is controlling the PC.
+    try:
+        freefall.ensure_overlay(force=True)
+        freefall.STATE["active"] = True
+        freefall.STATE["status"] = "running"
+        freefall.STATE["task"] = task
+        freefall.STATE["updated_at"] = started
+    except Exception:
+        log.debug("could not start control overlay", exc_info=True)
+
     async def emit(ev: dict[str, Any]) -> None:
         if on_update:
             try:
@@ -786,6 +797,7 @@ Reply with ONLY the ACTION line."""
         except Exception:
             pass
         STATE["active"] = False
+        freefall.STATE["active"] = False
         STATE["finished_at"] = time.time()
         STATE["updated_at"] = time.time()
         await emit({"kind": STATE["status"], "text": STATE.get("message", ""),

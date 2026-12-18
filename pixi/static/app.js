@@ -2786,6 +2786,7 @@ async function openSettings() {
     const s = st.settings || {};
     $("#set-name").value = s.user_name || "";
     $("#set-gender").value = s.user_gender || "prefer_not_to_say";
+    $("#set-lang").value = s.user_language || "auto";
     const pin = $("#set-pin"); if (pin) pin.value = "";
     const vt = $("#voice-thresh"); if (vt) vt.value = Number(s.voice_threshold || 2.5);
     const vtl = $("#voice-thresh-label"); if (vtl) vtl.textContent = Number(s.voice_threshold || 2.5).toFixed(2);
