@@ -51,6 +51,7 @@ def status() -> dict[str, Any]:
         "connected": connected(),
         "user": s.get("spotify_user", "") or "",
         "has_client": bool((s.get("spotify_client_id") or "").strip()),
+        "redirect_uri": f"http://{config.HOST}:{config.PORT}/api/spotify/callback",
     }
 
 
