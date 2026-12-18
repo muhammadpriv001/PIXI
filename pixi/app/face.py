@@ -156,7 +156,7 @@ def profiles() -> list[dict[str, Any]]:
     return [{"id": r["id"], "name": r["name"], "templates": int(r["templates"] or 0)} for r in rows]
 
 
-def enroll(name: str, images: list[bytes]) -> dict[str, Any]:
+def enroll(name: str, images: list[bytes], profile_id: str | None = None) -> dict[str, Any]:
     if len(images) < 2:
         raise ValueError("Capture at least 2 photos from slightly different angles.")
     embs = [embed(i) for i in images]
@@ -172,22 +172,31 @@ def enroll(name: str, images: list[bytes]) -> dict[str, Any]:
             "Try again in even light, looking at the camera."
         )
     with db.connect() as conn:
-        row = conn.execute("select id from profiles where kind='face' and name=?", (name,)).fetchone()
+        row = None
+        if profile_id:
+            row = conn.execute(
+                "select id from profiles where kind='face' and id=?", (profile_id,)
+            ).fetchone()
+        if row is None:
+            row = conn.execute("select id from profiles where kind='face' and name=?", (name,)).fetchone()
         profile_id = row["id"] if row else db.uid()
         if not row:
             conn.execute(
                 "insert into profiles(id,kind,name,meta,created_at) values(?,?,?,?,?)",
                 (profile_id, "face", name, json.dumps({"coherence": round(coherence, 3)}), db.now()),
             )
-        else:
-            conn.execute("delete from face_templates where profile_id=?", (profile_id,))
+        # Adding samples appends to the existing templates instead of replacing them.
         for emb in embs:
             conn.execute(
                 "insert into face_templates(id,profile_id,embedding,created_at) values(?,?,?,?)",
                 (db.uid(), profile_id, emb.tobytes(), db.now()),
             )
+        total = conn.execute(
+            "select count(*) as n from face_templates where profile_id=?", (profile_id,)
+        ).fetchone()["n"]
     db.log_event("face.enroll", {"name": name, "photos": len(images), "coherence": coherence})
-    return {"ok": True, "name": name, "templates": len(embs), "coherence": round(coherence, 3)}
+    return {"ok": True, "name": name, "templates": int(total), "added": len(embs),
+            "coherence": round(coherence, 3)}
 
 
 def verify(image_bytes: bytes) -> dict[str, Any]:

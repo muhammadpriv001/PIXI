@@ -1316,6 +1316,7 @@ def voice_open_folder(token: str = Header("", alias="X-Pixi-Token")) -> dict[str
 async def voice_enroll(
     name: str = Form(...),
     files: list[UploadFile] = File(...),
+    profile_id: str = Form(""),
     token: str = Header("", alias="X-Pixi-Token"),
 ) -> dict[str, Any]:
     # During the one-time "Confirm it's you" step the owner has no token yet.
@@ -1329,7 +1330,9 @@ async def voice_enroll(
     if len(raw) < 2:
         raise HTTPException(400, "Record at least 2 samples (3–5 is best).")
     try:
-        result = await __import__("asyncio").to_thread(voice.enroll, name, raw)
+        result = await __import__("asyncio").to_thread(
+            voice.enroll, name, raw, 16, profile_id or None
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"ok": True, **result}
@@ -1358,6 +1361,9 @@ def voice_delete(profile_id: str, token: str = Header("", alias="X-Pixi-Token"))
                 meta = mdir.parent / "model_meta.json"
                 if meta.is_file():
                     meta.unlink()
+                samples = mdir.parent / "samples"
+                if samples.is_dir():
+                    __import__("shutil").rmtree(samples, ignore_errors=True)
                 for d in (mdir, mdir.parent):
                     try:
                         if d != root and d.is_dir() and not any(d.iterdir()):
@@ -1403,12 +1409,15 @@ def face_models() -> dict[str, Any]:
 async def face_enroll(
     name: str = Form(...),
     files: list[UploadFile] = File(...),
+    profile_id: str = Form(""),
     token: str = Header("", alias="X-Pixi-Token"),
 ) -> dict[str, Any]:
     gated(token)
     raw = [await f.read() for f in files]
     try:
-        result = await __import__("asyncio").to_thread(face.enroll, name, raw)
+        result = await __import__("asyncio").to_thread(
+            face.enroll, name, raw, profile_id or None
+        )
     except Exception as exc:
         raise HTTPException(400, str(exc))
     return result

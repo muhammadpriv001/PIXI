@@ -875,10 +875,11 @@ async function unlockPin() {
 /* ------------------------------------------------------------------ */
 let camera = { stream: null, mode: null, shots: [], need: 1, name: "" };
 
-async function openCamera(mode, name = "") {
+async function openCamera(mode, name = "", profileId = "") {
   camera.mode = mode;
   camera.shots = [];
   camera.name = name;
+  camera.profileId = profileId || "";
   camera.need = mode === "enroll" ? 3 : 1;
   $("#camera-title").textContent = mode === "enroll" ? "Enroll your face" : "Face scan";
   const sub = $("#camera-sub");
@@ -943,11 +944,19 @@ async function captureShot() {
       setStatus("Enrolling your face…");
       const form = new FormData();
       form.append("name", camera.name || "owner");
+      if (camera.profileId) form.append("profile_id", camera.profileId);
       camera.shots.forEach((b, i) => form.append("files", b, `face-${i}.jpg`));
       const res = await apiForm("/api/face/enroll", form);
       closeCamera();
-      if (res.ok) { toast("Face enrolled.", "ok"); S.faceEnrolled = true; }
-      else toast(res.error || "Face enrollment failed", "bad");
+      if (res.ok) {
+        const added = camera.profileId ? "Face samples added." : "Face enrolled.";
+        toast(added, "ok");
+        S.faceEnrolled = true;
+        await loadState().catch(() => {});
+        if (!$("#settings-modal").classList.contains("hidden")) await openSettings();
+      } else {
+        toast(res.error || res.detail || "Face enrollment failed", "bad");
+      }
       return;
     }
 
@@ -2845,17 +2854,7 @@ function renderIdentityList(box, items, kind, subFn) {
         <button class="icon-btn tiny-btn" type="button" data-rename title="Rename" aria-label="Rename">${PENCIL_SVG}</button>
         <button class="icon-btn tiny-btn danger" type="button" data-delete title="Delete" aria-label="Delete">${TRASH_SVG}</button>
       </div>`;
-    el.querySelector("[data-rename]").onclick = async () => {
-      const next = prompt(`Rename ${kind} profile`, item.name);
-      const name = (next || "").trim();
-      if (!name || name === item.name) return;
-      try {
-        await api(`/api/${kind}/${item.id}/rename`, { method: "POST", body: JSON.stringify({ name }) });
-        toast("Renamed.", "ok");
-        await loadState().catch(() => {});
-        await openSettings();
-      } catch (err) { toast(err.message, "bad"); }
-    };
+    el.querySelector("[data-rename]").onclick = () => openIdentityModal(kind, item);
     el.querySelector("[data-delete]").onclick = async () => {
       const what = kind === "voice" ? "voiceprint samples" : "face templates";
       if (!confirm(`Delete "${item.name}"? This removes its ${what}.`)) return;
@@ -2868,6 +2867,107 @@ function renderIdentityList(box, items, kind, subFn) {
     };
     box.appendChild(el);
   }
+}
+
+let identityEdit = null;
+
+function openIdentityModal(kind, item) {
+  identityEdit = { kind, item };
+  const isVoice = kind === "voice";
+  $("#identity-title").textContent = isVoice ? "Edit voice profile" : "Edit face profile";
+  $("#identity-sub").textContent = isVoice
+    ? "Rename this voiceprint or add fresh samples to strengthen it."
+    : "Rename this face profile or add more angles to the template set.";
+  $("#identity-name").value = item.name || "";
+  $("#identity-samples-title").textContent = isVoice ? "Voice samples" : "Face samples";
+  $("#identity-samples-count").textContent = isVoice
+    ? `${item.samples || 0} samples enrolled`
+    : `${item.templates || 0} face template${(item.templates || 0) === 1 ? "" : "s"}`;
+  $("#identity-samples-hint").textContent = isVoice
+    ? "Record 3 new sentences. They are saved and combined with existing stored samples when available."
+    : "Capture 3 angles (straight, slight left, slight right). New angles are appended to the existing face templates.";
+  $("#identity-add-btn").textContent = isVoice ? "Record 3 new samples" : "Add face samples";
+  const st = $("#identity-status");
+  st.textContent = "";
+  st.className = "face-status";
+  $("#identity-add-btn").disabled = false;
+  $("#identity-save").disabled = false;
+  $("#identity-modal").classList.remove("hidden");
+}
+
+function closeIdentityModal() {
+  $("#identity-modal").classList.add("hidden");
+  identityEdit = null;
+}
+
+async function saveIdentityName() {
+  if (!identityEdit) return;
+  const name = $("#identity-name").value.trim();
+  if (!name) return toast("Name is required.", "bad");
+  if (name === identityEdit.item.name) { closeIdentityModal(); return; }
+  const btn = $("#identity-save");
+  if (btn) btn.disabled = true;
+  try {
+    await api(`/api/${identityEdit.kind}/${identityEdit.item.id}/rename`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    toast("Name updated.", "ok");
+    closeIdentityModal();
+    await loadState().catch(() => {});
+    await openSettings();
+  } catch (err) {
+    toast(err.message, "bad");
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function addIdentitySamples() {
+  if (!identityEdit) return;
+  const { kind, item } = identityEdit;
+  const btn = $("#identity-add-btn");
+  const status = $("#identity-status");
+  if (btn) btn.disabled = true;
+  if (kind === "voice") {
+    try {
+      if (status) { status.textContent = "Recording new samples…"; status.className = "face-status"; }
+      const samples = await promptVoiceSamples(3);
+      if (status) status.textContent = "Training with the new samples…";
+      const form = new FormData();
+      form.append("name", item.name);
+      form.append("profile_id", item.id);
+      samples.forEach((s, i) => form.append("files", s, `s${i}.wav`));
+      const res = await apiForm("/api/voice/enroll", form);
+      if (!res.httpOk || res.ok === false) throw new Error(res.error || res.detail || "Failed to add samples.");
+      toast(`Voice samples added (${res.samples ?? "?"} total).`, "ok");
+      closeIdentityModal();
+      await loadState().catch(() => {});
+      await openSettings();
+    } catch (err) {
+      toast(err.message || "Recording cancelled.", "bad");
+      if (btn) btn.disabled = false;
+      if (status) { status.textContent = ""; status.className = "face-status"; }
+    }
+    return;
+  }
+  // Face: open camera in enroll mode targeting this profile id.
+  if (btn) btn.disabled = false;
+  const name = item.name;
+  const id = item.id;
+  closeIdentityModal();
+  await openCamera("enroll", name, id);
+}
+
+function bindIdentityModal() {
+  const m = $("#identity-modal");
+  if (!m) return;
+  const close = () => closeIdentityModal();
+  $("#identity-close").onclick = close;
+  $("#identity-cancel").onclick = close;
+  $("#identity-save").onclick = saveIdentityName;
+  $("#identity-add-btn").onclick = addIdentitySamples;
+  $("#identity-name").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); saveIdentityName(); } });
+  m.addEventListener("click", (e) => { if (e.target.id === "identity-modal") close(); });
 }
 
 async function openSettings() {
@@ -5154,7 +5254,11 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
       form.append("name", name);
       samples.forEach((s, i) => form.append("files", s, `s${i}.wav`));
       const res = await apiForm("/api/voice/enroll", form);
-      toast(res.ok ? "Voice enrolled." : (res.error || "Failed"), res.ok ? "ok" : "bad");
+      toast(res.ok ? "Voice enrolled." : (res.error || res.detail || "Failed"), res.ok ? "ok" : "bad");
+      if (res.ok) {
+        await loadState().catch(() => {});
+        if (!$("#settings-modal").classList.contains("hidden")) await openSettings();
+      }
     } catch (err) { toast(err.message, "bad"); }
   };
   $("#voice-calibrate").onclick = async () => {
@@ -5183,9 +5287,18 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
     } catch (err) { toast(err.message, "bad"); }
   };
   $("#face-enroll").onclick = async () => {
-    const name = $("#set-name").value.trim() || "owner";
+    const typed = ($("#face-new-name")?.value || "").trim();
+    let name = typed;
+    if (!name) {
+      const answer = prompt("Name this face profile", ($("#set-name")?.value || "").trim() || "owner");
+      name = (answer || "").trim();
+      if (!name) return toast("Enter a name first.", "bad");
+      const inp = $("#face-new-name");
+      if (inp) inp.value = name;
+    }
     await openCamera("enroll", name);
   };
+  bindIdentityModal();
 
   /* personae */
   $("#persona-modal").addEventListener("click", (e) => { if (e.target.id === "persona-modal") $("#persona-modal").classList.add("hidden"); });
