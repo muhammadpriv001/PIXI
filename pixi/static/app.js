@@ -733,8 +733,18 @@ function showLock(panel) {
 }
 
 function refreshLockButtons() {
-  $("#unlock-face").classList.toggle("hidden", !S.faceEnrolled);
-  $("#unlock-pin").classList.toggle("hidden", !S.hasPin);
+  // Show all available unlock methods as equal alternatives.
+  const hasFace = !!S.faceEnrolled;
+  const hasPin = !!S.hasPin;
+  const hasVoice = S.voiceCount > 0;
+
+  $("#unlock-method-face").style.display = hasFace ? "flex" : "none";
+  $("#unlock-method-pin").style.display = hasPin ? "flex" : "none";
+  // Voice mic is always shown (voice packages can be scanned/imported).
+  $("#unlock-mic").style.display = "grid";
+
+  $("#unlock-status").textContent = "";
+  $("#unlock-status").className = "status";
 }
 
 function lockOut(message) {
@@ -825,9 +835,11 @@ async function unlockVoice(button) {
   form.append("audio", blob, "unlock.wav");
   const res = await apiForm("/api/voice/verify", form);
   if (res.ok) {
-    if (res.next === "face") {
+    // Voice matched. If face is required, ask for face as a second factor.
+    if (S.faceRequired && S.faceEnrolled) {
       S.partial = res.token;
-      $("#unlock-status").textContent = "Voice matched. Face check next.";
+      $("#unlock-status").textContent = "Voice matched. Scan your face to complete.";
+      $("#unlock-status").className = "status";
       openCamera("unlock");
       return;
     }
@@ -857,7 +869,6 @@ async function unlockPin() {
       S.token = res.token;
       sessionStorage.setItem("pixi_token", S.token);
       input.value = "";
-      $("#unlock-pin-row").classList.add("hidden");
       await enterApp("Unlocked.");
     } else {
       $("#unlock-status").textContent = res.message || "Wrong PIN.";
@@ -4786,10 +4797,6 @@ function bind() {
   $("#unlock-mic").addEventListener("pointerdown", (e) => { e.preventDefault(); unlockVoice($("#unlock-mic")); });
   $("#unlock-retry").onclick = importPackages;
   $("#unlock-face").onclick = () => openCamera("unlock");
-  $("#unlock-pin").onclick = () => {
-    $("#unlock-pin-row").classList.remove("hidden");
-    $("#unlock-pin-input").focus();
-  };
   $("#unlock-pin-go").onclick = unlockPin;
   $("#unlock-pin-input").addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); unlockPin(); }

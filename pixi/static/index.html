@@ -232,19 +232,29 @@
 
     <div id="unlock-panel" class="hidden">
       <h2 id="unlock-title">Who's there?</h2>
-      <p class="muted" id="unlock-hint">Hold the mic and speak. PIXI only listens to its owner.</p>
-      <button class="mic-big" id="unlock-mic" title="Hold to speak">
-        <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12Z"/></svg>
-      </button>
-      <div class="row center">
-        <button class="btn ghost hidden" id="unlock-face">Use face instead</button>
-        <button class="btn ghost hidden" id="unlock-pin">Use PIN</button>
-        <button class="btn ghost" id="unlock-retry">Re-scan voice packages</button>
+      <p class="muted" id="unlock-hint">Choose how to unlock.</p>
+
+      <div class="unlock-methods">
+        <div class="unlock-method">
+          <button class="mic-big" id="unlock-mic" title="Hold to speak to unlock">
+            <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12Z"/></svg>
+            <span class="method-label">Voice</span>
+          </button>
+        </div>
+        <div class="unlock-method" id="unlock-method-face" style="display:none">
+          <button class="btn primary" id="unlock-face">Scan Face</button>
+          <span class="method-label">Face</span>
+        </div>
+        <div class="unlock-method" id="unlock-method-pin" style="display:none">
+          <div class="pin-inline">
+            <input id="unlock-pin-input" type="password" inputmode="numeric" placeholder="PIN" autocomplete="current-password" />
+            <button class="btn primary" id="unlock-pin-go">Unlock</button>
+          </div>
+          <span class="method-label">PIN</span>
+        </div>
       </div>
-      <div class="row center hidden" id="unlock-pin-row">
-        <input id="unlock-pin-input" type="password" inputmode="numeric" placeholder="PIN" autocomplete="current-password" />
-        <button class="btn primary" id="unlock-pin-go">Unlock</button>
-      </div>
+
+      <button class="btn ghost" id="unlock-retry">Re-scan voice packages</button>
       <p class="status" id="unlock-status"></p>
       <p class="muted small" id="unlock-voices"></p>
     </div>
@@ -794,7 +804,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.9"></script>
+<script src="/static/app.js?v=7.10"></script>
 </body>
 </html>
 
