@@ -408,7 +408,7 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 /* ------------------------------ media window ------------------------------ */
 .media-window {
   --m-amber: #ffd98a; --m-amber-2: #ffe9b8; --m-gold: #f6c76a;
-  width: clamp(248px, 24vw, 318px); min-height: 268px; max-height: 322px;
+  width: clamp(248px, 24vw, 318px); height: 268px; flex: none;
   display: flex; flex-direction: column; position: relative; top: 22px; overflow: hidden;
   border-radius: 16px; border: 1px solid rgba(255, 217, 138, 0.3);
   background:
