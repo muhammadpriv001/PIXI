@@ -227,7 +227,7 @@ async function destroyClient() {
 // WhatsApp Web's bleeding-edge live build can break whatsapp-web.js's internal
 // module injection (WAWebSocketModel unresolved dependencies). Pin a matching
 // cached build from the wppconnect wa-version archive instead.
-const WEB_VERSION = process.env.WA_WEB_VERSION || '2.3000.1059767802-alpha';
+const WEB_VERSION = process.env.WA_WEB_VERSION || '2.3000.1054241206-alpha';
 
 function initClient() {
   client = new Client({

@@ -22,7 +22,7 @@ log = logging.getLogger("pixi.whatsapp_bridge")
 
 # Pin a WhatsApp Web build that still matches whatsapp-web.js's internal
 # module injection; the live build can leave WAWebSocketModel unresolved.
-DEFAULT_WEB_VERSION = "2.3000.1059767802-alpha"
+DEFAULT_WEB_VERSION = "2.3000.1054241206-alpha"
 WEB_VERSION_URL = (
     "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/{version}.html"
 )
