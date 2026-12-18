@@ -731,13 +731,16 @@
 </div>
 </div>
 
-<div class="modal hidden" id="camera-modal">
-  <div class="modal-card camera">
-    <header><h2 id="camera-title">Face check</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
-    <div class="modal-body">
-      <div class="video-wrap"><video id="camera" autoplay playsinline muted></video><div class="scan"></div></div>
-      <p class="muted small" id="camera-hint">Look straight at the camera in good light.</p>
-      <div class="row end">
+<div class="modal hidden" id="camera-modal" style="z-index:80">
+  <div class="modal-card camera" style="max-width:520px;width:92vw">
+    <header style="border:none;padding:0;margin-bottom:12px"><h2 id="camera-title" style="margin:0;font-size:20px;letter-spacing:0.1em">Face Scan</h2><button class="icon-btn close" data-close aria-label="Close" style="position:absolute;top:8px;right:10px"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
+    <div class="modal-body" style="padding:0">
+      <div class="video-wrap" style="max-width:420px;margin:0 auto 18px">
+        <video id="camera" autoplay playsinline muted></video>
+        <div class="scan"></div>
+      </div>
+      <p class="muted small" id="camera-hint" style="text-align:center">Look straight at the camera in good light.</p>
+      <div class="row end" style="margin-top:10px">
         <span class="muted small grow" id="camera-count"></span>
         <button class="btn primary" id="camera-shoot">Capture</button>
       </div>
@@ -804,7 +807,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.10"></script>
+<script src="/static/app.js?v=7.11"></script>
 </body>
 </html>
 
