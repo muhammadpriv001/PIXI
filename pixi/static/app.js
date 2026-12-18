@@ -963,10 +963,8 @@ async function loadState() {
   const active = st.active || S.personas.find(p => p.is_active) || S.personas[0];
   if (active) S.personaId = active.id;
 
-  $("#engine-pill").textContent = "opencode";
-  $("#engine-pill").classList.toggle("live", true);
-  $("#engine-pill").classList.toggle("off", false);
-  $("#voice-pill").textContent = st.voices?.length ? `${st.voices.length} voice filter${st.voices.length > 1 ? "s" : ""}` : "voice filter off";
+  const ep = $("#engine-pill"); if (ep) { ep.textContent = "opencode"; ep.classList.toggle("live", true); ep.classList.toggle("off", false); }
+  const vp = $("#voice-pill"); if (vp) { vp.textContent = st.voices?.length ? `${st.voices.length} voice filter${st.voices.length > 1 ? "s" : ""}` : "voice filter off"; }
   $("#unlock-voices").textContent = st.voices?.length
     ? "Enrolled: " + st.voices.map(v => v.name).join(", ")
     : "No voice packages found yet.";
