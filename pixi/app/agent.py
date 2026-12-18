@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, db, events, freefall, freefall_verify, google, grok, memory, tools, whatsapp
+from . import config, db, events, freefall, google, grok, memory, tools, whatsapp
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -1599,8 +1599,8 @@ def _looks_like_pc_control(text: str) -> bool:
 
 
 async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
-    """Run a task through Freefall live control, streaming steps into rec."""
-    provider = (config.FREEFALL_PROVIDER or "openrouter:google/gemini-3.1-flash-lite").strip()
+    """Run a task through upstream Freefall live control, streaming steps into rec."""
+    provider = (config.FREEFALL_PROVIDER or "openai-compatible:gpt-4.1").strip()
     rec["engine"] = "freefall"
     rec["model"] = provider
     _task_step(rec, f"{name} is taking control of the PC through Freefall...", "running")
@@ -1640,56 +1640,6 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
         "reply": reply,
         "model": provider,
         "error": "" if ok else (error or result or "Freefall failed.")[:500],
-        "result": result,
-        "steps": steps,
-    }
-
-
-async def _run_verified_freefall_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
-    """Run a task through Freefall + OpenCode see-then-act verification.
-
-    Every click/type is pre-approved by looking at a screenshot first, so
-    there are no missclicks or wrong app openings.
-    """
-    provider = (config.FREEFALL_PROVIDER or "openrouter:google/gemini-3.1-flash-lite").strip()
-    rec["engine"] = "freefall_verify"
-    rec["model"] = provider
-    _task_step(rec, f"{name} is taking control of the PC (see-then-act verified)...", "running")
-
-    async def on_update(ev: dict[str, Any]) -> None:
-        kind = str(ev.get("kind") or "")
-        text = str(ev.get("text") or "").strip()
-        if kind == "progress" and text:
-            _task_step(rec, f"{name}: {text}", "running")
-            await _emit_task(rec, "progress")
-        elif kind == "say" and text:
-            rec["message"] = f"{name}: {text[:240]}"
-            rec["updated_at"] = _task_now()
-            _save_task(rec)
-            await _emit_task(rec, "progress")
-
-    res = await freefall_verify.run_verified_task(
-        task,
-        task_id=str(rec.get("id") or ""),
-        on_update=on_update,
-    )
-    ok = bool(res.get("ok"))
-    result = str(res.get("result") or "").strip()
-    error = str(res.get("error") or "").strip()
-    steps = [str(s) for s in (res.get("steps") or []) if str(s).strip()]
-    if ok:
-        reply = result or "Done - I completed the task on the PC (verified)."
-        if steps:
-            shown = steps[-14:]
-            reply += "\n\nVerified actions:\n" + "\n".join(f"- {s}" for s in shown)
-    else:
-        detail = error or result or "unknown error"
-        reply = f"I couldn't finish the task on the PC with verified control: {detail[:500]}"
-    return {
-        "ok": ok,
-        "reply": reply,
-        "model": provider,
-        "error": "" if ok else (error or result or "Verified control failed.")[:500],
         "result": result,
         "steps": steps,
     }
@@ -1742,9 +1692,8 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     if not target:
         target = {"id": pid, "name": name}
     if _looks_like_pc_control(task) and freefall.available():
-        # See-then-act verified control: screenshot → OpenCode verify → act → verify.
-        # No click happens until the screen has been checked first.
-        await _run_verified_freefall_control(rec, task, name)
+        # Whole-PC GUI tasks go through the exact upstream Freefall runtime.
+        await _run_character_task_freefall(rec, task, name, requested_by)
         return
     sid = _opencode_session_id(pid)
     ctx = _maybe_context(task)
@@ -2082,7 +2031,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     error = ""
     try:
         if use_pc_control:
-            res = await _run_verified_freefall_control(rec, text, name)
+            res = await _run_freefall_control(rec, text, name)
             reply = res.get("reply") or ""
             model_used = res.get("model") or model_used
             error = res.get("error") or ""

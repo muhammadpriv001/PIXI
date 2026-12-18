@@ -22,7 +22,7 @@ from typing import Any
 
 from PIL import ImageGrab
 
-from . import agent, config, db, events, freefall, freefall_verify
+from . import agent, config, db, events, freefall
 from .config import DATA
 
 log = logging.getLogger("pixi.whatsapp")
@@ -210,7 +210,7 @@ async def poll_once() -> dict[str, Any]:
     result["message"] = user_msg
     log.info("whatsapp new user message in %s: %s", GROUP, user_msg[:120])
 
-    # Route through PIXI's agent (this routes PC tasks to verified control,
+    # Route through PIXI's agent (this routes PC tasks to upstream Freefall,
     # chat to normal reply, etc.)
     try:
         reply = await agent.respond(

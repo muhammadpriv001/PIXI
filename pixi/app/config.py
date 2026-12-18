@@ -129,10 +129,12 @@ VOICE_THRESHOLD = float(os.environ.get("PIXI_VOICE_THRESHOLD") or os.environ.get
 FACE_THRESHOLD = float(os.environ.get("PIXI_FACE_THRESHOLD") or os.environ.get("AURA_FACE_THRESHOLD") or "0.363")
 FACE_REQUIRED = (os.environ.get("PIXI_FACE_REQUIRED") or os.environ.get("AURA_FACE_REQUIRED") or "0") == "1"
 
-# Freefall whole-PC control runtime (vendored upstream v0.3.0 in freefall_runtime/).
+# Freefall whole-PC control runtime: exact upstream repository vendored in
+# freefall_runtime/.  The openai-compatible provider talks to PIXI's loopback
+# /v1/chat/completions bridge (GitHub Copilot GPT-4.1 with Groq fallback).
 FREEFALL_DIR = ROOT / "freefall_runtime"
 FREEFALL_PROVIDER = os.environ.get(
-    "FREEFALL_PROVIDER", "openrouter:google/gemini-3.1-flash-lite"
+    "FREEFALL_PROVIDER", "openai-compatible:gpt-4.1"
 ).strip()
 FREEFALL_MAX_TURNS = int(os.environ.get("FREEFALL_MAX_TURNS", "10") or "10")
 FREEFALL_TIMEOUT = int(os.environ.get("FREEFALL_TIMEOUT", "360") or "360")
