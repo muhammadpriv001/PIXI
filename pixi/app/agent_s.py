@@ -19,6 +19,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 import time
@@ -616,6 +617,14 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     task = (task or "").strip()
     if not task:
         return {"ok": False, "error": "No task text."}
+    # WhatsApp is handled exclusively through the connected WhatsApp bridge
+    # (send/schedule/contacts and PIXI-group listening), never desktop control
+    # or a browser WhatsApp Web tab.  Refuse any such task as a last resort.
+    if re.search(r"\b(whatsapp|wa)\b", task.lower()):
+        return {
+            "ok": False,
+            "error": "WhatsApp is handled through the connected WhatsApp bridge, not desktop control.",
+        }
     if STATE.get("active"):
         return {"ok": False, "busy": True, "error": "Agent S3 is already controlling the computer."}
     py = runtime_python()

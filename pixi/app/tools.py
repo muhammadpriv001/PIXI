@@ -371,7 +371,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pc_control",
-            "description": "Control the whole Windows PC through Freefall: see the real screen, move/click the mouse, type, press keys, open apps and operate windows. Shows PIXI's breathing teal control border and Drop cursor while active. Do NOT use this to send WhatsApp messages — use whatsapp_send / whatsapp_schedule instead.",
+            "description": "Control the whole Windows PC through Agent S3 desktop control: see the real screen, move/click the mouse, type, press keys, open apps and operate windows. Shows PIXI's breathing teal control border and cursor highlight while active. Do NOT use this to send WhatsApp messages — use whatsapp_send / whatsapp_schedule instead.",
             "parameters": {
                 "type": "object",
                 "properties": {"task": {"type": "string", "description": "Complete natural-language instruction for what to do on the PC."}},

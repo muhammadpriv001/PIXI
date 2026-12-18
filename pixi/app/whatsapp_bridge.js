@@ -5,7 +5,9 @@ const fs = require('fs');
 const path = require('path');
 
 const WS_URL = process.env.WS_URL || 'ws://127.0.0.1:8766/?role=bridge';
-const GROUP_NAME = process.env.WHATSAPP_GROUP || 'PIXI';
+const GROUP_NAME = (process.env.WHATSAPP_GROUP || 'PIXI').trim() || 'PIXI';
+const GROUP_KEY = String(GROUP_NAME).replace(/\s+/g, ' ').trim().toLowerCase();
+const groupKey = (name) => String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();
 const LOCK_PATH = path.join(__dirname, '..', 'data', 'whatsapp_bridge.lock');
 
 // Single-instance guard: PIXI starts this bridge automatically, so avoid a
@@ -112,9 +114,19 @@ async function sendWhatsAppMessage(to, text, requestId) {
       }
       target = numberId._serialized;
     }
-    const sent = await client.sendMessage(target, text);
+    const sentKey = String(text).trim();
+    // Record BEFORE sending so the message event (which may fire before the
+    // sendMessage promise resolves) is always recognized as PIXI's own reply
+    // and never treated as a new user input.
+    sentTexts.set(sentKey, Date.now());
+    let sent;
+    try {
+      sent = await client.sendMessage(target, text);
+    } catch (e) {
+      sentTexts.delete(sentKey);
+      throw e;
+    }
     console.log('[bridge] Sent via WhatsApp to', target);
-    sentTexts.set(String(text).trim(), Date.now());
     reply(true, { message_id: sent && sent.id ? sent.id._serialized : '', target });
   } catch (e) {
     console.error('[bridge] Failed to send WhatsApp message:', e.message);
@@ -272,8 +284,8 @@ function initClient() {
     const isGroup = chat.isGroup;
     const groupName = isGroup ? chat.name : null;
 
-    if (!isGroup || groupName !== GROUP_NAME) {
-      // Ignore messages not from the PIXI group
+    if (!isGroup || groupKey(groupName) !== GROUP_KEY) {
+      // Ignore messages not from the PIXI group (trimmed, case-insensitive).
       return;
     }
 
@@ -284,17 +296,17 @@ function initClient() {
     // those while ignoring the replies PIXI itself just sent.
     if (msg.fromMe) {
       const sentAt = sentTexts.get(text);
-      if (sentAt && Date.now() - sentAt < 15000) {
+      if (sentAt && Date.now() - sentAt < 60000) {
         return; // this is PIXI's own reply, never an input
       }
     }
 
     // Drop old bookkeeping entries.
     for (const [body, ts] of sentTexts) {
-      if (Date.now() - ts > 60000) sentTexts.delete(body);
+      if (Date.now() - ts > 120000) sentTexts.delete(body);
     }
 
-    console.log(`[bridge] WhatsApp message from ${msg.author}: ${text}`);
+    console.log(`[bridge] WhatsApp message from ${msg.author || msg.from}: ${text}`);
 
     // Send to PIXI via WebSocket. Reply goes back to the group itself.
     if (ws && ws.readyState === WebSocket.OPEN) {

@@ -557,7 +557,11 @@ Rules:
 - Never invent a target or a message. If unsure, use action "none".
 - Requests like "message Ali hello", "text Mom I reached home", "send a WhatsApp to the family group that dinner is at 8" are WhatsApp sends even without the word WhatsApp.
 - If the user says "message Ali hi on WhatsApp" -> target "Ali", message "hi".
-- If the user says "send Ali a WhatsApp saying I'll be late" -> target "Ali", message "I'll be late"."""
+- If the user says "send Ali a WhatsApp saying I'll be late" -> target "Ali", message "I'll be late".
+- If the user says "tell Ali on WhatsApp that I will be late" -> action "send", target "Ali", message "I will be late".
+- If the user says "whatsapp Ali that I reached home" -> action "send", target "Ali", message "I reached home".
+- If the user says "open WhatsApp and send message to Ali hi" -> still action "send", target "Ali", message "hi" (never a browser/desktop action).
+- If the user says "schedule a WhatsApp message to Ali tomorrow at 9am saying good morning" -> action "schedule", target "Ali", message "good morning", when is tomorrow 09:00."""
 
 
 def _extract_json(text: str) -> dict[str, Any] | None:
@@ -630,50 +634,170 @@ def _fallback_time(when_text: str, now: datetime) -> float:
     return 0.0
 
 
+_WHATSAPP_HELP = (
+    "WhatsApp messages go through the connected WhatsApp bridge (never a browser tab). "
+    'Tell me who to message and what to say — for example: '
+    '"send a WhatsApp message to Ali saying I will be late", '
+    '"tell Ali on WhatsApp that I will be late", or '
+    '"schedule a WhatsApp message to Ali tomorrow at 9am saying good morning".'
+)
+
+_TIME_TOKEN = (
+    r"(?:in\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|sec|minutes?|mins?|min|hours?|hrs?|hr)\b"
+    r"|(?:tomorrow|today|tonight)\b"
+    r"|(?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
+    r"|(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b"
+    r"|at\s+\d{1,2}:\d{2}\b)"
+)
+_TIME_PHRASE = rf"{_TIME_TOKEN}(?:\s+{_TIME_TOKEN})*"
+
+
 def _parse_intent_fallback(text: str) -> dict[str, Any] | None:
     raw = str(text or "").strip()
     low = raw.lower()
     if not _prefilter(raw):
         return None
-    if re.search(r"\b(list|show|what|which|find|search|lookup|look up|saved)\b", low) and "contact" in low:
+    list_verb = bool(
+        re.search(r"\b(list|show|find|search|lookup|look up|saved|have)\b", low)
+        or re.match(r"^(?:what|which)\b", low)
+    )
+    if re.search(r"\bcontacts?\b", low) and list_verb:
         return {"is_whatsapp": True, "action": "list_contacts", "target": "", "message": "", "when": "", "delay_seconds": None}
-    if re.search(r"\b(list|show|what|which|find|search|lookup|look up|saved)\b", low) and re.search(r"\bgroup|groups\b", low):
+    if re.search(r"\bgroups?\b", low) and list_verb:
         return {"is_whatsapp": True, "action": "list_groups", "target": "", "message": "", "when": "", "delay_seconds": None}
     if re.search(r"\b(scheduled|pending)\b", low) and re.search(r"\b(message|messages|whatsapp)\b", low):
         return {"is_whatsapp": True, "action": "list_scheduled", "target": "", "message": "", "when": "", "delay_seconds": None}
 
     sched = bool(re.search(r"\b(schedule|scheduled|delayed|deliver later)\b", low))
-    verb = r"(?:send|text|message|msg|whatsapp|schedule)"
-    pats = [
-        r"^(?:please\s+|pls\s+)?(?:schedule\s+)?(?:a\s+)?(?:send|text|message|msg|whatsapp)\s+(?:a\s+)?(.+?)\s+(?:a\s+)?whatsapp\s+(?:message\s+)?(?:saying|that says|with text|\:)\s*(.+)$",
-        r"^(?:please\s+|pls\s+)?(?:schedule\s+)?(?:a\s+)?(?:send|text|message|msg|whatsapp)\s+(?:a\s+)?(?:whatsapp\s+)?(?:message\s+)?(?:to\s+)?(.+?)\s+(?:saying|that says|with text|telling (?:him|her|them)|\:)\s*(.+)$",
-        r"^(?:please\s+|pls\s+)?(?:schedule\s+)?(?:a\s+)?(?:send|text|message|msg|whatsapp)\s+(?:a\s+)?(?:whatsapp\s+)?(?:message\s+)?(?:to\s+)?([A-Za-z0-9+][A-Za-z0-9+ ._-]{0,40}?)\s+([^\s].{0,500})$",
-        r"^schedule\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to\s+(.+?)\s+(?:saying|that says|with text|\:)\s*(.+)$",
+
+    # Normalize the phrasing before matching:
+    #  - drop leading filler / wake words
+    #  - "open WhatsApp and send ..." is still a bridge send, not a browser open
+    #  - remove "on/via/through WhatsApp" qualifiers
+    #  - collapse "a WhatsApp message" / "a WhatsApp" into message wording
+    work = raw
+    work = re.sub(
+        r"^(?:please\s+|pls\s+)?(?:hey\s+pixi[,\s]+|pixi[,\s]+)?"
+        r"(?:can you\s+|could you\s+|would you\s+|will you\s+)?",
+        "", work, flags=re.I,
+    ).strip()
+    work = re.sub(
+        r"^(?:open|launch|start|go\s+to|switch\s+to)\s+(?:the\s+)?whatsapp(?:\s+web)?"
+        r"(?:\s+(?:and|then))?\s*",
+        "", work, flags=re.I,
+    ).strip()
+    work = re.sub(r"\s+(?:on|via|through|using|over)\s+whatsapp(?:\s+web)?\b", "", work, flags=re.I).strip()
+    work = re.sub(r"\bwhatsapp\s+message\b", "message", work, flags=re.I)
+    work = re.sub(r"\b(?:a|an)\s+whatsapp\b", "a message", work, flags=re.I).strip()
+    if not work:
+        return {"is_whatsapp": True, "action": "help", "target": "", "message": "", "when": "", "delay_seconds": None}
+
+    verbs = r"(?:send|text|message|msg|dm|whatsapp|tell|say|ask|schedule)"
+    delim = r"(?:saying|that\s+says|with(?:\s+the)?\s+text|telling\s+(?:him|her|them)|that|:)"
+    delimited_pats = [
+        # send [a] [message] to TARGET <delimiter> MESSAGE
+        rf"^(?:send|text|message|msg|dm|whatsapp|tell|say|ask)\s+(?:a\s+)?(?:message\s+|msg\s+)?to\s+(?P<target>.+?)\s+{delim}\s*(?P<message>.+)$",
+        # schedule [a] [message] [to] TARGET <delimiter> MESSAGE
+        rf"^schedule\s+(?:a\s+)?(?:message\s+|msg\s+)?(?:to\s+)?(?P<target>.+?)\s+{delim}\s*(?P<message>.+)$",
+        # VERB TARGET [a] [message] <delimiter> MESSAGE
+        rf"^{verbs}\s+(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?:a\s+)?(?:message\s+)?{delim}\s*(?P<message>.+)$",
     ]
-    for p in pats:
-        m = re.match(p, raw, re.I)
+    no_message_pats = [
+        rf"^{verbs}\s+(?:a\s+)?(?:message\s+|msg\s+)?to\s+(?P<target>.+?)\s*$",
+        rf"^{verbs}\s+(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?:a\s+)?message\s*$",
+    ]
+    generic_pats = [
+        rf"^{verbs}\s+(?:a\s+)?(?:message\s+|msg\s+)to\s+(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?P<message>[^\s].{{0,500}})$",
+        rf"^{verbs}\s+(?:a\s+)?(?:message\s+|msg\s+)(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?P<message>[^\s].{{0,500}})$",
+        rf"^{verbs}\s+(?:to\s+)?(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?P<message>[^\s].{{0,500}})$",
+    ]
+
+    target = ""
+    message = ""
+    matched = False
+    for p in delimited_pats:
+        m = re.match(p, work, re.I)
         if m:
-            target = re.sub(r"\s+on\s+whatsapp\s*$", "", m.group(1).strip(), flags=re.I)
-            message = m.group(2).strip()
-            if target.lower() in ("me", "a message", "message"):
-                continue
-            when_ts = 0.0
-            delay = None
-            if sched:
-                tm = re.search(r"\s+(in\s+\d+(?:\.\d+)?\s*(?:sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours))\s*$", message, re.I)
-                if not tm:
-                    tm = re.search(r"\s+((?:at|on|tomorrow|today)\b.+)$", message, re.I)
-                if tm:
-                    when_text = tm.group(1).strip()
-                    message = message[:tm.start()].strip()
-                    dm = re.search(r"in\s+(\d+(?:\.\d+)?)\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours)", when_text, re.I)
-                    if dm:
-                        mult = 1 if dm.group(2).startswith("sec") else (60 if dm.group(2).startswith("min") else 3600)
-                        delay = float(dm.group(1)) * mult
-                    else:
-                        when_ts = _fallback_time(when_text, datetime.now().astimezone())
-            return {"is_whatsapp": True, "action": "schedule" if sched else "send", "target": target, "message": message, "when": "", "when_text": "", "delay_seconds": delay, "_when_ts": when_ts}
-    return None
+            target = m.group("target").strip()
+            message = m.group("message").strip()
+            matched = True
+            break
+    if not matched:
+        # "send good morning to Ali" (message before target)
+        m = re.match(
+            r"^(?:send|text|message|msg|dm|whatsapp)\s+(?P<message>.+?)\s+to\s+"
+            r"(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{0,40}?)\s*$",
+            work, re.I,
+        )
+        if m and m.group("message").strip().lower() not in ("a message", "message", "msg"):
+            target = m.group("target").strip()
+            message = m.group("message").strip()
+            matched = True
+    if not matched:
+        for p in generic_pats:
+            m = re.match(p, work, re.I)
+            if (
+                m
+                and m.group("target").strip().lower() not in (
+                    "a", "an", "to", "for", "message", "messages", "msg", "whatsapp",
+                )
+                and m.group("message").strip().lower() not in ("a message", "message", "msg")
+            ):
+                target = m.group("target").strip()
+                message = m.group("message").strip()
+                matched = True
+                break
+    if not matched:
+        for p in no_message_pats:
+            m = re.match(p, work, re.I)
+            if m:
+                target = m.group("target").strip()
+                message = ""
+                matched = True
+                break
+    if not matched:
+        return None
+
+    target = re.sub(r"^(?:to|for)\s+", "", target, flags=re.I).strip().strip(" ,.-:")
+    message = _clean_text(message.strip().strip(" ,"))
+    message = re.sub(r"^(?:that|:)\s+", "", message, flags=re.I).strip()
+    if target.lower() in ("me", "a message", "message", "msg"):
+        return None
+
+    when_ts = 0.0
+    delay = None
+    when_text = ""
+    if sched:
+        tm = re.search(rf"\b({_TIME_PHRASE})\b", target, re.I)
+        if tm:
+            when_text = tm.group(1).strip()
+            target = (target[:tm.start()] + " " + target[tm.end():]).strip(" ,.-:")
+        if not when_text and message:
+            tm = re.search(rf"\b({_TIME_PHRASE})\b", message, re.I)
+            if tm:
+                when_text = tm.group(1).strip()
+                message = (message[:tm.start()] + " " + message[tm.end():]).strip(" ,.-")
+        if when_text:
+            dm = re.search(
+                r"\bin\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|sec|minutes?|mins?|min|hours?|hrs?|hr)\b",
+                when_text, re.I,
+            )
+            if dm:
+                mult = 1 if dm.group(2).startswith("sec") else (60 if dm.group(2).startswith("min") else 3600)
+                delay = float(dm.group(1)) * mult
+            else:
+                when_ts = _fallback_time(when_text, datetime.now().astimezone())
+
+    return {
+        "is_whatsapp": True,
+        "action": "schedule" if sched else "send",
+        "target": target,
+        "message": message,
+        "when": "",
+        "when_text": when_text,
+        "delay_seconds": delay,
+        "_when_ts": when_ts,
+    }
 
 
 def _resolve_when(intent: dict[str, Any]) -> float:
@@ -815,6 +939,8 @@ async def _handle_intent_dict(intent: dict[str, Any], text: str, context_key: st
     if not intent.get("is_whatsapp"):
         return None
     action = str(intent.get("action") or "none").lower().strip()
+    if action == "help":
+        return {"ok": False, "reply": _WHATSAPP_HELP}
     if action in ("none", ""):
         return None
     query = str(intent.get("target") or "").strip()
@@ -879,11 +1005,20 @@ async def handle_intent(text: str, context_key: str = "") -> dict[str, Any] | No
     if not _prefilter(text):
         return None
     intent = await _parse_intent_llm(text)
-    if intent is None:
-        intent = _parse_intent_fallback(text)
-    if not intent:
-        return None
-    return await _handle_intent_dict(intent, text, key)
+    llm_ok = bool(
+        intent and intent.get("is_whatsapp")
+        and str(intent.get("action") or "none").lower().strip() not in ("", "none")
+    )
+    if not llm_ok:
+        fb = _parse_intent_fallback(text)
+        if fb is not None:
+            intent = fb
+    if not intent or not intent.get("is_whatsapp") or str(intent.get("action") or "none").lower().strip() in ("", "none"):
+        # Never let a WhatsApp request fall through to PC control / opencode /
+        # a browser tab: answer with bridge guidance instead.
+        return {"ok": False, "reply": _WHATSAPP_HELP}
+    handled = await _handle_intent_dict(intent, text, key)
+    return handled if handled is not None else {"ok": False, "reply": _WHATSAPP_HELP}
 
 
 async def maybe_handle(text: str, context_key: str = "") -> dict[str, Any] | None:

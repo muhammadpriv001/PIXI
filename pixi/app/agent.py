@@ -1589,13 +1589,11 @@ def _looks_like_pc_control(text: str) -> bool:
             return False
     except Exception:
         pass
-    # WhatsApp messages/scheduling/contacts go through the direct bridge tool,
-    # never through screen control. If an intent reaches this point (e.g. the
-    # parser was unavailable), keep it out of Agent S3 so it cannot click
-    # around in WhatsApp.
-    if re.search(r"\b(whatsapp|wa)\b", low) and re.search(
-        r"\b(send|text|message|msg|schedule|scheduled|contact|contacts|group|groups)\b", low
-    ):
+    # Any WhatsApp mention is handled through the direct bridge (send/schedule/
+    # contacts/PIXI group), never through Agent S3 desktop control or a browser
+    # WhatsApp Web tab.  This also catches incomplete phrasings that the intent
+    # parser could not fully structure.
+    if re.search(r"\b(whatsapp|wa)\b", low):
         return False
     # Coding / file / terminal jobs stay with opencode.
     if re.search(r"\b(code|coding|script|repository|repo|refactor|bug|compile|unit test|git|powershell|terminal|file content|read file|write file)\b", low):
@@ -1698,6 +1696,19 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     target = persona(pid)
     if not target:
         target = {"id": pid, "name": name}
+    # WhatsApp requests are handled directly through the bridge (never GUI or
+    # the opencode agent).  Perform this before any desktop-control routing.
+    try:
+        wa_probe = await whatsapp.maybe_handle(task)
+    except Exception:
+        log.warning("whatsapp intent handling failed", exc_info=True)
+        wa_probe = (
+            {"ok": False, "reply": "I hit an error handling the WhatsApp request. Please try again."}
+            if whatsapp._prefilter(task) else None
+        )
+    if wa_probe is not None:
+        await _run_character_task_whatsapp(rec, task, name, requested_by, wa_probe)
+        return
     # Spotify commands are handled directly through the Web API (never GUI).
     try:
         sp_probe = await spotify.maybe_handle(task)
@@ -1886,6 +1897,56 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
                 log.warning("failed to store character task reply", exc_info=True)
         db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
                                              "status": rec.get("status"), "ok": ok, "engine": "agent_s3"})
+        await _emit_task(rec, "done")
+        q = _CHAR_QUEUES.get(pid)
+        if q and not q.empty():
+            nxt = q.get_nowait()
+            _CHAR_BUSY[pid] = True
+            asyncio.create_task(_run_character_task(nxt))
+        else:
+            _CHAR_BUSY[pid] = False
+
+
+async def _run_character_task_whatsapp(rec: dict[str, Any], task: str, name: str,
+                                       requested_by: str, result: dict[str, Any]) -> None:
+    """Character task completed directly through the WhatsApp bridge (no GUI)."""
+    pid = str(rec.get("target_id") or "pixi")
+    rec["status"] = "running"
+    rec["started_at"] = _task_now()
+    rec["engine"] = "whatsapp_bridge"
+    rec["model"] = "whatsapp-bridge"
+    ok = bool(result.get("ok", True))
+    try:
+        await _emit_task(rec, "started")
+        _task_step(rec, "Handling that directly through the WhatsApp bridge...", "running")
+        reply = str(result.get("reply") or "").strip() or "Okay."
+        rec["reply"] = reply
+        rec["error"] = "" if ok else str(result.get("error") or "")[:400]
+        rec["status"] = "done" if ok else "failed"
+    except asyncio.CancelledError:
+        rec["status"] = "failed"
+        rec["reply"] = rec.get("reply") or f"{name} stopped before finishing the task."
+        rec["error"] = "cancelled"
+        raise
+    except Exception as exc:
+        rec["status"] = "failed"
+        rec["error"] = str(exc)[:400]
+        rec["reply"] = f"{name} hit an error while using WhatsApp: {str(exc)[:400]}"
+        ok = False
+    finally:
+        rec["finished_at"] = _task_now()
+        final_msg = "Task complete." if ok else "Task failed. Reporting what happened."
+        _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
+        _save_task(rec)
+        reply = str(rec.get("reply") or "").strip()
+        if reply:
+            try:
+                await _add("assistant", reply, pid)
+            except Exception:
+                log.warning("failed to store character task reply", exc_info=True)
+        db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
+                                             "status": rec.get("status"), "ok": ok,
+                                             "engine": "whatsapp_bridge"})
         await _emit_task(rec, "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
@@ -2162,7 +2223,20 @@ async def respond(text: str, persona_id: str | None = None,
         wa_result = await whatsapp.maybe_handle(text, context_key=context_key)
     except Exception:
         log.warning("whatsapp intent handling failed", exc_info=True)
-        wa_result = None
+        wa_result = (
+            {"ok": False, "reply": "I hit an error handling the WhatsApp request. Please try again."}
+            if whatsapp._prefilter(text) else None
+        )
+    # Safety net: any WhatsApp request must never fall through to PC control /
+    # browser WhatsApp Web.  If it could not be parsed, answer via the bridge
+    # flow with guidance instead.
+    if wa_result is None and whatsapp._prefilter(text):
+        wa_result = {
+            "ok": False,
+            "reply": "WhatsApp messages go through the connected WhatsApp bridge. "
+                     "Tell me who to message and what to say (for example: "
+                     "\"send a WhatsApp message to Ali saying I will be late\").",
+        }
     if wa_result is not None:
         wa_reply = str(wa_result.get("reply") or "").strip() or "Okay."
         await _add("assistant", wa_reply, persona_id)
