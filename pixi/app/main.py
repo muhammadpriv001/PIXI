@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -331,10 +331,6 @@ async def _shutdown() -> None:
     except Exception:
         pass
     try:
-        await freefall_verify.stop_all()
-    except Exception:
-        pass
-    try:
         await whatsapp.stop_scheduler()
     except Exception:
         pass
@@ -375,7 +371,7 @@ async def control_start(body: ControlIn, token: str = Header("", alias="X-Pixi-T
     if freefall.is_active():
         raise HTTPException(409, "Freefall is already controlling the PC.")
     if not freefall.available():
-        raise HTTPException(503, "Freefall runtime or OpenRouter key is unavailable.")
+        raise HTTPException(503, "Freefall runtime or model provider is unavailable.")
     asyncio.create_task(freefall.run_task(task, max_turns=body.max_turns))
     await asyncio.sleep(0)
     return {"ok": True, **freefall.get_state()}
@@ -385,36 +381,18 @@ async def control_start(body: ControlIn, token: str = Header("", alias="X-Pixi-T
 async def control_stop(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
     await freefall.stop()
-    await freefall_verify.stop()
-    return {"ok": True, **freefall.get_state(), **freefall_verify.get_state()}
+    return {"ok": True, **freefall.get_state()}
 
 
-@app.get("/api/control/verified/state")
-def control_verified_state() -> dict[str, Any]:
-    """State of the verified see-then-act control layer."""
-    return {"ok": True, **freefall_verify.get_state(), "available": freefall.available()}
-
-
-@app.post("/api/control/verified/start")
-async def control_verified_start(body: ControlIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
-    gated(token)
-    task = (body.task or "").strip()
-    if not task:
-        raise HTTPException(400, "No task text.")
-    if freefall.is_active() or freefall_verify.is_active():
-        raise HTTPException(409, "Freefall is already controlling the PC.")
-    if not freefall.available():
-        raise HTTPException(503, "Freefall runtime or OpenRouter key is unavailable.")
-    asyncio.create_task(freefall_verify.run_verified_task(task, task_id="verified"))
-    await asyncio.sleep(0)
-    return {"ok": True, **freefall_verify.get_state()}
-
-
-@app.post("/api/control/verified/stop")
-async def control_verified_stop(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
-    gated(token)
-    await freefall_verify.stop()
-    return {"ok": True, **freefall_verify.get_state()}
+# Loopback OpenAI-compatible endpoint used by upstream Freefall's
+# `openai-compatible:<model>` provider.  Kept outside the app-lock gate because
+# it only talks to the model API for the local Freefall subprocess.
+@app.post("/v1/chat/completions")
+async def freefall_chat_completions(request: Request):
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Loopback only.")
+    return await freefall_provider.chat_completions(request)
 
 
 @app.get("/api/whatsapp/status")

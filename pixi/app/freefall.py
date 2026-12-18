@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
-from . import config, db
+from . import config, db, freefall_provider
 from .overlay import Overlay  # noqa: F401  (ensures overlay module is importable)
 
 log = logging.getLogger("pixi.freefall")
@@ -100,12 +100,17 @@ def whatsapp_number() -> str:
 
 
 def available() -> bool:
-    """True when the vendored Freefall runtime and an OpenRouter key exist."""
+    """True when the exact upstream Freefall runtime and its provider exist."""
     if not runtime_exe().exists():
         return False
     provider = (config.FREEFALL_PROVIDER or "").strip()
     if provider.startswith("openrouter:") and not openrouter_key():
         return False
+    if provider.startswith("openai-compatible:"):
+        host = (os.environ.get("FREEFALL_OPENAI_COMPATIBLE_BASE_URL") or "").strip()
+        if not host or host.startswith((f"http://127.0.0.1:{config.PORT}", f"http://localhost:{config.PORT}")):
+            if not freefall_provider.available():
+                return False
     return True
 
 
@@ -348,13 +353,26 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     if STATE.get("active"):
         return {"ok": False, "busy": True, "error": "Freefall is already controlling the computer."}
 
-    provider = (provider or config.FREEFALL_PROVIDER or "openrouter:google/gemini-3.1-flash-lite").strip()
+    provider = (provider or config.FREEFALL_PROVIDER or "openai-compatible:gpt-4.1").strip()
     env = os.environ.copy()
     if provider.startswith("openrouter:"):
         key = openrouter_key()
         if not key:
             return {"ok": False, "error": "No OpenRouter API key available for Freefall."}
         env["OPENROUTER_API_KEY"] = key
+    elif provider.startswith("openai-compatible:"):
+        # Upstream Freefall's standard openai-compatible provider talks to
+        # PIXI's loopback bridge, which attaches the Copilot/Groq credentials.
+        env.setdefault("OPENAI_COMPATIBLE_API_KEY", "pixi-local")
+        env.setdefault(
+            "FREEFALL_OPENAI_COMPATIBLE_BASE_URL",
+            f"http://127.0.0.1:{config.PORT}/v1",
+        )
+    # Keep upstream's persistent task list/notes isolated to PIXI so unrelated
+    # old Freefall runs never leak into the planner context.
+    ff_data = config.DATA / "freefall_data"
+    ff_data.mkdir(parents=True, exist_ok=True)
+    env.setdefault("FREEFALL_DATA_DIR", str(ff_data))
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
 
     # Pointer borrowing: record where the user's hand is now.
@@ -382,6 +400,9 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         "active": True, "status": "running", "task": task, "message": "Starting Freefall live control...",
         "steps": [], "result": "", "error": "", "task_id": task_id, "provider": provider,
         "pid": 0, "started_at": started, "finished_at": 0.0, "updated_at": started,
+        # Upstream captures continuously; hide the PIXI overlay so its border
+        # and cursor sprites never appear in Freefall's screen frames.
+        "capture": True,
     })
     await _broadcast("started")
     await _emit_update(on_update, {"kind": "status", "text": "Freefall live control started.", "state": get_state()})
@@ -442,6 +463,11 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
                         result_text = body
                         STATE["result"] = body
                         STATE["message"] = body
+                        # A transient provider error that upstream recovered
+                        # from must not fail an otherwise successful run.
+                        if body.lower().startswith("done"):
+                            error_text = ""
+                            STATE["error"] = ""
                     elif kind == "error":
                         error_text = body
                         STATE["error"] = body
@@ -508,7 +534,7 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         "active": False, "status": status,
         "message": result_text if ok else (error_text or "Freefall failed."),
         "result": result_text, "error": "" if ok else error_text[:1000],
-        "finished_at": now, "updated_at": now,
+        "finished_at": now, "updated_at": now, "capture": False,
     })
     await _broadcast(status)
     out = get_state()
@@ -549,6 +575,7 @@ async def stop() -> dict[str, Any]:
     if proc is not None:
         await _kill_proc(proc)
     STATE["active"] = False
+    STATE["capture"] = False
     STATE["finished_at"] = time.time()
     STATE["updated_at"] = time.time()
     await _broadcast("stopped")
