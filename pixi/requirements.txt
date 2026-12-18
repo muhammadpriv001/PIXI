@@ -9,3 +9,4 @@ python-multipart>=0.0.9
 pillow>=10.0
 vaderSentiment>=3.3.2
 edge-tts>=6.1
+winsdk>=1.0.0b10; sys_platform == "win32"

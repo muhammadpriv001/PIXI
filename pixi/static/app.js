@@ -2187,6 +2187,7 @@ async function enterApp(message = "") {
   connectWs();
   connectWsWhatsApp();
   startClock();
+  startMediaPolling();
   clearInterval(S.taskTimer);
   S.taskTimer = setInterval(() => {
     if ((S.tasks || []).some(t => t.status === "queued" || t.status === "running")) renderTaskPanel();
@@ -5241,7 +5242,11 @@ $("#google-disconnect").onclick = async () => {
   catch (e) { toast(e.message, "bad"); }
 };
 const _openSettingsOrig = openSettings;
-openSettings = async function() { await _openSettingsOrig(); await refreshGoogleStatus().catch(()=>{}); };
+openSettings = async function() {
+  await _openSettingsOrig();
+  await refreshGoogleStatus().catch(() => {});
+  await refreshSpotifyStatus().catch(() => {});
+};
 const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
 
   $("#voice-import").onclick = importPackages;
@@ -5299,6 +5304,7 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
     await openCamera("enroll", name);
   };
   bindIdentityModal();
+  bindMedia();
 
   /* personae */
   $("#persona-modal").addEventListener("click", (e) => { if (e.target.id === "persona-modal") $("#persona-modal").classList.add("hidden"); });
@@ -5440,6 +5446,425 @@ function initOrb() {
     ctx.beginPath(); ctx.arc(cx, cy, coreR, 0, Math.PI*2); ctx.fill();
   }
   _orbRAF = requestAnimationFrame(frame);
+}
+
+/* ------------------------------------------------------------------ */
+/* media player window (SMTC + Spotify)                                */
+/* ------------------------------------------------------------------ */
+const MEDIA_ICONS = {
+  play: '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg>',
+  prev: '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M6 6h2.5v12H6zM9.5 12 18 18V6z"/></svg>',
+  next: '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M15.5 6H18v12h-2.5zM6 18l8.5-6L6 6z"/></svg>',
+};
+const MEDIA_NOTE_SVG = '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>';
+
+const MEDIA = {
+  now: null,
+  spotify: null,
+  playlists: [],
+  playlistsLoaded: false,
+  playlistsLoading: false,
+  playlistsError: "",
+  openPlaylist: null,
+  timer: null,
+  tickTimer: null,
+  controlScope: "spotify",
+  lastBodyKey: "",
+  prog: null,
+};
+
+function mediaFmtTime(sec) {
+  sec = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+function mediaArtImg(url) {
+  return url ? `<img src="${escapeHtml(url)}" alt="" loading="lazy" />` : MEDIA_NOTE_SVG;
+}
+
+function renderOtherMedia(s) {
+  const info = [s.artist, s.album].filter(Boolean).join(" · ");
+  const time = s.duration ? `${mediaFmtTime(s.position || 0)} / ${mediaFmtTime(s.duration)}` : "";
+  return `<div class="media-other">
+    <div class="media-other-art">${mediaArtImg(s.thumbnail)}</div>
+    <div class="media-other-info">
+      <span class="media-app">${escapeHtml(s.app_label || "Media")}${s.status === "paused" ? " · paused" : ""}</span>
+      <b>${escapeHtml(s.title || "Unknown media")}</b>
+      ${info ? `<span>${escapeHtml(info)}</span>` : ""}
+      ${time ? `<span class="media-time">${escapeHtml(time)}</span>` : ""}
+    </div>
+  </div>`;
+}
+
+function renderPlaylistList(sp) {
+  if (!sp.connected) {
+    const title = sp.configured ? "Spotify is almost ready" : "Spotify isn't connected";
+    const msg = sp.configured
+      ? "Open Settings and press Connect Spotify to link your account and load your playlists."
+      : "Add your Spotify developer credentials in Settings, then connect your account to see every playlist here.";
+    return `<div class="media-state">
+      <b>${title}</b>
+      <p>${msg}</p>
+      <p>Anything else playing on this PC still appears here automatically.</p>
+      <button class="btn tiny primary" type="button" data-media-act="open-settings">Open Settings</button>
+    </div>`;
+  }
+  if (MEDIA.playlistsLoading && !MEDIA.playlists.length) {
+    return `<div class="media-skeleton"></div><div class="media-skeleton"></div><div class="media-skeleton"></div>`;
+  }
+  if (MEDIA.playlistsError && !MEDIA.playlists.length) {
+    return `<div class="media-state err">
+      <b>Couldn't load playlists</b>
+      <p>${escapeHtml(MEDIA.playlistsError)}</p>
+      <button class="btn tiny" type="button" data-media-act="reload-playlists">Retry</button>
+    </div>`;
+  }
+  if (!MEDIA.playlists.length) {
+    return `<div class="media-state">
+      <b>No playlists yet</b>
+      <p>Create a playlist in Spotify, then refresh the list.</p>
+      <button class="btn tiny" type="button" data-media-act="reload-playlists">Refresh</button>
+    </div>`;
+  }
+  return MEDIA.playlists.map(p => {
+    const count = p.tracks ? `${p.tracks} track${p.tracks === 1 ? "" : "s"}` : "Playlist";
+    const uri = p.uri || (p.id ? `spotify:playlist:${p.id}` : "");
+    return `<div class="media-row" role="button" tabindex="0" data-media-act="open-playlist" data-id="${escapeHtml(p.id)}" data-name="${escapeHtml(p.name)}" title="Open ${escapeHtml(p.name)}">
+      <span class="media-art">${mediaArtImg(p.image)}</span>
+      <span class="media-row-text"><b>${escapeHtml(p.name)}</b><span>${escapeHtml(count)}${p.owner ? " · " + escapeHtml(p.owner) : ""}</span></span>
+      <button class="media-row-play" type="button" title="Play playlist" data-media-act="play-playlist" data-uri="${escapeHtml(uri)}">${MEDIA_ICONS.play}</button>
+    </div>`;
+  }).join("");
+}
+
+function renderPlaylistTracks() {
+  const pl = MEDIA.openPlaylist;
+  if (!pl) return "";
+  if (pl.loading) {
+    return `<div class="media-skeleton"></div><div class="media-skeleton"></div><div class="media-skeleton"></div>`;
+  }
+  if (pl.error) {
+    return `<div class="media-state err">
+      <b>Couldn't open playlist</b>
+      <p>${escapeHtml(pl.error)}</p>
+      <button class="btn tiny" type="button" data-media-act="back-playlists">Back to playlists</button>
+    </div>`;
+  }
+  if (!pl.tracks || !pl.tracks.length) {
+    return `<div class="media-state">
+      <b>No playable tracks</b>
+      <p>This playlist has no streamable tracks for this account.</p>
+      <button class="btn tiny" type="button" data-media-act="back-playlists">Back to playlists</button>
+    </div>`;
+  }
+  const context = `spotify:playlist:${pl.id}`;
+  return pl.tracks.map(t => `<div class="media-row" role="button" tabindex="0" data-media-act="play-track" data-uri="${escapeHtml(t.uri)}" data-context="${escapeHtml(context)}" title="Play ${escapeHtml(t.name)}">
+    <span class="media-art">${mediaArtImg(t.image || pl.image)}</span>
+    <span class="media-row-text"><b>${escapeHtml(t.name)}</b><span>${escapeHtml(t.artist || "Unknown artist")}</span></span>
+    <span class="media-row-time">${t.duration_ms ? mediaFmtTime(t.duration_ms / 1000) : ""}</span>
+  </div>`).join("");
+}
+
+function renderMedia() {
+  const win = $("#media-window");
+  if (!win) return;
+  const s = MEDIA.now?.session || null;
+  const sp = MEDIA.spotify || { connected: false, configured: false };
+  const other = !!(s && !s.is_spotify && s.playing);
+  win.dataset.mode = other ? "other" : "spotify";
+
+  const label = $("#media-label"), sub = $("#media-sub"), badge = $("#media-badge");
+  const back = $("#media-back"), eq = $("#media-eq"), body = $("#media-body");
+  if (label) label.textContent = other ? "NOW PLAYING" : "SPOTIFY";
+  if (sub) {
+    sub.textContent = other
+      ? (s.app_label || "Media")
+      : (sp.connected ? (sp.user ? `Connected · ${sp.user}` : "Connected") : "Not connected");
+  }
+  if (badge) {
+    badge.textContent = other ? (s.app_label || "Media") : "Spotify";
+    badge.className = "media-badge" + (other ? " other" : (!sp.connected ? " off" : ""));
+  }
+  if (back) back.classList.toggle("hidden", !(MEDIA.openPlaylist && !other));
+  if (eq) eq.classList.toggle("on", !!(s && s.playing));
+
+  let html = "";
+  if (other) html = renderOtherMedia(s);
+  else if (MEDIA.openPlaylist) html = renderPlaylistTracks();
+  else html = renderPlaylistList(sp);
+
+  if (body && html !== MEDIA.lastBodyKey) {
+    body.innerHTML = html;
+    body.scrollTop = 0;
+    MEDIA.lastBodyKey = html;
+  }
+
+  const artEl = $("#media-now-art"), titleEl = $("#media-now-title"), artistEl = $("#media-now-artist");
+  const prevBtn = $("#media-prev"), toggleBtn = $("#media-toggle"), nextBtn = $("#media-next");
+  if (s) {
+    if (artEl && artEl.dataset.src !== (s.thumbnail || "")) {
+      artEl.innerHTML = mediaArtImg(s.thumbnail);
+      artEl.dataset.src = s.thumbnail || "";
+    }
+    if (titleEl) titleEl.textContent = s.title || "Unknown media";
+    if (artistEl) artistEl.textContent = [s.artist, s.album].filter(Boolean).join(" · ") || s.app_label || "";
+  } else {
+    if (artEl) { artEl.innerHTML = MEDIA_NOTE_SVG; artEl.dataset.src = ""; }
+    if (titleEl) titleEl.textContent = "Nothing playing";
+    if (artistEl) artistEl.textContent = sp.connected ? "Pick a playlist to start" : "Connect Spotify in Settings";
+  }
+  if (prevBtn) { prevBtn.disabled = !s; prevBtn.innerHTML = MEDIA_ICONS.prev; }
+  if (nextBtn) { nextBtn.disabled = !s; nextBtn.innerHTML = MEDIA_ICONS.next; }
+  if (toggleBtn) {
+    toggleBtn.disabled = !s;
+    toggleBtn.innerHTML = (s && s.playing) ? MEDIA_ICONS.pause : MEDIA_ICONS.play;
+    toggleBtn.title = (s && s.playing) ? "Pause" : "Play";
+  }
+  mediaTickProgress();
+}
+
+function updateMediaProgress(s) {
+  if (!s || !s.duration) { MEDIA.prog = null; return; }
+  MEDIA.prog = {
+    pos: Number(s.position) || 0,
+    dur: Number(s.duration) || 0,
+    playing: !!s.playing,
+    at: Date.now(),
+  };
+}
+
+function mediaTickProgress() {
+  const bar = $("#media-progress-bar");
+  if (!bar) return;
+  const p = MEDIA.prog;
+  if (!p || !p.dur) { bar.style.width = "0%"; return; }
+  let pos = p.pos + (p.playing ? (Date.now() - p.at) / 1000 : 0);
+  pos = Math.max(0, Math.min(p.dur, pos));
+  bar.style.width = ((pos / p.dur) * 100).toFixed(2) + "%";
+}
+
+function mediaControlScope() {
+  const cur = MEDIA.now?.session;
+  if (cur) return cur.is_spotify ? "spotify" : "local";
+  return MEDIA.controlScope || "spotify";
+}
+
+async function mediaControl(action, scope) {
+  if (!action) return;
+  try {
+    const res = await api("/api/media/control", {
+      method: "POST",
+      body: JSON.stringify({ action, scope: scope || mediaControlScope() }),
+    });
+    if (!res || res.ok === false) toast((res && res.error) || "Media control failed.", "bad");
+    setTimeout(pollMedia, 320);
+  } catch (e) { toast(e.message, "bad"); }
+}
+
+function mediaToggleAction() {
+  const cur = MEDIA.now?.session;
+  if (!cur) return;
+  mediaControl(cur.playing ? "pause" : "play", cur.is_spotify ? "spotify" : "local");
+}
+
+async function mediaPlay(payload) {
+  try {
+    const res = await api("/api/spotify/play", { method: "POST", body: JSON.stringify(payload) });
+    if (!res || res.ok === false) { toast((res && res.error) || "Spotify playback failed.", "bad"); return; }
+    toast("Playing on Spotify.", "ok");
+    setTimeout(pollMedia, 650);
+    setTimeout(pollMedia, 1600);
+  } catch (e) { toast(e.message, "bad"); }
+}
+
+async function loadMediaPlaylists(force = false) {
+  if (MEDIA.playlistsLoading) return;
+  if (MEDIA.playlistsLoaded && !force) return;
+  MEDIA.playlistsLoading = true;
+  MEDIA.playlistsError = "";
+  renderMedia();
+  try {
+    const res = await api("/api/spotify/playlists");
+    if (!res || res.ok === false) throw new Error((res && res.error) || "Could not load playlists.");
+    MEDIA.playlists = res.items || [];
+    MEDIA.playlistsLoaded = true;
+  } catch (e) {
+    MEDIA.playlistsError = e.message || "Could not load playlists.";
+  } finally {
+    MEDIA.playlistsLoading = false;
+    renderMedia();
+  }
+}
+
+async function openMediaPlaylist(id, name) {
+  if (!id) return;
+  MEDIA.openPlaylist = { id, name, tracks: [], loading: true, error: "" };
+  renderMedia();
+  try {
+    const res = await api(`/api/spotify/playlist/${encodeURIComponent(id)}/tracks`);
+    if (!res || res.ok === false) throw new Error((res && res.error) || "Could not load playlist.");
+    if (MEDIA.openPlaylist && MEDIA.openPlaylist.id === id) {
+      MEDIA.openPlaylist = {
+        id,
+        name: res.name || name,
+        image: res.image || "",
+        tracks: res.tracks || [],
+        loading: false,
+        error: "",
+      };
+    }
+  } catch (e) {
+    if (MEDIA.openPlaylist && MEDIA.openPlaylist.id === id) {
+      MEDIA.openPlaylist = { ...MEDIA.openPlaylist, loading: false, error: e.message || "Could not load playlist." };
+    }
+  }
+  renderMedia();
+}
+
+async function onMediaBodyClick(e) {
+  const el = e.target.closest?.("[data-media-act]");
+  if (!el) return;
+  e.preventDefault();
+  e.stopPropagation();
+  const act = el.dataset.mediaAct;
+  if (act === "open-settings") {
+    const m = $("#settings-modal");
+    if (m) m.classList.remove("hidden");
+    await openSettings();
+    return;
+  }
+  if (act === "reload-playlists") {
+    MEDIA.playlistsLoaded = false;
+    await loadMediaPlaylists(true);
+    return;
+  }
+  if (act === "back-playlists") {
+    MEDIA.openPlaylist = null;
+    renderMedia();
+    return;
+  }
+  if (act === "open-playlist") {
+    await openMediaPlaylist(el.dataset.id, el.dataset.name || "Playlist");
+    return;
+  }
+  if (act === "play-playlist") {
+    if (el.dataset.uri) await mediaPlay({ context_uri: el.dataset.uri });
+    return;
+  }
+  if (act === "play-track") {
+    await mediaPlay({ context_uri: el.dataset.context || "", offset_uri: el.dataset.uri || "" });
+  }
+}
+
+async function pollMedia() {
+  const lock = $("#lock");
+  if (lock && !lock.classList.contains("hidden")) return;
+  try {
+    const data = await api("/api/media/now");
+    MEDIA.now = data;
+    const sp = data.spotify || { connected: false, configured: false };
+    const wasConnected = MEDIA.spotify ? !!MEDIA.spotify.connected : false;
+    MEDIA.spotify = sp;
+    if (!sp.connected) {
+      if (wasConnected || MEDIA.playlists.length || MEDIA.openPlaylist) {
+        MEDIA.playlists = [];
+        MEDIA.playlistsLoaded = false;
+        MEDIA.playlistsLoading = false;
+        MEDIA.openPlaylist = null;
+        MEDIA.playlistsError = "";
+      }
+    } else if (!MEDIA.playlistsLoaded && !MEDIA.playlistsLoading) {
+      loadMediaPlaylists();
+    }
+    updateMediaProgress(data.session || null);
+    renderMedia();
+  } catch { /* polling is best-effort */ }
+}
+
+function startMediaPolling() {
+  if (MEDIA.timer) clearInterval(MEDIA.timer);
+  pollMedia();
+  MEDIA.timer = setInterval(() => {
+    if (!document.hidden) pollMedia();
+  }, 2000);
+  if (!MEDIA.tickTimer) MEDIA.tickTimer = setInterval(mediaTickProgress, 500);
+}
+
+async function refreshSpotifyStatus() {
+  const el = $("#spotify-status");
+  if (!el) return;
+  try {
+    const s = await api("/api/spotify/status");
+    el.textContent = s.connected
+      ? `Connected${s.user ? " as " + s.user : ""}`
+      : (s.configured ? "Configured, not connected." : "Not connected.");
+    if (s.has_client) {
+      const inp = $("#set-spotify-client-id");
+      if (inp) inp.placeholder = "Client ID saved (leave blank to keep)";
+    }
+    const connectedChanged = MEDIA.spotify ? !!MEDIA.spotify.connected !== !!s.connected : false;
+    MEDIA.spotify = { ...(MEDIA.spotify || {}), ...s };
+    if (connectedChanged) pollMedia();
+    else renderMedia();
+  } catch {
+    el.textContent = "Could not load Spotify status.";
+  }
+}
+
+function bindMedia() {
+  const body = $("#media-body");
+  if (body) {
+    body.addEventListener("click", onMediaBodyClick);
+    body.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const el = e.target.closest?.(".media-row[data-media-act]");
+      if (el) { e.preventDefault(); el.click(); }
+    });
+  }
+  const back = $("#media-back");
+  if (back) back.onclick = () => { MEDIA.openPlaylist = null; renderMedia(); };
+  const prev = $("#media-prev"), next = $("#media-next"), toggle = $("#media-toggle");
+  if (prev) prev.onclick = () => mediaControl("previous");
+  if (next) next.onclick = () => mediaControl("next");
+  if (toggle) toggle.onclick = () => mediaToggleAction();
+
+  const sc = $("#spotify-connect");
+  if (sc) sc.onclick = async () => {
+    const client_id = $("#set-spotify-client-id")?.value.trim() || "";
+    const client_secret = $("#set-spotify-client-secret")?.value.trim() || "";
+    try {
+      if (client_id || client_secret) {
+        const cfg = {};
+        if (client_id) cfg.client_id = client_id;
+        if (client_secret) cfg.client_secret = client_secret;
+        await api("/api/spotify/config", { method: "POST", body: JSON.stringify(cfg) });
+      }
+      const res = await api("/api/spotify/connect");
+      const ru = $("#spotify-redirect-uri");
+      if (ru && res.redirect_uri) ru.textContent = res.redirect_uri;
+      if (res.url) window.open(res.url, "_blank");
+      toast("Spotify sign-in opened in browser. Finish consent, then PIXI connects automatically.", "ok");
+    } catch (e) { toast(e.message, "bad"); }
+  };
+  const sd = $("#spotify-disconnect");
+  if (sd) sd.onclick = async () => {
+    try {
+      await api("/api/spotify/disconnect", { method: "POST" });
+      MEDIA.playlists = [];
+      MEDIA.playlistsLoaded = false;
+      MEDIA.playlistsLoading = false;
+      MEDIA.openPlaylist = null;
+      MEDIA.playlistsError = "";
+      MEDIA.spotify = { ...(MEDIA.spotify || {}), connected: false };
+      renderMedia();
+      toast("Spotify disconnected.", "ok");
+      await refreshSpotifyStatus();
+    } catch (e) { toast(e.message, "bad"); }
+  };
+  renderMedia();
 }
 
 async function boot() {
