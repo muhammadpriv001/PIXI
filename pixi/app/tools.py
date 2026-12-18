@@ -371,7 +371,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pc_control",
-            "description": "Control the whole Windows PC through Freefall: see the real screen, move/click the mouse, type, press keys, open apps and operate windows. Shows PIXI's breathing teal control border and Drop cursor while active.",
+            "description": "Control the whole Windows PC through Freefall: see the real screen, move/click the mouse, type, press keys, open apps and operate windows. Shows PIXI's breathing teal control border and Drop cursor while active. Do NOT use this to send WhatsApp messages — use whatsapp_send / whatsapp_schedule instead.",
             "parameters": {
                 "type": "object",
                 "properties": {"task": {"type": "string", "description": "Complete natural-language instruction for what to do on the PC."}},
@@ -383,7 +383,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "run_opencode",
-            "description": "Delegate a larger coding/PC/app task to the local opencode coding agent. Use for multi-step work, coding, or controlling apps on the PC (including mail/WhatsApp/browser tasks) when direct tools are not enough. It runs in the background and the user is notified when it finishes.",
+            "description": "Delegate a larger coding/PC/app task to the local opencode coding agent. Use for multi-step work, coding, or controlling apps on the PC (including mail/browser tasks) when direct tools are not enough. It runs in the background and the user is notified when it finishes. Do NOT use this for WhatsApp messages — use whatsapp_send / whatsapp_schedule.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -423,6 +423,66 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "whatsapp_send",
+            "description": "Send a WhatsApp message now directly through PIXI's linked WhatsApp bridge (fast, no screen control). 'to' can be a contact/group name, phone number, or JID. If the name is ambiguous, returns numbered candidates for the user to pick.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "Contact or WhatsApp group name/number."},
+                    "message": {"type": "string", "description": "Exact message text to send."},
+                },
+                "required": ["to", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "whatsapp_schedule",
+            "description": "Schedule a WhatsApp message to be sent later through the linked bridge. Survives restarts. 'to' can be a contact/group name or number; 'when_ts' is a Unix timestamp (seconds) in the future.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "to": {"type": "string", "description": "Contact or WhatsApp group name/number."},
+                    "message": {"type": "string", "description": "Exact message text to send later."},
+                    "when_ts": {"type": "number", "description": "Unix timestamp (seconds) for when to send."},
+                    "when": {"type": "string", "description": "Optional local ISO datetime YYYY-MM-DDTHH:MM:SS if when_ts is not given."},
+                },
+                "required": ["to", "message"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "whatsapp_contacts",
+            "description": "Look up contacts and WhatsApp groups from both the linked WhatsApp account and the connected Google account. Returns numbered matches when a name is ambiguous.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Optional name to search for (empty lists all)."},
+                    "kind": {"type": "string", "enum": ["all", "contacts", "groups"], "description": "Which directory to list. Defaults to all/contacts."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "whatsapp_scheduled",
+            "description": "List or cancel scheduled WhatsApp messages.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "cancel"], "description": "Defaults to list."},
+                    "which": {"type": "string", "description": "For cancel: scheduled message id, contact name, or 'all'."},
+                },
+            },
+        },
+    },
 ]
 
 
@@ -443,6 +503,8 @@ async def execute(name: str, args: dict[str, Any], persona_id: str = "pixi",
     elif name == "open_app":
         decision, reason = "allow", ""
     elif name == "screenshot":
+        decision, reason = "allow", ""
+    elif name in ("whatsapp_send", "whatsapp_schedule", "whatsapp_contacts", "whatsapp_scheduled"):
         decision, reason = "allow", ""
 
     if decision == "deny":
@@ -541,6 +603,45 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
         from . import memory
         rows = memory.recall(str(args.get("query", "")), persona_id, 8)
         return {"ok": True, "memories": [r["text"] for r in rows]}
+    if name == "whatsapp_send":
+        from . import whatsapp as wa
+        return await wa.tool_send(str(args.get("to", "")), str(args.get("message", "")))
+    if name == "whatsapp_schedule":
+        from . import whatsapp as wa
+        when_ts = args.get("when_ts")
+        if when_ts is None and args.get("when"):
+            try:
+                from datetime import datetime
+                dt = datetime.fromisoformat(str(args.get("when")).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.astimezone()
+                when_ts = dt.timestamp()
+            except Exception:
+                when_ts = 0
+        try:
+            when_ts_f = float(when_ts or 0)
+        except Exception:
+            when_ts_f = 0.0
+        return await wa.tool_schedule(str(args.get("to", "")), str(args.get("message", "")), when_ts_f)
+    if name == "whatsapp_contacts":
+        from . import whatsapp as wa
+        kind = str(args.get("kind") or "all").lower()
+        query = str(args.get("query") or "").strip()
+        if kind == "groups":
+            return await wa.list_groups_reply(query)
+        res = await wa.list_contacts_reply(query)
+        if kind == "all" and not query and res.get("ok"):
+            groups = await wa.list_groups_reply("")
+            if groups.get("ok") and groups.get("items"):
+                res["reply"] = str(res.get("reply") or "") + "\n\n" + str(groups.get("reply") or "")
+                res["groups"] = groups.get("items")
+        return res
+    if name == "whatsapp_scheduled":
+        from . import whatsapp as wa
+        action = str(args.get("action") or "list").lower()
+        if action == "cancel":
+            return wa.cancel_scheduled_reply(str(args.get("which") or ""))
+        return wa.list_scheduled_reply()
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 

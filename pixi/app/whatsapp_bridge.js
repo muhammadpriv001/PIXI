@@ -39,9 +39,17 @@ acquireLock();
 
 let ws = null;
 let client = null;
+let clientReady = false;
 let currentQr = null;
 // Texts PIXI sent itself, so our own replies are never treated as user input.
 const sentTexts = new Map();
+
+function wsSend(payload) {
+  if (ws && ws.readyState === WebSocket.OPEN) {
+    try { ws.send(JSON.stringify(payload)); return true; } catch (e) { return false; }
+  }
+  return false;
+}
 
 function connectWS() {
   ws = new WebSocket(WS_URL);
@@ -49,18 +57,25 @@ function connectWS() {
     console.log('[bridge] WebSocket connected to PIXI');
     // If we have a pending QR, resend it
     if (currentQr) {
-      ws.send(JSON.stringify({ type: 'qr', qr: currentQr }));
+      wsSend({ type: 'qr', qr: currentQr });
+    }
+    // If the WhatsApp client is already linked/ready, tell PIXI immediately
+    // (important when the Python server restarts while this bridge stays up).
+    if (clientReady) {
+      wsSend({ type: 'ready' });
     }
   });
   ws.on('message', (data) => {
     try {
       const msg = JSON.parse(data);
       if (msg.type === 'send_message' && msg.to && msg.text) {
-        sendWhatsAppMessage(msg.to, msg.text);
+        sendWhatsAppMessage(msg.to, msg.text, msg.request_id || '');
+      } else if (msg.type === 'get_contacts') {
+        sendContactsAndGroups(msg.request_id || '');
       } else if (msg.type === 'get_qr') {
         // Resend current QR if available
         if (currentQr) {
-          ws.send(JSON.stringify({ type: 'qr', qr: currentQr }));
+          wsSend({ type: 'qr', qr: currentQr });
         }
       }
     } catch (e) {
@@ -76,14 +91,111 @@ function connectWS() {
   });
 }
 
-function sendWhatsAppMessage(to, text) {
-  if (!client) return;
-  client.sendMessage(to, text).then(() => {
-    console.log('[bridge] Sent via WhatsApp to', to);
-    sentTexts.set(text.trim(), Date.now());
-  }).catch((e) => {
+async function sendWhatsAppMessage(to, text, requestId) {
+  const reply = (ok, extra) => {
+    if (!requestId) return;
+    wsSend(Object.assign({ type: 'send_result', request_id: requestId, ok, to }, extra || {}));
+  };
+  if (!client || !clientReady) {
+    reply(false, { error: 'WhatsApp is not connected yet. Link your phone from the Connect Mobile Device button.' });
+    return;
+  }
+  try {
+    let target = String(to).trim();
+    // Allow phone numbers (digits) as targets: resolve them to a WhatsApp JID.
+    if (!target.includes('@')) {
+      const digits = target.replace(/[^\d]/g, '');
+      const numberId = await client.getNumberId(digits);
+      if (!numberId) {
+        reply(false, { error: `The phone number +${digits} is not registered on WhatsApp.` });
+        return;
+      }
+      target = numberId._serialized;
+    }
+    const sent = await client.sendMessage(target, text);
+    console.log('[bridge] Sent via WhatsApp to', target);
+    sentTexts.set(String(text).trim(), Date.now());
+    reply(true, { message_id: sent && sent.id ? sent.id._serialized : '', target });
+  } catch (e) {
     console.error('[bridge] Failed to send WhatsApp message:', e.message);
-  });
+    reply(false, { error: String((e && e.message) || e) });
+  }
+}
+
+function contactRecord(c) {
+  const id = c && c.id && c.id._serialized ? c.id._serialized : '';
+  let name = (c && (c.name || c.shortName || c.pushname)) || '';
+  const number = (c && c.number) ? String(c.number) : '';
+  if (!name && number) name = '+' + number;
+  return {
+    id,
+    name: String(name || '').trim(),
+    pushname: String((c && c.pushname) || '').trim(),
+    shortName: String((c && c.shortName) || '').trim(),
+    number,
+    isBusiness: !!(c && c.isBusiness),
+    isMyContact: !!(c && c.isMyContact),
+  };
+}
+
+async function sendContactsAndGroups(requestId) {
+  const reply = (payload) => {
+    if (!requestId) return;
+    wsSend(Object.assign({ type: 'contacts_result', request_id: requestId }, payload));
+  };
+  if (!client || !clientReady) {
+    reply({ ok: false, error: 'WhatsApp is not connected yet.' });
+    return;
+  }
+  try {
+    const contacts = [];
+    const groups = [];
+    try {
+      const rawContacts = await client.getContacts();
+      const seen = new Set();
+      for (const c of rawContacts || []) {
+        if (!c || !c.id || !c.id._serialized) continue;
+        if (c.isGroup) continue;
+        if (c.id._serialized === 'status@broadcast') continue;
+        if (seen.has(c.id._serialized)) continue;
+        seen.add(c.id._serialized);
+        const rec = contactRecord(c);
+        if (!rec.name && !rec.number) continue;
+        contacts.push(rec);
+        if (contacts.length >= 5000) break;
+      }
+    } catch (e) {
+      console.error('[bridge] getContacts failed:', e.message);
+    }
+    try {
+      const chats = await client.getChats();
+      for (const chat of chats || []) {
+        if (!chat || !chat.isGroup || !chat.id || !chat.id._serialized) continue;
+        groups.push({
+          id: chat.id._serialized,
+          name: String(chat.name || '').trim() || 'Unnamed group',
+          participants: Array.isArray(chat.participants) ? chat.participants.length : 0,
+        });
+      }
+    } catch (e) {
+      console.error('[bridge] getChats failed:', e.message);
+    }
+    let self = null;
+    try {
+      if (client.info && client.info.wid) {
+        self = {
+          id: client.info.wid._serialized || '',
+          name: String(client.info.pushname || client.info.name || '').trim(),
+          number: String(client.info.wid.user || ''),
+        };
+      }
+    } catch {}
+    console.log(`[bridge] Contacts/groups fetched: ${contacts.length} contacts, ${groups.length} groups`);
+    reply({ ok: true, contacts, groups, self });
+  } catch (e) {
+    console.error('[bridge] Failed to fetch contacts/groups:', e.message);
+    reply({ ok: false, error: String((e && e.message) || e) });
+  }
 }
 
 function sendQrToFrontend(qr) {
@@ -103,6 +215,7 @@ function sendQrToFrontend(qr) {
 async function destroyClient() {
   const old = client;
   client = null;
+  clientReady = false;
   if (!old) return;
   try {
     await old.destroy();
@@ -149,9 +262,8 @@ function initClient() {
   client.on('ready', () => {
     console.log('[bridge] WhatsApp client is ready!');
     currentQr = null;
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({ type: 'ready' }));
-    }
+    clientReady = true;
+    wsSend({ type: 'ready' });
   });
 
   client.on('message', async (msg) => {
@@ -206,6 +318,7 @@ function initClient() {
   client.on('disconnected', async (reason) => {
     console.log('[bridge] WhatsApp disconnected:', reason);
     currentQr = null;
+    clientReady = false;
     await destroyClient();
     // Re-initialize after disconnect
     setTimeout(initClient, 5000);

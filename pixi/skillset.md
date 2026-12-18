@@ -63,7 +63,8 @@ Commit the change; PIXI will immediately know about the new capability.
 ## 3. Real OS control (Windows)
 
 - **Apps & URLs** — open Chrome, VS Code, Explorer, Spotify, a website, a folder.
-- **Mail & messaging apps** — open/control installed mail apps (Outlook, Windows Mail), WhatsApp, Telegram, Slack, etc. Use `open_app` for launch, `send_keys`/PowerShell for simple automation, and delegate multi-step UI workflows to `run_opencode` (background) when needed.
+- **WhatsApp messaging (direct bridge — no screen control)** — send WhatsApp messages through PIXI's linked WhatsApp bridge (`whatsapp_send`), never by clicking around in WhatsApp/Freefall. Messages can be scheduled for later (`whatsapp_schedule`, e.g. "send Ali on WhatsApp tomorrow at 9am that I'll be there"); pending scheduled messages can be listed or cancelled (`whatsapp_scheduled`). Contacts come from both the linked WhatsApp account and the connected Google account (`whatsapp_contacts`), including WhatsApp groups. If a requested contact/group name matches several entries, PIXI replies with a numbered list (1. Name — number/source, 2. ...) and waits for the user to reply with the number. Messages are typed as "message <name> <text>", "send <name> a WhatsApp saying <text>", or "schedule a WhatsApp message to <name> saying <text> at <time>".
+- **Mail & other messaging apps** — open/control installed mail apps (Outlook, Windows Mail), Telegram, Slack, etc. Use `open_app` for launch, `send_keys`/PowerShell for simple automation, and delegate multi-step UI workflows to `run_opencode` (background) when needed.
 - **PowerShell** — run any non-destructive command: services, processes,
   environment, scheduled tasks, git, package managers, scripts.
 - **Files** — read, write, list, search, move/rename, create folders, inspect sizes.
@@ -89,7 +90,9 @@ Commit the change; PIXI will immediately know about the new capability.
 | -------------------------------- | ---------------------------------------------------------------------------------------------- |
 | "open chrome and search …"       | launch Chrome, then navigate/search                                                            |
 | "check my mail / open outlook"   | open the mail app, then use keyboard/automation or delegate to opencode for multi-step actions |
-| "send a whatsapp message to ..." | open WhatsApp (desktop/web), then automate/delegate the steps; confirm before sending          |
+| "send a whatsapp message to ..." | send immediately through the linked WhatsApp bridge (`whatsapp_send`), never screen control; if the contact name conflicts, reply with a numbered list and wait for the user's number |
+| "schedule a whatsapp message to ..." | store it with `whatsapp_schedule`; the background scheduler sends it via the bridge at the requested time |
+| "who are my contacts / whatsapp groups" | list merged WhatsApp + Google contacts and WhatsApp groups (`whatsapp_contacts`) |
 | "clean my desktop"               | list Desktop, propose moves/deletes, ask before deleting                                       |
 | "what's eating my RAM"           | system info + top processes                                                                    |
 | "set up my dev env"              | detect installed tools, install what is missing (ask), verify                                  |
