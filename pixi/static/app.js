@@ -40,6 +40,9 @@ const S = {
   awareness: false,
   awarenessTimer: null,
   clockTimer: null,
+  weatherTemp: null,
+  weatherCode: null,
+  startupGreetingSeq: 0,
   hubRot: { x: 56, z: -42, zoom: 1 },
   hubDragging: null,
   ob: { step: 1, faceShots: [], faceUploaded: false, voiceReady: false, busy: false },
@@ -839,7 +842,7 @@ async function unlockVoice(button) {
     S.token = res.token;
     sessionStorage.setItem("pixi_token", S.token);
     S.partial = "";
-    await enterApp(`Welcome back, ${res.speaker || "owner"}.`);
+    await enterApp("", { greetName: res.speaker || "" });
   } else {
     const near = res.best ? ` Closest: ${res.best} (${Number(res.score).toFixed(2)}).` : "";
     $("#unlock-status").textContent = (res.reason === "not_recognised"
@@ -862,7 +865,7 @@ async function unlockPin() {
       S.token = res.token;
       sessionStorage.setItem("pixi_token", S.token);
       input.value = "";
-      await enterApp("Unlocked.");
+      await enterApp("");
     } else {
       $("#unlock-status").textContent = res.message || "Wrong PIN.";
       $("#unlock-status").className = "status bad";
@@ -973,7 +976,7 @@ async function captureShot() {
       S.token = res.token;
       sessionStorage.setItem("pixi_token", S.token);
       S.partial = "";
-      await enterApp(`Welcome back, ${res.name || "owner"}.`);
+      await enterApp("", { greetName: res.name || "" });
       return;
     }
     camera.shots = [];
@@ -2173,7 +2176,7 @@ async function selectPersona(id, activate = true) {
   await Promise.allSettled([loadHistory(), loadMemory(), loadNotes(), loadWorld(), loadTasks()]);
 }
 
-async function enterApp(message = "") {
+async function enterApp(message = "", opts = {}) {
   S.needsSetup = false;
   $("#lock").classList.add("hidden");
   $("#onboard").classList.add("hidden");
@@ -2201,6 +2204,101 @@ async function enterApp(message = "") {
   renderWorkspace();
   wsStartWalkTick();
   if (message) toast(message, "ok");
+  greetOnStartup(opts.greetName || "").catch(() => {});
+}
+
+const WMO_WEATHER = {
+  0: "clear skies", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
+  45: "foggy", 48: "foggy",
+  51: "light drizzle", 53: "drizzle", 55: "heavy drizzle",
+  56: "freezing drizzle", 57: "freezing drizzle",
+  61: "light rain", 63: "rain", 65: "heavy rain",
+  66: "freezing rain", 67: "freezing rain",
+  71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
+  80: "light rain showers", 81: "rain showers", 82: "heavy rain showers",
+  85: "snow showers", 86: "heavy snow showers",
+  95: "thunderstorms", 96: "thunderstorms with hail", 99: "thunderstorms with hail",
+};
+
+function spokenTimeNow() {
+  const d = new Date();
+  let h = d.getHours();
+  const suffix = h >= 12 ? "PM" : "AM";
+  h = h % 12;
+  if (!h) h = 12;
+  return `${h}:${String(d.getMinutes()).padStart(2, "0")} ${suffix}`;
+}
+
+// Startup / unlock welcome: the manager character gives a short spoken status
+// of connections, hardware health, time and weather. It shares the normal
+// speech pipeline (and stopSpeech on voice/text input) so it can be interrupted.
+async function greetOnStartup(greetName = "") {
+  const token = S.ttsToken;
+  const seq = ++S.startupGreetingSeq;
+  const manager = (S.personas || []).find(p => p.id === S.managerId)
+    || (S.personas || []).find(p => p.is_manager)
+    || (S.personas || []).find(p => p.id === S.personaId)
+    || (S.personas || [])[0]
+    || { voice_id: "pixi", name: "PIXI" };
+  const weatherPromise = S.weatherTemp != null ? Promise.resolve(S.weatherTemp) : fetchWeather();
+  const [gRes, spRes, waRes, awRes, wxRes] = await Promise.allSettled([
+    api("/api/google/status"),
+    api("/api/spotify/status"),
+    api("/api/whatsapp/status"),
+    api("/api/awareness"),
+    weatherPromise,
+  ]);
+  // A user input (voice or text) interrupted/closed this greeting while the
+  // status calls were in flight: stay silent.
+  if (seq !== S.startupGreetingSeq || token !== S.ttsToken) return;
+  const parts = [];
+  const who = String(greetName || S.userName || "").trim();
+  parts.push(who ? `Welcome back, ${who}.` : "Welcome back.");
+  let timeLine = `It's ${spokenTimeNow()}`;
+  const temp = S.weatherTemp != null ? S.weatherTemp : (wxRes.status === "fulfilled" ? wxRes.value : null);
+  if (temp != null) {
+    const cond = S.weatherCode != null ? WMO_WEATHER[Number(S.weatherCode)] : "";
+    timeLine += `, ${temp} degrees Celsius${cond ? " and " + cond : ""}`;
+  }
+  parts.push(timeLine + ".");
+  if (gRes.status === "fulfilled" && gRes.value?.ok) {
+    const g = gRes.value;
+    parts.push(g.connected ? `Google is connected${g.email ? " as " + g.email : ""}.` : "Google isn't connected.");
+  } else {
+    parts.push("I couldn't check Google right now.");
+  }
+  if (spRes.status === "fulfilled" && spRes.value?.ok) {
+    const sp = spRes.value;
+    parts.push(sp.connected ? `Spotify is connected${sp.user ? " as " + sp.user : ""}.` : "Spotify isn't connected.");
+  } else {
+    parts.push("I couldn't check Spotify right now.");
+  }
+  if (waRes.status === "fulfilled" && waRes.value?.ok) {
+    const wa = waRes.value;
+    if (wa.bridge_ready) parts.push("WhatsApp is connected.");
+    else if (wa.bridge_connected) parts.push("The WhatsApp bridge is online and still starting.");
+    else parts.push("The WhatsApp bridge is offline.");
+  } else {
+    parts.push("I couldn't check the WhatsApp bridge right now.");
+  }
+  if (awRes.status === "fulfilled" && awRes.value?.ok) {
+    const a = awRes.value;
+    const bits = [];
+    if (a.cpu != null) bits.push(`CPU at ${Math.round(a.cpu)} percent`);
+    if (a.memory != null) bits.push(`memory at ${Math.round(a.memory)} percent`);
+    if (a.disk_free_gb != null) bits.push(`${Math.round(a.disk_free_gb)} gigabytes free`);
+    if (bits.length) {
+      const heavy = (a.cpu != null && a.cpu > 85) || (a.memory != null && a.memory > 90);
+      parts.push(`System health is ${heavy ? "under some load" : "all good"}: ${bits.join(", ")}.`);
+    } else {
+      parts.push("System health looks fine.");
+    }
+  } else {
+    parts.push("I couldn't read hardware health right now.");
+  }
+  const spoken = parts.join(" ");
+  setCharacterPose("happy", spoken.slice(0, 80));
+  speak(spoken, manager);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3739,12 +3837,19 @@ async function fetchWeather() {
     const j = await r.json();
     const t = j.current_weather && j.current_weather.temperature;
     if (t != null) {
+      S.weatherTemp = Math.round(t);
+      const code = j.current_weather.weathercode ?? j.current_weather.weather_code;
+      S.weatherCode = code != null ? Number(code) : null;
       const el = $("#weather-text");
-      if (el) el.textContent = Math.round(t) + "°C";
+      if (el) el.textContent = S.weatherTemp + "°C";
     }
+    return S.weatherTemp;
   } catch (e) {
+    S.weatherTemp = null;
+    S.weatherCode = null;
     const el = $("#weather-text");
     if (el) el.textContent = "--°";
+    return null;
   }
 }
 function startClock() {
