@@ -176,6 +176,13 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .status { min-height: 19px; color: var(--accent); font-size: 13px; margin: 12px 0 4px; }
 .status.bad { color: var(--danger); }
 
+/* ---------------------------------- unlock methods ---------------------------------- */
+.unlock-methods { display: flex; flex-direction: column; gap: 14px; align-items: center; margin: 16px 0 8px; }
+.unlock-method { width: 100%; max-width: 420px; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.unlock-method .method-label { color: var(--muted); font-size: 12px; letter-spacing: 0.05em; }
+.pin-inline { display: flex; gap: 10px; align-items: center; justify-content: center; width: 100%; }
+.pin-inline input { flex: 1; min-width: 140px; }
+
 /* ---------------------------------- orb ----------------------------------- */
 .orb {
   position: relative; width: 220px; height: 220px; border-radius: 50%; border: 0; cursor: pointer;
