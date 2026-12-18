@@ -578,9 +578,9 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
     if name == "system_info":
         return await asyncio.to_thread(_system_info)
     if name == "pc_control":
-        from . import freefall
+        from . import agent_s
 
-        res = await freefall.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}")
+        res = await agent_s.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}")
         return {
             "ok": bool(res.get("ok")),
             "result": res.get("result", ""),

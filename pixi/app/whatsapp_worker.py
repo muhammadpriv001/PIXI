@@ -5,8 +5,8 @@ Monitors the WhatsApp group named ``PIXI`` (configurable via
 inputs for PIXI; PIXI's replies are sent back to the same group. Messages that
 PIXI itself sent are never treated as inputs (tracked via last-seen state).
 
-The worker drives WhatsApp Desktop through Freefall whole-PC control
-(:mod:`pixi.app.freefall`), so no unofficial WhatsApp API is needed. It runs
+The worker drives WhatsApp Desktop through Agent S3 whole-PC control
+(:mod:`pixi.app.agent_s`), so no unofficial WhatsApp API is needed. It runs
 as a background asyncio task started from the PIXI server startup.
 """
 from __future__ import annotations
@@ -22,7 +22,7 @@ from typing import Any
 
 from PIL import ImageGrab
 
-from . import agent, config, db, events, freefall
+from . import agent, agent_s, config, db, events
 from .config import DATA
 
 log = logging.getLogger("pixi.whatsapp")
@@ -65,20 +65,20 @@ def _msg_hash(text: str) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Freefall-driven WhatsApp helpers
+# Agent S3-driven WhatsApp helpers
 # --------------------------------------------------------------------------- #
-async def _freefall_task(task: str, *, timeout: float | None = None) -> dict[str, Any]:
-    """Run one Freefall live task against WhatsApp Desktop."""
-    if not freefall.available():
-        return {"ok": False, "error": "Freefall runtime unavailable."}
-    if freefall.is_active():
-        return {"ok": False, "busy": True, "error": "Freefall is busy."}
-    return await freefall.run_task(
+async def _agent_task(task: str, *, timeout: float | None = None) -> dict[str, Any]:
+    """Run one Agent S3 desktop task against WhatsApp Desktop."""
+    if not agent_s.available():
+        return {"ok": False, "error": "Agent S3 runtime unavailable."}
+    if agent_s.is_active():
+        return {"ok": False, "busy": True, "error": "Agent S3 is busy."}
+    return await agent_s.run_task(
         task,
         task_id="whatsapp",
-        provider=config.FREEFALL_PROVIDER,
+        provider="pixi-gui (Copilot GPT-4.1 / Groq Qwen fallback)",
         max_turns=14,
-        timeout=timeout or config.FREEFALL_TIMEOUT,
+        timeout=timeout or config.AGENT_S_TIMEOUT,
     )
 
 
@@ -95,7 +95,7 @@ async def _open_whatsapp_on_group() -> dict[str, Any]:
         f"needed, type '{GROUP}', press Enter, and click the group. Once the group "
         f"chat is open and visible, finish."
     )
-    res = await _freefall_task(task)
+    res = await _agent_task(task)
     if res.get("ok"):
         _WHATSAPP_OPEN = True
     return res
@@ -142,14 +142,14 @@ async def _read_latest_message(image_path: Path) -> dict[str, Any]:
 # sending an update back to the WhatsApp group
 # --------------------------------------------------------------------------- #
 async def _send_to_group(text: str) -> dict[str, Any]:
-    """Send ``text`` as a message in the PIXI WhatsApp group via Freefall."""
+    """Send ``text`` as a message in the PIXI WhatsApp group via Agent S3."""
     safe = text.replace('"', '\\"')
     task = (
         f"WhatsApp Desktop is open on the '{GROUP}' group chat. Click the message "
         f"input box at the bottom, type exactly: {safe}. Press Enter to send the "
         f"message. Then finish."
     )
-    return await _freefall_task(task)
+    return await _agent_task(task)
 
 
 # --------------------------------------------------------------------------- #
@@ -210,7 +210,7 @@ async def poll_once() -> dict[str, Any]:
     result["message"] = user_msg
     log.info("whatsapp new user message in %s: %s", GROUP, user_msg[:120])
 
-    # Route through PIXI's agent (this routes PC tasks to upstream Freefall,
+    # Route through PIXI's agent (this routes PC tasks to Agent S3,
     # chat to normal reply, etc.)
     try:
         reply = await agent.respond(
@@ -296,6 +296,6 @@ def status() -> dict[str, Any]:
         "initialized": bool(state.get("initialized")),
         "last_seen": state.get("last_seen", "")[:120],
         "last_checked": state.get("last_checked", 0),
-        "freefall_available": freefall.available(),
-        "freefall_active": freefall.is_active(),
+        "agent_s_available": agent_s.available(),
+        "agent_s_active": agent_s.is_active(),
     }

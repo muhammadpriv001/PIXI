@@ -129,16 +129,18 @@ VOICE_THRESHOLD = float(os.environ.get("PIXI_VOICE_THRESHOLD") or os.environ.get
 FACE_THRESHOLD = float(os.environ.get("PIXI_FACE_THRESHOLD") or os.environ.get("AURA_FACE_THRESHOLD") or "0.363")
 FACE_REQUIRED = (os.environ.get("PIXI_FACE_REQUIRED") or os.environ.get("AURA_FACE_REQUIRED") or "0") == "1"
 
-# Freefall whole-PC control runtime: exact upstream repository vendored in
-# freefall_runtime/.  The openai-compatible provider talks to PIXI's loopback
-# /v1/chat/completions bridge (GitHub Copilot GPT-4.1 with Groq fallback).
-FREEFALL_DIR = ROOT / "freefall_runtime"
-FREEFALL_PROVIDER = os.environ.get(
-    "FREEFALL_PROVIDER", "openai-compatible:gpt-4.1"
-).strip()
-FREEFALL_MAX_TURNS = int(os.environ.get("FREEFALL_MAX_TURNS", "10") or "10")
-FREEFALL_TIMEOUT = int(os.environ.get("FREEFALL_TIMEOUT", "360") or "360")
-# WhatsApp contact number (with country code) that receives PIXI/Freefall updates.
+# Agent S3 whole-PC control runtime: upstream ``gui-agents`` installed in its
+# own virtualenv under agent_s_runtime/.  Its planner and grounding models talk
+# to PIXI's loopback /v1/chat/completions bridge (GitHub Copilot GPT-4.1 with
+# Groq Qwen fallback).
+AGENT_S_DIR = ROOT / "agent_s_runtime"
+AGENT_S_MODEL = os.environ.get("AGENT_S_MODEL", "pixi-planner").strip()
+AGENT_S_GROUND_MODEL = os.environ.get("AGENT_S_GROUND_MODEL", "pixi-grounding").strip()
+AGENT_S_MAX_STEPS = int(os.environ.get("AGENT_S_MAX_STEPS", "15") or "15")
+AGENT_S_MAX_TRAJECTORY = int(os.environ.get("AGENT_S_MAX_TRAJECTORY", "8") or "8")
+AGENT_S_TIMEOUT = int(os.environ.get("AGENT_S_TIMEOUT", "360") or "360")
+AGENT_S_TESSERACT = os.environ.get("AGENT_S_TESSERACT", "").strip()
+# WhatsApp contact number (with country code) that receives PIXI updates.
 WHATSAPP_NUMBER = os.environ.get("WHATSAPP_NUMBER", "").strip()
 
 HOME = Path.home()

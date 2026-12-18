@@ -1,17 +1,18 @@
-"""Native Windows overlay for PIXI's Freefall PC control.
+"""Native Windows overlay for PIXI's Agent S3 PC control.
 
 Draws, without stealing focus or blocking clicks, a slowly breathing dark-teal
-border around the whole controlled screen and a Freefall-style "Drop" cursor
+border around the whole controlled screen and an Agent S3-style "Drop" cursor
 slightly larger than the real cursor that tracks the pointer.
 
 The overlay is a layered Win32 popup window updated with UpdateLayeredWindow
 (per-pixel premultiplied alpha).  It polls PIXI's /api/control/state endpoint
-and shows only while Freefall is actively controlling the PC.
+and shows only while Agent S3 is actively controlling the PC.
 """
 from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -19,6 +20,7 @@ import sys
 import time
 import urllib.request
 from ctypes import wintypes
+from pathlib import Path
 
 # Pillow + numpy are in PIXI's virtualenv.
 from PIL import Image, ImageDraw, ImageFont
@@ -172,7 +174,7 @@ user32.UpdateLayeredWindow.restype = wintypes.BOOL
 # Drawing helpers
 # --------------------------------------------------------------------------- #
 def _build_drop_sprite(px_per_unit: float = 1.62, ss: int = 3) -> tuple[Image.Image, float, float]:
-    """Render Freefall's Drop (28x28 box, circle r=9 at (16,16), tip at (3,3)).
+    """Render the Drop cursor shape (28x28 box, circle r=9 at (16,16), tip at (3,3)).
 
     Returns (sprite, tip_x, tip_y) in sprite pixels.  The sprite includes a
     soft glow and is rendered supersampled then downsampled.
@@ -304,6 +306,14 @@ class _LayerWindow:
         )
         if not self.hwnd:
             raise ctypes.WinError(ctypes.get_last_error())
+        # Keep the border/cursor visible to the user while excluding it from
+        # screen captures (Agent S3 screenshots), so the desktop stays clean.
+        try:
+            self.capture_excluded = bool(
+                user32.SetWindowDisplayAffinity(self.hwnd, WDA_EXCLUDEFROMCAPTURE)
+            )
+        except Exception:
+            self.capture_excluded = False
         self.screen_dc = user32.GetDC(None)
         self.memdc = gdi32.CreateCompatibleDC(self.screen_dc)
         self.w = int(w)
@@ -416,6 +426,11 @@ class Overlay:
 
     def _new_window(self, x: int, y: int, w: int, h: int) -> _LayerWindow:
         return _LayerWindow(self._class_name, self._hinst, self._msg, x, y, w, h)
+
+    @property
+    def capture_excluded(self) -> bool:
+        wins = [*self._strip_wins.values(), self._cursor_win, *self._badge_wins]
+        return bool(wins) and all(bool(getattr(w, "capture_excluded", False)) for w in wins)
 
     def _create_windows(self) -> None:
         s = min(self.STRIP, max(1, self.w // 4), max(1, self.h // 4))
@@ -540,7 +555,7 @@ class Overlay:
         self._strip_wins["left"].upload(frame.crop((0, s, s, h - s)))
         self._strip_wins["right"].upload(frame.crop((w - s, s, w, h - s)))
 
-        # Freefall-style Drop cursor in its own tiny layered window tracking
+        # Drop cursor in its own tiny layered window tracking
         # the pointer.  Click-through, never steals focus.
         breath = 0.5 - 0.5 * math.cos(2.0 * math.pi * t / 4.8)
         cx, cy = self._cursor_pos()
@@ -617,6 +632,28 @@ def main() -> int:
         if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
             return 0
     overlay = Overlay(args.port)
+
+    # Publish this overlay instance (version + capture exclusion) so PIXI's
+    # server can adopt/replace stale overlays and decide whether it must hide
+    # the overlay during screenshots.
+    marker_path = Path(__file__).resolve().parent.parent / "data" / "overlay_instance.json"
+    try:
+        version = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16]
+    except Exception:
+        version = ""
+    try:
+        marker_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = marker_path.with_suffix(".tmp")
+        tmp_path.write_text(json.dumps({
+            "pid": os.getpid(),
+            "version": version,
+            "capture_excluded": overlay.capture_excluded,
+            "started_at": time.time(),
+        }), encoding="utf-8")
+        tmp_path.replace(marker_path)
+    except Exception:
+        pass
+
     active = False
     next_poll = 0.0
     last_frame = 0.0
@@ -654,6 +691,12 @@ def main() -> int:
     finally:
         try:
             overlay.show(False)
+        except Exception:
+            pass
+        try:
+            data = json.loads(marker_path.read_text(encoding="utf-8"))
+            if int(data.get("pid") or 0) == os.getpid():
+                marker_path.unlink(missing_ok=True)
         except Exception:
             pass
     return 0

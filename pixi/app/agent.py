@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, db, events, freefall, google, grok, memory, tools, whatsapp
+from . import agent_s, config, db, events, google, grok, memory, spotify, tools, whatsapp
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -1563,7 +1563,7 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
 
 
 _PC_CONTROL_PATTERNS = [
-    r"\bfreefall\b",
+    r"\b(?:freefall|agent s3|agent-s)\b",
     r"\b(control|operate|take over|drive)\b.{0,30}\b(pc|computer|desktop|screen|mouse|keyboard|cursor)\b",
     r"\b(click|double[- ]?click|right[- ]?click|scroll|drag|hover)\b",
     r"\bmove (the )?(mouse|cursor|pointer)\b",
@@ -1578,13 +1578,20 @@ _PC_CONTROL_PATTERNS = [
 
 
 def _looks_like_pc_control(text: str) -> bool:
-    """True when a task asks for whole-PC GUI control (Freefall's job)."""
+    """True when a task asks for whole-PC GUI control (Agent S3's job)."""
     low = (text or "").strip().lower()
     if not low:
         return False
+    # Spotify playback/playlist/loop commands are handled directly through
+    # Spotify's Web API and must never invoke screen control.
+    try:
+        if spotify.looks_like_command(text):
+            return False
+    except Exception:
+        pass
     # WhatsApp messages/scheduling/contacts go through the direct bridge tool,
     # never through screen control. If an intent reaches this point (e.g. the
-    # parser was unavailable), keep it out of Freefall so it cannot click
+    # parser was unavailable), keep it out of Agent S3 so it cannot click
     # around in WhatsApp.
     if re.search(r"\b(whatsapp|wa)\b", low) and re.search(
         r"\b(send|text|message|msg|schedule|scheduled|contact|contacts|group|groups)\b", low
@@ -1592,18 +1599,18 @@ def _looks_like_pc_control(text: str) -> bool:
         return False
     # Coding / file / terminal jobs stay with opencode.
     if re.search(r"\b(code|coding|script|repository|repo|refactor|bug|compile|unit test|git|powershell|terminal|file content|read file|write file)\b", low):
-        # An explicit Freefall request still uses Freefall.
-        if "freefall" not in low:
+        # An explicit Agent S3 request still uses PC control.
+        if not re.search(r"\b(freefall|agent s3|agent-s)\b", low):
             return False
     return any(re.search(p, low) for p in _PC_CONTROL_PATTERNS)
 
 
-async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
-    """Run a task through upstream Freefall live control, streaming steps into rec."""
-    provider = (config.FREEFALL_PROVIDER or "openai-compatible:gpt-4.1").strip()
-    rec["engine"] = "freefall"
+async def _run_pc_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
+    """Run a task through Agent S3 desktop control, streaming steps into rec."""
+    provider = "pixi-gui (Copilot GPT-4.1 / Groq Qwen fallback)"
+    rec["engine"] = "agent_s3"
     rec["model"] = provider
-    _task_step(rec, f"{name} is taking control of the PC through Freefall...", "running")
+    _task_step(rec, f"{name} is taking control of the PC through Agent S3...", "running")
 
     async def on_update(ev: dict[str, Any]) -> None:
         kind = str(ev.get("kind") or "")
@@ -1617,7 +1624,7 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
             _save_task(rec)
             await _emit_task(rec, "progress")
 
-    res = await freefall.run_task(
+    res = await agent_s.run_task(
         task,
         task_id=str(rec.get("id") or ""),
         provider=provider,
@@ -1628,18 +1635,18 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
     error = str(res.get("error") or "").strip()
     steps = [str(s) for s in (res.get("steps") or []) if str(s).strip()]
     if ok:
-        reply = result or "Done - I completed the task on the PC through Freefall."
+        reply = result or "Done - I completed the task on the PC through Agent S3."
         if steps:
             shown = steps[-14:]
             reply += "\n\nActions:\n" + "\n".join(f"- {s}" for s in shown)
     else:
         detail = error or result or "unknown error"
-        reply = f"I couldn't finish the task on the PC with Freefall: {detail[:500]}"
+        reply = f"I couldn't finish the task on the PC with Agent S3: {detail[:500]}"
     return {
         "ok": ok,
         "reply": reply,
         "model": provider,
-        "error": "" if ok else (error or result or "Freefall failed.")[:500],
+        "error": "" if ok else (error or result or "Agent S3 failed.")[:500],
         "result": result,
         "steps": steps,
     }
@@ -1647,7 +1654,7 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
 
 async def _task_heartbeat(rec: dict[str, Any]) -> None:
     """While a worker is busy, keep its live progress and the UI fresh."""
-    if rec.get("engine") == "freefall":
+    if rec.get("engine") in ("agent_s3", "freefall", "spotify"):
         return
     notes = [
         "Checking progress and continuing...",
@@ -1691,9 +1698,18 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     target = persona(pid)
     if not target:
         target = {"id": pid, "name": name}
-    if _looks_like_pc_control(task) and freefall.available():
-        # Whole-PC GUI tasks go through the exact upstream Freefall runtime.
-        await _run_character_task_freefall(rec, task, name, requested_by)
+    # Spotify commands are handled directly through the Web API (never GUI).
+    try:
+        sp_probe = await spotify.maybe_handle(task)
+    except Exception:
+        log.warning("spotify intent handling failed", exc_info=True)
+        sp_probe = None
+    if sp_probe is not None:
+        await _run_character_task_spotify(rec, task, name, requested_by, sp_probe)
+        return
+    if _looks_like_pc_control(task) and agent_s.available():
+        # Whole-PC GUI tasks go through the Agent S3 desktop-control runtime.
+        await _run_character_task_pc_control(rec, task, name, requested_by)
         return
     sid = _opencode_session_id(pid)
     ctx = _maybe_context(task)
@@ -1825,17 +1841,17 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
             _CHAR_BUSY[pid] = False
 
 
-async def _run_character_task_freefall(rec: dict[str, Any], task: str, name: str,
-                                       requested_by: str) -> None:
-    """Character task driven by Freefall whole-PC control instead of opencode."""
+async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: str,
+                                         requested_by: str) -> None:
+    """Character task driven by Agent S3 whole-PC control instead of opencode."""
     pid = str(rec.get("target_id") or "pixi")
     rec["status"] = "running"
     rec["started_at"] = _task_now()
-    rec["engine"] = "freefall"
+    rec["engine"] = "agent_s3"
     ok = False
     try:
         await _emit_task(rec, "started")
-        res = await _run_freefall_control(rec, task, name)
+        res = await _run_pc_control(rec, task, name)
         ok = bool(res.get("ok"))
         rec["reply"] = res.get("reply") or ""
         rec["model"] = res.get("model") or rec.get("model") or ""
@@ -1852,8 +1868,8 @@ async def _run_character_task_freefall(rec: dict[str, Any], task: str, name: str
         rec["reply"] = f"{name} hit an error while controlling the PC: {str(exc)[:400]}"
     finally:
         try:
-            if freefall.is_active():
-                await freefall.stop()
+            if agent_s.is_active():
+                await agent_s.stop()
         except Exception:
             pass
         # Delete any screenshots captured during this task so they don't clutter disk.
@@ -1869,7 +1885,56 @@ async def _run_character_task_freefall(rec: dict[str, Any], task: str, name: str
             except Exception:
                 log.warning("failed to store character task reply", exc_info=True)
         db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
-                                             "status": rec.get("status"), "ok": ok, "engine": "freefall"})
+                                             "status": rec.get("status"), "ok": ok, "engine": "agent_s3"})
+        await _emit_task(rec, "done")
+        q = _CHAR_QUEUES.get(pid)
+        if q and not q.empty():
+            nxt = q.get_nowait()
+            _CHAR_BUSY[pid] = True
+            asyncio.create_task(_run_character_task(nxt))
+        else:
+            _CHAR_BUSY[pid] = False
+
+
+async def _run_character_task_spotify(rec: dict[str, Any], task: str, name: str,
+                                      requested_by: str, result: dict[str, Any]) -> None:
+    """Character task completed directly through Spotify's Web API (no GUI)."""
+    pid = str(rec.get("target_id") or "pixi")
+    rec["status"] = "running"
+    rec["started_at"] = _task_now()
+    rec["engine"] = "spotify"
+    rec["model"] = "spotify-web-api"
+    ok = bool(result.get("ok"))
+    try:
+        await _emit_task(rec, "started")
+        _task_step(rec, f"Handling that directly through Spotify ({result.get('action') or 'command'})...", "running")
+        reply = str(result.get("reply") or "").strip() or "Okay."
+        rec["reply"] = reply
+        rec["error"] = "" if ok else str(result.get("error") or "")[:400]
+        rec["status"] = "done" if ok else "failed"
+    except asyncio.CancelledError:
+        rec["status"] = "failed"
+        rec["reply"] = rec.get("reply") or f"{name} stopped before finishing the task."
+        rec["error"] = "cancelled"
+        raise
+    except Exception as exc:
+        rec["status"] = "failed"
+        rec["error"] = str(exc)[:400]
+        rec["reply"] = f"{name} hit an error while controlling Spotify: {str(exc)[:400]}"
+        ok = False
+    finally:
+        rec["finished_at"] = _task_now()
+        final_msg = "Task complete." if ok else "Task failed. Reporting what happened."
+        _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
+        _save_task(rec)
+        reply = str(rec.get("reply") or "").strip()
+        if reply:
+            try:
+                await _add("assistant", reply, pid)
+            except Exception:
+                log.warning("failed to store character task reply", exc_info=True)
+        db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
+                                             "status": rec.get("status"), "ok": ok, "engine": "spotify"})
         await _emit_task(rec, "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
@@ -2026,12 +2091,12 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     }
     _save_task(rec)
     await _emit_task(rec, "started")
-    use_pc_control = _looks_like_pc_control(text) and freefall.available()
+    use_pc_control = _looks_like_pc_control(text) and agent_s.available()
     heartbeat = None if use_pc_control else asyncio.create_task(_task_heartbeat(rec))
     error = ""
     try:
         if use_pc_control:
-            res = await _run_freefall_control(rec, text, name)
+            res = await _run_pc_control(rec, text, name)
             reply = res.get("reply") or ""
             model_used = res.get("model") or model_used
             error = res.get("error") or ""
@@ -2063,9 +2128,9 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
                 await heartbeat
             except Exception:
                 pass
-        if use_pc_control and freefall.is_active():
+        if use_pc_control and agent_s.is_active():
             try:
-                await freefall.stop()
+                await agent_s.stop()
             except Exception:
                 pass
         # Delete any screenshots captured during this reply so they don't clutter disk.
@@ -2092,7 +2157,7 @@ async def respond(text: str, persona_id: str | None = None,
     await _add("user", text, persona_id)
 
     # WhatsApp requests (send / schedule / contacts / numbered disambiguation
-    # pick) are handled directly through the bridge — never via Freefall.
+    # pick) are handled directly through the bridge — never via screen control.
     try:
         wa_result = await whatsapp.maybe_handle(text, context_key=context_key)
     except Exception:
@@ -2110,6 +2175,56 @@ async def respond(text: str, persona_id: str | None = None,
             "model": model_used,
             "error": "" if wa_result.get("ok", True) else str(wa_result.get("error") or ""),
             "whatsapp": wa_result,
+        }
+
+    # Spotify playback/playlist/loop/shuffle commands are handled directly via
+    # Spotify's Web API — never through screen control. Show the task in the
+    # PIXI GUI like any other task so progress/result are visible.
+    try:
+        sp_result = await spotify.maybe_handle(text, context_key=context_key)
+    except Exception:
+        log.warning("spotify intent handling failed", exc_info=True)
+        sp_result = None
+    if sp_result is not None:
+        sp_reply = str(sp_result.get("reply") or "").strip() or "Okay."
+        sp_ok = bool(sp_result.get("ok"))
+        model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
+        now_ts = _task_now()
+        rec: dict[str, Any] = {
+            "id": uuid.uuid4().hex[:10],
+            "target_id": persona_id,
+            "target_name": str(main.get("name") or persona_id),
+            "origin_id": "user", "origin_name": "You",
+            "requested_by": "User",
+            "task": (text or "").strip()[:300],
+            "status": "running",
+            "message": "Handling that directly through Spotify...",
+            "steps": [{"at": now_ts, "text": "Understood the Spotify command."}],
+            "created_at": now_ts, "started_at": now_ts, "finished_at": 0, "updated_at": now_ts,
+            "reply": "", "error": "", "model": model_used, "source": "chat", "engine": "spotify",
+        }
+        _save_task(rec)
+        await _emit_task(rec, "started")
+        rec["reply"] = sp_reply
+        rec["message"] = sp_reply
+        rec["error"] = "" if sp_ok else str(sp_result.get("error") or "")[:400]
+        rec["status"] = "done" if sp_ok else "failed"
+        rec["finished_at"] = _task_now()
+        rec["updated_at"] = rec["finished_at"]
+        rec["steps"].append({"at": rec["finished_at"], "text": f"Spotify Web API: {sp_result.get('action') or 'command'}"})
+        rec["steps"].append({"at": rec["finished_at"], "text": sp_reply[:240]})
+        _save_task(rec)
+        await _emit_task(rec, "done")
+        await _add("assistant", sp_reply, persona_id)
+        return {
+            "reply": sp_reply,
+            "persona": main,
+            "persona_id": persona_id,
+            "tools": ["spotify"],
+            "model": model_used,
+            "error": "" if sp_ok else rec["error"],
+            "spotify": sp_result,
+            "task_id": rec["id"],
         }
 
     roster = all_personas()
