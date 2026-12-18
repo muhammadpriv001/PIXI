@@ -56,6 +56,7 @@ async def complete(
     tools: list[dict[str, Any]] | None = None,
     temperature: float = 0.7,
     max_tokens: int = 1200,
+    reasoning_effort: str | None = None,
 ) -> dict[str, Any]:
     key, model, base = credentials()
     if not key:
@@ -68,6 +69,8 @@ async def complete(
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if reasoning_effort:
+        payload["reasoning_effort"] = reasoning_effort
     if tools:
         payload["tools"] = tools
         payload["tool_choice"] = "auto"
@@ -103,11 +106,12 @@ async def complete(
 
 
 async def complete_text(system: str, user: str, temperature: float = 0.4,
-                        max_tokens: int = 900) -> str:
+                        max_tokens: int = 900, reasoning_effort: str | None = None) -> str:
     out = await complete(
         [{"role": "system", "content": system}, {"role": "user", "content": user}],
         temperature=temperature,
         max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
     )
     return out["content"].strip()
 

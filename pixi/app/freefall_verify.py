@@ -26,9 +26,10 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 from PIL import ImageGrab
 
-from . import config, db, events
+from . import config, db, events, opensky
 from .config import DATA, SCREENSHOTS
 
 log = logging.getLogger("pixi.freefall_verify")
@@ -67,13 +68,18 @@ TASK: {task}
 PREVIOUS ACTIONS TAKEN:
 {previous}
 
+ACCESSIBILITY CONTROLS (live Windows UI Automation snapshot of the active window):
+{controls}
+
 RULES:
 - You may only issue ONE action per response.
-- PREFER keyboard navigation over mouse clicks (less error-prone):
+- PREFER accessibility targets when a listed control matches what you need:
+  ACTION: control N   (click listed control N; most reliable, preferred over raw coordinates)
+- PREFER keyboard navigation over mouse clicks when no listed control matches:
   - To open an app: press win, then type the app name, then press enter.
   - To save: press ctrl+s.
   - To close: press alt+f4.
-- Only use mouse clicks when keyboard cannot do the job:
+- Only use raw mouse clicks when no listed control and no keyboard shortcut fits:
   ACTION: click X Y   (click at pixel coordinates X Y)
 - Other actions:
   ACTION: type "text"
@@ -83,7 +89,8 @@ RULES:
   reply: ACTION: wait   (wait for screen to change, then re-check)
 - If the screen shows something unexpected (wrong app, error dialog, etc.),
   reply: ACTION: wrong_screen  DESCRIPTION of what you see instead.
-- NEVER guess coordinates. If you can't see the target, say wait or wrong_screen.
+- NEVER guess coordinates. If a matching control is listed, use ACTION: control N.
+  If you can't see the target, say wait or wrong_screen.
 - Coordinates are in pixels of the full virtual screen (typically 0..1920 x, 0..1080 y).
 - Be very conservative: it's much better to wait than to click the wrong thing.
 - When in doubt, use keyboard navigation instead of clicking.
@@ -95,13 +102,19 @@ def _openrouter_key() -> str:
     return OPENROUTER_API_KEY
 
 
-async def _vision_request(image_b64: str, task: str, previous: list[str]) -> dict[str, Any]:
+async def _vision_request(
+    image_b64: str,
+    task: str,
+    previous: list[str],
+    controls: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Send a screenshot to OpenRouter vision model and get the next action."""
     if not _openrouter_key():
         return {"action": "error", "detail": "No OpenRouter API key available."}
 
     prev_txt = "\n".join(f"- {a}" for a in previous) if previous else "(none yet)"
-    prompt = VERIFY_PROMPT.format(task=task, previous=prev_txt)
+    controls_txt = opensky.format_controls(controls or [])
+    prompt = VERIFY_PROMPT.format(task=task, previous=prev_txt, controls=controls_txt)
 
     payload = {
         "model": VISION_MODEL,
@@ -122,8 +135,6 @@ async def _vision_request(image_b64: str, task: str, previous: list[str]) -> dic
         "max_tokens": 500,
         "temperature": 0.3,
     }
-
-    import httpx
 
     try:
         async with httpx.AsyncClient(timeout=60) as client:
@@ -150,6 +161,13 @@ async def _vision_request(image_b64: str, task: str, previous: list[str]) -> dic
     if m:
         action = m.group(1).lower()
         detail = (m.group(2) or "").strip()
+        # Tolerate "click control 3" / "control #3".
+        cm = re.match(r"(?i)^(?:control\s*#?\s*|#)(.+)$", detail)
+        if action == "click" and cm:
+            action = "control"
+            detail = cm.group(1).strip()
+        elif action == "control":
+            detail = re.sub(r"(?i)^#\s*", "", detail)
     else:
         # Fallback: try to interpret the whole response.
         c = content.lower().strip()
@@ -534,15 +552,21 @@ async def run_verified_task(
 
     try:
         while steps_taken < max_steps:
-            # --- Step 1: screenshot before acting ---
-            before = await capture_screenshot(f"verify-before-{steps_taken}.png")
-            STATE["message"] = f"Step {steps_taken + 1}: capturing screen..."
+            # --- Step 1: screenshot + accessibility snapshot before acting ---
+            before, controls = await asyncio.gather(
+                capture_screenshot(f"verify-before-{steps_taken}.png"),
+                opensky.async_snapshot_active_window(),
+            )
+            STATE["message"] = (
+                f"Step {steps_taken + 1}: capturing screen "
+                f"({len(controls)} accessibility controls)..."
+            )
             STATE["updated_at"] = time.time()
             await emit({"kind": "progress", "text": STATE["message"]})
 
             # --- Step 2: ask vision model what to do ---
             b64 = image_to_b64(before)
-            decision = await _vision_request(b64, task, previous_actions)
+            decision = await _vision_request(b64, task, previous_actions, controls)
             action = decision.get("action", "error")
             detail = decision.get("detail", "")
             STATE["message"] = f"Verifier: {action} {detail}".strip()
@@ -577,17 +601,46 @@ async def run_verified_task(
             executed = False
             for attempt in range(max_retries_per_step):
                 try:
-                    if action == "click":
+                    if action in ("control", "click_control"):
+                        resolved = opensky.resolve_control(controls, detail)
+                        if not resolved:
+                            STATE["error"] = (
+                                f"Accessibility control not found: {detail} "
+                                f"(snapshot had {len(controls)} controls)"
+                            )
+                            STATE["status"] = "failed"
+                            break
+                        num, ctrl = resolved
+                        x, y = ctrl["cx"], ctrl["cy"]
+                        move_to(x, y)
+                        time.sleep(0.05)
+                        click(x, y)
+                        previous_actions.append(
+                            f'control {num} {ctrl["role"]} "{ctrl["name"]}" at {x} {y}'
+                        )
+                        executed = True
+                    elif action == "click":
                         m = re.match(r"(\d+)\s+(\d+)", detail or "")
                         if not m:
                             STATE["error"] = f"Verifier gave click without coordinates: {detail}"
                             STATE["status"] = "failed"
                             break
                         x, y = int(m.group(1)), int(m.group(2))
+                        # opensky-style local targeting shortcut: if the point
+                        # lies inside an accessible control, snap to its center
+                        # so the click is confirmed before it happens.
+                        hit = opensky.control_containing(controls, x, y)
+                        if hit:
+                            num, ctrl = hit
+                            x, y = ctrl["cx"], ctrl["cy"]
+                            previous_actions.append(
+                                f'click control {num} {ctrl["role"]} "{ctrl["name"]}" at {x} {y}'
+                            )
+                        else:
+                            previous_actions.append(f"click {x} {y}")
                         move_to(x, y)
                         time.sleep(0.05)
                         click(x, y)
-                        previous_actions.append(f"click {x} {y}")
                         executed = True
                     elif action == "type":
                         m = re.match(r'^"(.+)"$', detail or "")
