@@ -3318,6 +3318,52 @@ let waRetry = null;
 let waConnected = false;
 let waQr = null;
 let waWantQr = false;
+let waState = "idle"; // idle|connecting|requesting-qr|qr-ready|connected|syncing|done|error
+
+function $wa(id) { return document.getElementById(id); }
+
+function setWaStatus(text, showSpinner) {
+  const el = $wa("wa-status-text");
+  const spin = $wa("wa-spinner");
+  if (el) el.textContent = text;
+  if (spin) spin.style.display = showSpinner ? "block" : "none";
+}
+
+function showWaSection(section) {
+  // section: 'status' | 'qr' | 'done' | 'buttons'
+  const qrContainer = $wa("whatsapp-qr-container");
+  const qrImg = $wa("whatsapp-qr-img");
+  const ph = $wa("whatsapp-qr-placeholder");
+  const btnRow = $wa("wa-button-row");
+  const done = $wa("wa-done");
+  if (qrContainer) qrContainer.style.display = section === "qr" ? "block" : "none";
+  if (qrImg) { qrImg.style.display = "none"; qrImg.src = ""; }
+  if (ph) ph.style.display = section === "status" ? "block" : "none";
+  if (btnRow) btnRow.style.display = section === "buttons" ? "flex" : "none";
+  if (done) done.style.display = section === "done" ? "block" : "none";
+}
+
+function closeWhatsAppModal() {
+  waWantQr = false;
+  waState = "idle";
+  const modal = $wa("whatsapp-modal");
+  if (modal) modal.classList.add("hidden");
+  showWaSection("status");
+  setWaStatus("Initializing…", false);
+}
+
+function openWhatsAppModal() {
+  const modal = $wa("whatsapp-modal");
+  if (modal) modal.classList.remove("hidden");
+  waQr = null;
+  waState = "connecting";
+  setWaStatus("Connecting to WhatsApp bridge…", true);
+  showWaSection("status");
+  $wa("whatsapp-qr-img").style.display = "none";
+  $wa("whatsapp-qr-img").src = "";
+  $wa("wa-done").style.display = "none";
+  connectWsWhatsApp();
+}
 
 function connectWsWhatsApp() {
   if (wsWhatsApp && wsWhatsApp.readyState <= 1) return;
@@ -3329,8 +3375,11 @@ function connectWsWhatsApp() {
   wsWhatsApp.onopen = () => {
     console.log("[whatsapp] WebSocket connected to bridge");
     clearTimeout(waRetry);
-    // Never request the QR on page load; only continue a request the user
-    // already started by clicking "Connect Mobile Device".
+    waState = "requesting-qr";
+    setWaStatus("Requesting QR code…", true);
+    showWaSection("status");
+    // Only request QR if the user opened the modal (waWantQr) or if we
+    // are mid-flow. A plain page-load WS open must not auto-request QR.
     if (waWantQr) requestWhatsAppQr();
   };
   wsWhatsApp.onmessage = (ev) => {
@@ -3338,21 +3387,33 @@ function connectWsWhatsApp() {
     try { data = JSON.parse(ev.data); } catch { return; }
     if (data.type === "qr") {
       waQr = data.qr;
-      const img = $("#whatsapp-qr-img");
+      waState = "qr-ready";
+      setWaStatus("QR code ready — scan with your phone", false);
+      showWaSection("qr");
+      const img = $wa("whatsapp-qr-img");
       if (img && data.qr) { img.src = data.qr; img.style.display = "block"; }
-      const ph = $("#whatsapp-qr-placeholder");
-      if (ph) ph.style.display = "none";
+      showWaSection("buttons");
     } else if (data.type === "ready") {
-      // WhatsApp is connected - hide QR modal
+      // WhatsApp client is linked and ready
       waConnected = true;
       waWantQr = false;
-      const modal = $("#whatsapp-modal");
-      if (modal) modal.classList.add("hidden");
-      const img = $("#whatsapp-qr-img");
-      if (img) { img.style.display = "none"; img.src = ""; }
-      const ph = $("#whatsapp-qr-placeholder");
-      if (ph) { ph.style.display = "none"; }
-      toast("WhatsApp connected", "ok");
+      waState = "connected";
+      setWaStatus("WhatsApp connected — syncing contacts & groups…", true);
+      showWaSection("status");
+      // Fetch contacts + groups so the directory is ready, then auto-close.
+      syncWhatsappDirectory().then(() => {
+        waState = "done";
+        setWaStatus("Connected & synced", false);
+        showWaSection("done");
+        // Auto-close after a short moment so the user sees confirmation.
+        setTimeout(() => { closeWhatsAppModal(); }, 1500);
+      }).catch(() => {
+        // Even if sync fails, WhatsApp is connected; close the modal.
+        waState = "done";
+        setWaStatus("Connected (sync skipped)", false);
+        showWaSection("done");
+        setTimeout(() => { closeWhatsAppModal(); }, 1500);
+      });
     } else if (data.type === "incoming_message") {
       const from = data.from || "Unknown";
       const text = data.text || "";
@@ -3366,9 +3427,34 @@ function connectWsWhatsApp() {
     wsWhatsApp = null;
     waConnected = false;
     clearTimeout(waRetry);
+    if (waState !== "done") {
+      setWaStatus("Bridge disconnected — retrying…", false);
+      showWaSection("buttons");
+    }
     waRetry = setTimeout(connectWsWhatsApp, 4000);
   };
   wsWhatsApp.onerror = () => {};
+}
+
+async function syncWhatsappDirectory() {
+  // Ask the bridge for contacts + groups so PIXI's directory is warm.
+  if (!wsWhatsApp || wsWhatsApp.readyState !== WebSocket.OPEN) return;
+  return new Promise((resolve) => {
+    const rid = Math.random().toString(36).slice(2);
+    const timeout = setTimeout(() => { resolve(); }, 8000);
+    const handler = (ev) => {
+      try {
+        const d = JSON.parse(ev.data);
+        if (d.type === "contacts_result" && d.request_id === rid) {
+          clearTimeout(timeout);
+          wsWhatsApp.removeEventListener("message", handler);
+          resolve();
+        }
+      } catch {}
+    };
+    wsWhatsApp.addEventListener("message", handler);
+    wsWhatsApp.send(JSON.stringify({ type: "get_contacts", request_id: rid }));
+  });
 }
 
 function sendWhatsAppMessage(to, text) {
@@ -3379,15 +3465,9 @@ function sendWhatsAppMessage(to, text) {
   wsWhatsApp.send(JSON.stringify({ type: "send_message", to, text }));
 }
 
-function closeWhatsAppModal() {
-  waWantQr = false;
-  const modal = $("#whatsapp-modal");
-  if (modal) modal.classList.add("hidden");
-}
-
 function requestWhatsAppQr() {
   waWantQr = true;
-  const ph = $("#whatsapp-qr-placeholder");
+  const ph = $wa("whatsapp-qr-placeholder");
   if (!wsWhatsApp || wsWhatsApp.readyState > 1) connectWsWhatsApp();
   if (wsWhatsApp && wsWhatsApp.readyState === WebSocket.OPEN) {
     try { wsWhatsApp.send(JSON.stringify({ type: "get_qr" })); } catch {}
@@ -3406,20 +3486,8 @@ function requestWhatsAppQr() {
   }
 }
 
-function openWhatsAppModal() {
-  const modal = $("#whatsapp-modal");
-  const img = $("#whatsapp-qr-img");
-  const ph = $("#whatsapp-qr-placeholder");
-  if (modal) modal.classList.remove("hidden");
-  if (img && waQr) {
-    img.src = waQr;
-    img.style.display = "block";
-    if (ph) ph.style.display = "none";
-  } else if (ph) {
-    ph.style.display = "block";
-    ph.textContent = "Waiting for WhatsApp QR… make sure the bridge is running.";
-  }
-  requestWhatsAppQr();
+function stopClock() {
+  clearInterval(S.clockTimer);
 }
 
 function stopClock() {
