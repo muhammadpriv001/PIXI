@@ -15,6 +15,7 @@ import httpx
 
 from . import db
 
+CONTACTS_SCOPE = "https://www.googleapis.com/auth/contacts.readonly"
 SCOPES = [
     "openid",
     "https://www.googleapis.com/auth/userinfo.email",
@@ -22,6 +23,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar.events.readonly",
     "https://www.googleapis.com/auth/calendar.readonly",
     "https://www.googleapis.com/auth/gmail.readonly",
+    CONTACTS_SCOPE,
 ]
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -29,6 +31,7 @@ USERINFO_URL = "https://openidconnect.googleapis.com/v1/userinfo"
 CAL_EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 GMAIL_LIST_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 GMAIL_MSG_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/{id}"
+PEOPLE_CONNECTIONS_URL = "https://people.googleapis.com/v1/people/me/connections"
 
 
 def _settings() -> dict[str, str]:
@@ -45,6 +48,11 @@ def connected() -> bool:
     return bool(s.get("google_refresh_token"))
 
 
+def _has_scope(s: dict[str, str], scope: str) -> bool:
+    granted = (s.get("google_scopes") or "").split()
+    return scope in granted
+
+
 def status() -> dict[str, Any]:
     s = _settings()
     return {
@@ -52,6 +60,7 @@ def status() -> dict[str, Any]:
         "connected": connected(),
         "email": s.get("google_email", ""),
         "has_client": bool(s.get("google_client_id")),
+        "contacts_scope": _has_scope(s, CONTACTS_SCOPE),
     }
 
 
@@ -105,6 +114,10 @@ async def exchange_code(code: str, redirect_uri: str) -> dict[str, Any]:
             db.set_setting(conn, "google_token_expiry", str(int(time.time()) + int(data.get("expires_in", 3600)) - 60))
         if email:
             db.set_setting(conn, "google_email", email)
+        # Remember which scopes were actually granted so PIXI can tell the user
+        # when a reconnect is needed after new scopes (e.g. Contacts) are added.
+        granted = str(data.get("scope") or "").strip() or " ".join(SCOPES)
+        db.set_setting(conn, "google_scopes", granted)
     db.log_event("google.connected", {"email": email, "has_refresh": bool(refresh)})
     return {"ok": True, "email": email, "connected": True}
 
@@ -206,8 +219,74 @@ async def list_recent_emails(max_items: int = 5) -> list[dict[str, Any]]:
     return out
 
 
+async def list_contacts(max_items: int = 5000) -> list[dict[str, Any]]:
+    """Fetch the connected Google account's contacts (People API connections).
+
+    Returns a list of ``{id, name, phones, emails}`` dicts.  Raises
+    ``RuntimeError`` when the account is not connected or was authorised before
+    the Contacts scope was added (user must reconnect Google once).
+    """
+    if not connected():
+        raise RuntimeError("Google account not connected.")
+    token = await _access_token()
+    headers = {"Authorization": f"Bearer {token}"}
+    out: list[dict[str, Any]] = []
+    page_token = ""
+    async with httpx.AsyncClient(timeout=25) as client:
+        for _page in range(10):
+            params: dict[str, str] = {
+                "personFields": "names,phoneNumbers,emailAddresses",
+                "pageSize": "1000",
+                "sortOrder": "LAST_MODIFIED_DESCENDING",
+            }
+            if page_token:
+                params["pageToken"] = page_token
+            r = await client.get(PEOPLE_CONNECTIONS_URL, params=params, headers=headers)
+            if r.status_code >= 400:
+                detail = r.text[:300]
+                if r.status_code == 403 and ("insufficient" in detail.lower() or "scope" in detail.lower()):
+                    raise RuntimeError(
+                        "Google Contacts permission is missing. Reconnect Google in Settings to grant contacts access."
+                    )
+                raise RuntimeError(f"Google Contacts fetch failed: {detail}")
+            data = r.json() or {}
+            for person in data.get("connections") or []:
+                names = person.get("names") or []
+                name = ""
+                for n in names:
+                    if n.get("displayName"):
+                        name = str(n["displayName"]).strip()
+                        if n.get("metadata", {}).get("primary"):
+                            break
+                phones = []
+                for p in person.get("phoneNumbers") or []:
+                    val = str(p.get("value") or "").strip()
+                    if val and val not in phones:
+                        phones.append(val)
+                emails = []
+                for e in person.get("emailAddresses") or []:
+                    val = str(e.get("value") or "").strip()
+                    if val and val not in emails:
+                        emails.append(val)
+                if not name and not phones and not emails:
+                    continue
+                out.append({
+                    "id": str(person.get("resourceName") or ""),
+                    "name": name,
+                    "phones": phones,
+                    "emails": emails,
+                })
+                if len(out) >= max_items:
+                    return out
+            page_token = str(data.get("nextPageToken") or "")
+            if not page_token:
+                break
+    return out
+
+
 def disconnect() -> None:
     with db.connect() as conn:
-        for k in ("google_refresh_token", "google_access_token", "google_token_expiry", "google_email"):
+        for k in ("google_refresh_token", "google_access_token", "google_token_expiry",
+                  "google_email", "google_scopes"):
             conn.execute("delete from settings where key=?", (k,))
     db.log_event("google.disconnected", {})

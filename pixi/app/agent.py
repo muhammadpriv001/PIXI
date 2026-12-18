@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import config, db, events, freefall, freefall_verify, google, grok, memory, tools
+from . import config, db, events, freefall, freefall_verify, google, grok, memory, tools, whatsapp
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -1582,6 +1582,14 @@ def _looks_like_pc_control(text: str) -> bool:
     low = (text or "").strip().lower()
     if not low:
         return False
+    # WhatsApp messages/scheduling/contacts go through the direct bridge tool,
+    # never through screen control. If an intent reaches this point (e.g. the
+    # parser was unavailable), keep it out of Freefall so it cannot click
+    # around in WhatsApp.
+    if re.search(r"\b(whatsapp|wa)\b", low) and re.search(
+        r"\b(send|text|message|msg|schedule|scheduled|contact|contacts|group|groups)\b", low
+    ):
+        return False
     # Coding / file / terminal jobs stay with opencode.
     if re.search(r"\b(code|coding|script|repository|repo|refactor|bug|compile|unit test|git|powershell|terminal|file content|read file|write file)\b", low):
         # An explicit Freefall request still uses Freefall.
@@ -2128,10 +2136,32 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
 
 async def respond(text: str, persona_id: str | None = None,
                   lang: str = "auto", allow_tools: bool = True,
-                  mood_info: dict[str, Any] | None = None) -> dict[str, Any]:
+                  mood_info: dict[str, Any] | None = None,
+                  context_key: str = "") -> dict[str, Any]:
     main = persona(persona_id)
     persona_id = str(main["id"])
     await _add("user", text, persona_id)
+
+    # WhatsApp requests (send / schedule / contacts / numbered disambiguation
+    # pick) are handled directly through the bridge — never via Freefall.
+    try:
+        wa_result = await whatsapp.maybe_handle(text, context_key=context_key)
+    except Exception:
+        log.warning("whatsapp intent handling failed", exc_info=True)
+        wa_result = None
+    if wa_result is not None:
+        wa_reply = str(wa_result.get("reply") or "").strip() or "Okay."
+        await _add("assistant", wa_reply, persona_id)
+        model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
+        return {
+            "reply": wa_reply,
+            "persona": main,
+            "persona_id": persona_id,
+            "tools": ["whatsapp"],
+            "model": model_used,
+            "error": "" if wa_result.get("ok", True) else str(wa_result.get("error") or ""),
+            "whatsapp": wa_result,
+        }
 
     roster = all_personas()
     if not roster:

@@ -16,6 +16,9 @@ import asyncio
 import json
 import logging
 import os
+import re
+import uuid
+from typing import Any
 
 import websockets
 from websockets.exceptions import ConnectionClosed
@@ -29,8 +32,11 @@ WS_PORT = int(os.environ.get("WHATSAPP_WS_PORT") or "8766")
 
 SERVER: "websockets.WebSocketServer | None" = None
 BRIDGE_WS = None
+BRIDGE_READY = False
 UI_CLIENTS: set = set()
 CLIENT_LOCK = asyncio.Lock()
+# request_id -> future waiting for a bridge reply (send_result / contacts_result)
+PENDING: dict[str, asyncio.Future] = {}
 
 
 async def _broadcast_ui(payload: dict) -> None:
@@ -57,6 +63,39 @@ async def _forward_to_bridge(payload: dict) -> None:
         log.exception("failed to forward message to WhatsApp bridge")
 
 
+def is_bridge_ready() -> bool:
+    """True when the Node bridge is connected AND WhatsApp client is ready."""
+    return BRIDGE_WS is not None and BRIDGE_READY
+
+
+async def bridge_request(payload: dict[str, Any], timeout: float = 30.0) -> dict[str, Any]:
+    """Send a request to the bridge and await its correlated reply.
+
+    Raises ``RuntimeError`` when the bridge is disconnected or does not reply
+    in time.  The returned dict is the full reply object (``ok``/``error``...).
+    """
+    ws = BRIDGE_WS
+    if ws is None:
+        raise RuntimeError("WhatsApp bridge is not connected. Open PIXI and click Connect Mobile Device if it is not linked.")
+    request_id = uuid.uuid4().hex
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    PENDING[request_id] = fut
+    msg = dict(payload)
+    msg["request_id"] = request_id
+    try:
+        await ws.send(json.dumps(msg))
+    except Exception as exc:
+        PENDING.pop(request_id, None)
+        raise RuntimeError(f"Could not reach the WhatsApp bridge: {exc}") from exc
+    try:
+        return await asyncio.wait_for(fut, timeout)
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError("The WhatsApp bridge did not respond in time.") from exc
+    finally:
+        PENDING.pop(request_id, None)
+
+
 async def _handle_ui(websocket) -> None:
     """Browser UI connection: only relays requests to the Node bridge."""
     UI_CLIENTS.add(websocket)
@@ -81,11 +120,12 @@ async def _handle_ui(websocket) -> None:
 
 async def _handle_bridge(websocket) -> None:
     """Node.js bridge connection: QR/ready events and incoming messages."""
-    global BRIDGE_WS
+    global BRIDGE_WS, BRIDGE_READY
 
     async with CLIENT_LOCK:
         old = BRIDGE_WS
         BRIDGE_WS = websocket
+        BRIDGE_READY = False
     if old is not None and old is not websocket:
         try:
             await old.close()
@@ -102,8 +142,25 @@ async def _handle_bridge(websocket) -> None:
 
             kind = data.get("type")
 
-            # QR / ready events are pure UI notifications.
-            if kind in ("qr", "ready", "status"):
+            # Correlated RPC replies from the bridge.
+            if kind in ("send_result", "contacts_result"):
+                rid = str(data.get("request_id") or "")
+                fut = PENDING.get(rid) if rid else None
+                if fut is not None and not fut.done():
+                    fut.set_result(data)
+                continue
+
+            if kind == "ready":
+                BRIDGE_READY = True
+                await _broadcast_ui(data)
+                continue
+
+            if kind == "status":
+                await _broadcast_ui(data)
+                continue
+
+            # QR events are pure UI notifications.
+            if kind == "qr":
                 await _broadcast_ui(data)
                 continue
 
@@ -134,18 +191,24 @@ async def _handle_bridge(websocket) -> None:
                     persona_id="pixi",
                     lang="auto",
                     allow_tools=True,
+                    context_key=f"whatsapp:{from_id}",
                 )
             )
-            try:
-                ack = await agent.quick_ack(text)
-            except Exception:
-                ack = ""
-            if ack:
-                await _forward_to_bridge({
-                    "type": "send_message",
-                    "to": from_id,
-                    "text": ack,
-                })
+            # Bare numbers (contact disambiguation picks) reply instantly with
+            # the final result; no need for a separate "working on it" ack.
+            bare_pick = bool(re.fullmatch(r"\s*\d{1,2}\s*[\.\)]?\s*", text or ""))
+            ack = ""
+            if not bare_pick:
+                try:
+                    ack = await agent.quick_ack(text)
+                except Exception:
+                    ack = ""
+                if ack:
+                    await _forward_to_bridge({
+                        "type": "send_message",
+                        "to": from_id,
+                        "text": ack,
+                    })
 
             # Wait for the task to finish and send the final structured reply.
             try:
@@ -167,6 +230,12 @@ async def _handle_bridge(websocket) -> None:
         async with CLIENT_LOCK:
             if BRIDGE_WS is websocket:
                 BRIDGE_WS = None
+                BRIDGE_READY = False
+        # Fail any in-flight RPCs so callers don't hang until timeout.
+        for rid, fut in list(PENDING.items()):
+            if not fut.done():
+                fut.set_exception(RuntimeError("WhatsApp bridge disconnected."))
+            PENDING.pop(rid, None)
     log.info("WhatsApp bridge disconnected")
 
 
@@ -204,7 +273,7 @@ async def start() -> None:
 
 async def stop() -> None:
     """Stop the WebSocket server."""
-    global SERVER, BRIDGE_WS
+    global SERVER, BRIDGE_WS, BRIDGE_READY
     if SERVER is not None:
         SERVER.close()
         await SERVER.wait_closed()
@@ -215,12 +284,17 @@ async def stop() -> None:
         except Exception:
             pass
     UI_CLIENTS.clear()
+    for rid, fut in list(PENDING.items()):
+        if not fut.done():
+            fut.set_exception(RuntimeError("WhatsApp WS server stopped."))
+        PENDING.pop(rid, None)
     if BRIDGE_WS is not None:
         try:
             await BRIDGE_WS.close()
         except Exception:
             pass
         BRIDGE_WS = None
+    BRIDGE_READY = False
 
 
 def is_running() -> bool:

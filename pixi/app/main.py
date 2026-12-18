@@ -20,6 +20,7 @@ import shutil
 import socket
 import subprocess
 import time
+from datetime import datetime
 
 log = logging.getLogger("pixi.main")
 from pathlib import Path
@@ -32,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, freefall, freefall_verify, whatsapp_ws_server, whatsapp_bridge, whatsapp
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -316,6 +317,11 @@ async def _startup() -> None:
         whatsapp_bridge.start()
     except Exception:
         pass
+    # Scheduled WhatsApp messages are sent by this loop when they come due.
+    try:
+        whatsapp.start_scheduler()
+    except Exception:
+        pass
 
 
 @app.on_event("shutdown")
@@ -326,6 +332,10 @@ async def _shutdown() -> None:
         pass
     try:
         await freefall_verify.stop_all()
+    except Exception:
+        pass
+    try:
+        await whatsapp.stop_scheduler()
     except Exception:
         pass
     try:
@@ -418,7 +428,64 @@ def whatsapp_status() -> dict[str, Any]:
         "ws_port": int(os.environ.get("WHATSAPP_WS_PORT") or "8766"),
         "bridge_running": whatsapp_bridge.is_running(),
         "bridge_connected": whatsapp_ws_server.has_bridge(),
+        "bridge_ready": whatsapp_ws_server.is_bridge_ready(),
+        **whatsapp.status(),
     }
+
+
+@app.get("/api/whatsapp/scheduled")
+def whatsapp_scheduled(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "items": whatsapp.list_scheduled_messages(include_done=True)}
+
+
+class WhatsAppScheduleIn(BaseModel):
+    to: str = ""
+    message: str = ""
+    when_ts: float | None = None
+    when: str = ""
+    target_jid: str = ""
+    target_name: str = ""
+
+
+@app.post("/api/whatsapp/schedule")
+async def whatsapp_schedule_create(body: WhatsAppScheduleIn,
+                                   token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    msg = (body.message or "").strip()
+    if not msg:
+        raise HTTPException(400, "message required")
+    if body.target_jid:
+        due = int(body.when_ts or 0)
+        if not due and body.when:
+            try:
+                dt = datetime.fromisoformat(body.when.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.astimezone()
+                due = int(dt.timestamp())
+            except Exception:
+                raise HTTPException(400, "Invalid schedule time.")
+        if due <= int(time.time()):
+            raise HTTPException(400, "Schedule time must be in the future.")
+        row = whatsapp.schedule_message_row(body.target_jid, body.target_name or body.target_jid, msg, due)
+        return {"ok": True, **row}
+    res = await whatsapp.tool_schedule(body.to, msg, float(body.when_ts or 0))
+    return res
+
+
+@app.post("/api/whatsapp/scheduled/cancel")
+async def whatsapp_scheduled_cancel(body: dict[str, Any], token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return whatsapp.cancel_scheduled_reply(str(body.get("which") or body.get("id") or ""))
+
+
+@app.get("/api/whatsapp/contacts")
+async def whatsapp_contacts_api(q: str = "", kind: str = "all",
+                                token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    if kind == "groups":
+        return await whatsapp.list_groups_reply(q)
+    return await whatsapp.list_contacts_reply(q)
 
 
 # --------------------------------------------------------------------------- #
@@ -2206,6 +2273,16 @@ async def google_emails(token: str = Header("", alias="X-Pixi-Token")) -> dict[s
     try:
         items = await google.list_recent_emails(8)
         return {"ok": True, "items": items}
+    except Exception as exc:
+        return {"ok": False, "error": str(exc), "items": []}
+
+
+@app.get("/api/google/contacts")
+async def google_contacts(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    try:
+        items = await google.list_contacts()
+        return {"ok": True, "items": items, "count": len(items)}
     except Exception as exc:
         return {"ok": False, "error": str(exc), "items": []}
 

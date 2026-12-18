@@ -174,6 +174,22 @@ create table if not exists approvals (
   decided_at integer
 );
 
+create table if not exists scheduled_messages (
+  id integer primary key,
+  channel text not null default 'whatsapp',
+  target_jid text not null,
+  target_name text not null default '',
+  body text not null,
+  due_at integer not null,
+  status text not null default 'pending',
+  attempts integer not null default 0,
+  last_error text not null default '',
+  source_key text not null default '',
+  created_at integer not null,
+  sent_at integer
+);
+create index if not exists scheduled_messages_due on scheduled_messages(status, due_at);
+
 -- Who the user is: name, how they want to be addressed, etc.
 create table if not exists user_profile (
   id integer primary key,
