@@ -145,6 +145,17 @@ def any_face() -> bool:
     return bool(_templates())
 
 
+def profiles() -> list[dict[str, Any]]:
+    """Every enrolled face profile with its template count."""
+    with db.connect() as conn:
+        rows = conn.execute(
+            """select p.id, p.name, count(f.id) as templates
+               from profiles p left join face_templates f on f.profile_id = p.id
+               where p.kind='face' group by p.id order by p.created_at"""
+        ).fetchall()
+    return [{"id": r["id"], "name": r["name"], "templates": int(r["templates"] or 0)} for r in rows]
+
+
 def enroll(name: str, images: list[bytes]) -> dict[str, Any]:
     if len(images) < 2:
         raise ValueError("Capture at least 2 photos from slightly different angles.")

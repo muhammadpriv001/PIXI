@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
-<link rel="stylesheet" href="/static/style.css?v=7.0" />
+<link rel="stylesheet" href="/static/style.css?v=7.1" />
 <link rel="icon" href="/static/favicon.png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" sizes="180x180" />
 </head>
@@ -539,7 +539,7 @@
       <section>
         <h3>Voice identity</h3>
         <div id="voice-profiles" class="profiles"></div>
-        <div class="row">
+        <div class="row field-row">
           <label class="field grow"><span>Enroll a new voice</span><input id="voice-new-name" placeholder="Name" /></label>
           <button class="btn" id="voice-new-record">Record 3 samples</button>
         </div>
@@ -560,6 +560,7 @@
 
       <section>
         <h3>Face identity</h3>
+        <div id="face-profiles" class="profiles"></div>
         <div class="row">
           <button class="btn" id="face-models">Download face models</button>
           <button class="btn" id="face-enroll">Enroll my face</button>
@@ -827,7 +828,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.12"></script>
+<script src="/static/app.js?v=7.13"></script>
 </body>
 </html>
 

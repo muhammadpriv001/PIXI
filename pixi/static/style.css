@@ -53,6 +53,9 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
 .row.center { justify-content: center; }
 .row.end { justify-content: flex-end; }
+.row.field-row { align-items: flex-end; }
+.row.field-row .field input { height: 36px; box-sizing: border-box; }
+.row.field-row .btn { height: 36px; box-sizing: border-box; padding-top: 0; padding-bottom: 0; white-space: nowrap; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--danger); display: inline-block; box-shadow: 0 0 10px var(--danger); }
 
 /* ---------------------------------- buttons -------------------------------- */
@@ -742,6 +745,11 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .profiles { display: flex; flex-direction: column; gap: 5px; }
 .profile-row { display: flex; align-items: center; gap: 8px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px; font-size: 12px; background: rgba(7, 19, 28, 0.6); }
 .profile-row .pill { margin-left: auto; }
+.profile-row .profile-info { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.profile-row .profile-info b { font-size: 12.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.profile-row .profile-actions { display: flex; gap: 6px; margin-left: auto; }
+.profile-row .profile-actions .icon-btn { width: 27px; height: 27px; border-radius: 8px; }
+.profile-row .profile-actions .icon-btn svg { width: 14px; height: 14px; }
 .memory-stats { display: flex; gap: 8px; }
 .mem-stat { flex: 1; border: 1px solid var(--line); border-radius: 10px; padding: 8px; text-align: center; background: rgba(8, 22, 32, 0.6); }
 .mem-stat b { display: block; font-size: 17px; color: var(--accent); }

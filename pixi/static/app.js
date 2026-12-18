@@ -2827,6 +2827,49 @@ function bindHubGestures() { /* no-op: Three.js iframe handles interaction */ }
 /* ------------------------------------------------------------------ */
 /* settings + personas editors */
 /* ------------------------------------------------------------------ */
+const PENCIL_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20h4l10.5-10.5a2.1 2.1 0 0 0-3-3L5 17v3Z"/><path d="M13.5 6.5l3 3"/></svg>';
+const TRASH_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16"/><path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/><path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12"/><path d="M10 11v6M14 11v6"/></svg>';
+
+function renderIdentityList(box, items, kind, subFn) {
+  if (!box) return;
+  box.innerHTML = "";
+  if (!items.length) {
+    box.innerHTML = `<p class="muted small">${kind === "voice" ? "No voice profiles yet." : "No face profiles enrolled yet."}</p>`;
+    return;
+  }
+  for (const item of items) {
+    const el = document.createElement("div");
+    el.className = "profile-row";
+    el.innerHTML = `<div class="profile-info"><b>${escapeHtml(item.name)}</b><span class="muted small">${escapeHtml(subFn(item))}</span></div>
+      <div class="profile-actions">
+        <button class="icon-btn tiny-btn" type="button" data-rename title="Rename" aria-label="Rename">${PENCIL_SVG}</button>
+        <button class="icon-btn tiny-btn danger" type="button" data-delete title="Delete" aria-label="Delete">${TRASH_SVG}</button>
+      </div>`;
+    el.querySelector("[data-rename]").onclick = async () => {
+      const next = prompt(`Rename ${kind} profile`, item.name);
+      const name = (next || "").trim();
+      if (!name || name === item.name) return;
+      try {
+        await api(`/api/${kind}/${item.id}/rename`, { method: "POST", body: JSON.stringify({ name }) });
+        toast("Renamed.", "ok");
+        await loadState().catch(() => {});
+        await openSettings();
+      } catch (err) { toast(err.message, "bad"); }
+    };
+    el.querySelector("[data-delete]").onclick = async () => {
+      const what = kind === "voice" ? "voiceprint samples" : "face templates";
+      if (!confirm(`Delete "${item.name}"? This removes its ${what}.`)) return;
+      try {
+        await api(`/api/${kind}/${item.id}`, { method: "DELETE" });
+        toast("Deleted.", "ok");
+        await loadState().catch(() => {});
+        await openSettings();
+      } catch (err) { toast(err.message, "bad"); }
+    };
+    box.appendChild(el);
+  }
+}
+
 async function openSettings() {
   try {
     const st = await api("/api/state");
@@ -2847,17 +2890,8 @@ async function openSettings() {
     if (fs) fs.textContent = st.face_models_ready
       ? (st.face_enrolled ? "Face models ready  /  face enrolled." : "Face models ready  /  not enrolled yet.")
       : "Face models not downloaded yet.";
-    const box = $("#voice-profiles");
-    if (box) {
-      box.innerHTML = "";
-      for (const v of st.voices || []) {
-        const el = document.createElement("div");
-        el.className = "profile-row";
-        el.innerHTML = `<b>${escapeHtml(v.name)}</b><span class="muted small">${v.samples || 0} samples</span><span class="pill">enrolled</span>`;
-        box.appendChild(el);
-      }
-      if (!st.voices?.length) box.innerHTML = `<p class="muted small">No voice profiles yet.</p>`;
-    }
+    renderIdentityList($("#voice-profiles"), st.voices || [], "voice", (v) => `${v.samples || 0} samples`);
+    renderIdentityList($("#face-profiles"), st.faces || [], "face", (f) => `${f.templates || 0} face template${f.templates === 1 ? "" : "s"}`);
     const mem = $("#memory-db-info"); if (mem) mem.textContent = `${st.stats?.memories ?? 0} memories  /  ${st.stats?.turns ?? 0} turns  /  local SQLite`;
     $("#settings-modal").classList.remove("hidden");
   } catch (err) { toast(err.message, "bad"); }

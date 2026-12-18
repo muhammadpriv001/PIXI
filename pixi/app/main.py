@@ -634,6 +634,7 @@ def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
             "google_configured": google.configured(),
         },
         "voices": voice.enrolled(),
+        "faces": face.profiles(),
         "voice_dir": str(config.VOICE_DIR),
         "needs_setup": not voice.any_voice(),
         "onboarded": onboarded,
@@ -1337,9 +1338,54 @@ async def voice_enroll(
 @app.delete("/api/voice/{profile_id}")
 def voice_delete(profile_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
+    model_path = ""
     with db.connect() as conn:
-        conn.execute("delete from profiles where id=? and kind='voice'", (profile_id,))
+        row = conn.execute("select path from voice_models where profile_id=? limit 1", (profile_id,)).fetchone()
+        if row:
+            model_path = row["path"] or ""
+        conn.execute("delete from voice_models where profile_id=?", (profile_id,))
+        cur = conn.execute("delete from profiles where id=? and kind='voice'", (profile_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Voice profile not found.")
+    if model_path:
+        try:
+            p = Path(model_path).resolve()
+            root = config.VOICE_DIR.resolve()
+            if root in p.parents:
+                if p.is_file():
+                    p.unlink()
+                mdir = p.parent
+                meta = mdir.parent / "model_meta.json"
+                if meta.is_file():
+                    meta.unlink()
+                for d in (mdir, mdir.parent):
+                    try:
+                        if d != root and d.is_dir() and not any(d.iterdir()):
+                            d.rmdir()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    db.log_event("voice.delete", {"profile_id": profile_id})
     return {"ok": True}
+
+
+class RenameIn(BaseModel):
+    name: str = ""
+
+
+@app.post("/api/voice/{profile_id}/rename")
+def voice_rename(profile_id: str, body: RenameIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(400, "Name is required.")
+    with db.connect() as conn:
+        cur = conn.execute("update profiles set name=? where id=? and kind='voice'", (name, profile_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Voice profile not found.")
+    db.log_event("voice.rename", {"profile_id": profile_id, "name": name})
+    return {"ok": True, "name": name}
 
 
 # --------------------------------------------------------------------------- #
@@ -1366,6 +1412,32 @@ async def face_enroll(
     except Exception as exc:
         raise HTTPException(400, str(exc))
     return result
+
+
+@app.delete("/api/face/{profile_id}")
+def face_delete(profile_id: str, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        conn.execute("delete from face_templates where profile_id=?", (profile_id,))
+        cur = conn.execute("delete from profiles where id=? and kind='face'", (profile_id,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Face profile not found.")
+    db.log_event("face.delete", {"profile_id": profile_id})
+    return {"ok": True}
+
+
+@app.post("/api/face/{profile_id}/rename")
+def face_rename(profile_id: str, body: RenameIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(400, "Name is required.")
+    with db.connect() as conn:
+        cur = conn.execute("update profiles set name=? where id=? and kind='face'", (name, profile_id))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Face profile not found.")
+    db.log_event("face.rename", {"profile_id": profile_id, "name": name})
+    return {"ok": True, "name": name}
 
 
 @app.post("/api/profile/face")
