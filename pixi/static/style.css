@@ -213,6 +213,8 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .orb.listening { animation: pulse 1s infinite; }
 .orb.rec { animation: pulse 0.9s infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+.wa-spinner { width:32px;height:32px;border:3px solid rgba(246,199,106,0.25);border-top-color:#f6c76a;border-radius:50%;animation:spin 0.8s linear infinite;margin:0 auto 10px;display:inline-block; }
+.wa-ok { color:#22d3ee; font-size:28px; }
 @keyframes pulse {
   0%, 100% { box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.28); }
   50% { box-shadow: 0 0 0 22px rgba(34, 211, 238, 0); }
