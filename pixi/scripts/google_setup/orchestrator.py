@@ -21,6 +21,7 @@ SCOPES = [
     "https://www.googleapis.com/auth/calendar.events.readonly",
     "https://www.googleapis.com/auth/calendar.readonly",
     "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/contacts.readonly",
 ]
 
 STEPS = [
@@ -54,6 +55,17 @@ STEPS = [
         ],
     },
     {
+        "id": "people_api",
+        "title": "Enable People API (Google Contacts)",
+        "url": "https://console.cloud.google.com/apis/library/people.googleapis.com",
+        "instructions": [
+            "Make sure the same project is selected.",
+            "Click ENABLE (or leave it if already enabled).",
+            "This lets PIXI read your Google Contacts names, phone numbers and emails "
+            "so it can resolve \"message Ali\" to the right WhatsApp contact.",
+        ],
+    },
+    {
         "id": "consent",
         "title": "Configure OAuth consent screen",
         "url": "https://console.cloud.google.com/apis/credentials/consent",
@@ -65,6 +77,8 @@ STEPS = [
             "Save and continue.",
             "Scopes: add these (or continue and add later as needed):",
             *[f"  - {s}" for s in SCOPES],
+            "Make sure the Contacts scope https://www.googleapis.com/auth/contacts.readonly is included "
+            "so PIXI can read your Google contacts.",
             "If app is in Testing, add your own Google email as a Test user.",
             "Save.",
         ],
