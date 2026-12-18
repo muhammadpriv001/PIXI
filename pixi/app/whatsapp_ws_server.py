@@ -118,6 +118,69 @@ async def _handle_ui(websocket) -> None:
         log.info("PIXI UI disconnected from WhatsApp relay")
 
 
+async def _process_incoming_message(data: dict[str, Any]) -> None:
+    """Route one incoming PIXI-group message through the agent and reply via bridge."""
+    from_id = str(data.get("from", ""))
+    text = str(data.get("text", "")).strip()
+    group = str(data.get("group", ""))
+    if not text:
+        return
+    try:
+        log.info("WhatsApp message from %s in %s: %s", from_id, group or "PIXI", text[:120])
+
+        # Mirror the incoming message in the browser UI.
+        await _broadcast_ui({
+            "type": "incoming_message",
+            "from": from_id,
+            "text": text,
+            "group": group or "PIXI",
+        })
+
+        # Start the actual task immediately, and in parallel get a fast,
+        # natural LLM acknowledgement so the user knows PIXI picked it up.
+        task = asyncio.create_task(
+            agent.respond(
+                text,
+                persona_id="pixi",
+                lang="auto",
+                allow_tools=True,
+                context_key=f"whatsapp:{from_id}",
+            )
+        )
+        # Bare numbers (contact disambiguation picks) reply instantly with
+        # the final result; no need for a separate "working on it" ack.
+        bare_pick = bool(re.fullmatch(r"\s*\d{1,2}\s*[\.\)]?\s*", text or ""))
+        ack = ""
+        if not bare_pick:
+            try:
+                ack = await agent.quick_ack(text)
+            except Exception:
+                ack = ""
+            if ack:
+                await _forward_to_bridge({
+                    "type": "send_message",
+                    "to": from_id,
+                    "text": ack,
+                })
+
+        # Wait for the task to finish and send the final structured reply.
+        try:
+            reply = await task
+            reply_text = str(reply.get("reply") or "").strip()
+        except Exception as exc:
+            log.exception("agent reply failed")
+            reply_text = f"I had trouble replying: {str(exc)[:200]}"
+
+        if reply_text:
+            await _forward_to_bridge({
+                "type": "send_message",
+                "to": from_id,
+                "text": reply_text,
+            })
+    except Exception:
+        log.exception("failed to process incoming WhatsApp message")
+
+
 async def _handle_bridge(websocket) -> None:
     """Node.js bridge connection: QR/ready events and incoming messages."""
     global BRIDGE_WS, BRIDGE_READY
@@ -167,63 +230,11 @@ async def _handle_bridge(websocket) -> None:
             if kind != "incoming_message":
                 continue
 
-            from_id = str(data.get("from", ""))
-            text = str(data.get("text", "")).strip()
-            group = str(data.get("group", ""))
-            if not text:
-                continue
-
-            log.info("WhatsApp message from %s: %s", from_id, text[:120])
-
-            # Mirror the incoming message in the browser UI.
-            await _broadcast_ui({
-                "type": "incoming_message",
-                "from": from_id,
-                "text": text,
-                "group": group or "PIXI",
-            })
-
-            # Start the actual task immediately, and in parallel get a fast,
-            # natural LLM acknowledgement so the user knows PIXI picked it up.
-            task = asyncio.create_task(
-                agent.respond(
-                    text,
-                    persona_id="pixi",
-                    lang="auto",
-                    allow_tools=True,
-                    context_key=f"whatsapp:{from_id}",
-                )
-            )
-            # Bare numbers (contact disambiguation picks) reply instantly with
-            # the final result; no need for a separate "working on it" ack.
-            bare_pick = bool(re.fullmatch(r"\s*\d{1,2}\s*[\.\)]?\s*", text or ""))
-            ack = ""
-            if not bare_pick:
-                try:
-                    ack = await agent.quick_ack(text)
-                except Exception:
-                    ack = ""
-                if ack:
-                    await _forward_to_bridge({
-                        "type": "send_message",
-                        "to": from_id,
-                        "text": ack,
-                    })
-
-            # Wait for the task to finish and send the final structured reply.
-            try:
-                reply = await task
-                reply_text = str(reply.get("reply") or "").strip()
-            except Exception as exc:
-                log.exception("agent reply failed")
-                reply_text = f"I had trouble replying: {str(exc)[:200]}"
-
-            if reply_text:
-                await _forward_to_bridge({
-                    "type": "send_message",
-                    "to": from_id,
-                    "text": reply_text,
-                })
+            # Process each incoming message in its own task.  The bridge read
+            # loop must stay free to receive correlated RPC replies
+            # (send_result / contacts_result) while an agent response is being
+            # produced; awaiting the agent here would deadlock bridge_request().
+            asyncio.create_task(_process_incoming_message(data))
     except ConnectionClosed:
         pass
     finally:
