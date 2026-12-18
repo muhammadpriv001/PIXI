@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from PIL import ImageGrab
+from PIL import Image, ImageChops, ImageGrab, ImageStat
 
 from . import config, db, events, freefall, opensky
 from .config import DATA, SCREENSHOTS
@@ -48,10 +48,17 @@ if not OPENROUTER_API_KEY:
     except Exception:
         pass
 
-# Vision backends, tried in order.  The screenshot has to actually be seen:
-# Groq's Qwen3.8-27B accepts image parts and is fast/reliable with the Groq
-# key already configured for PIXI's main model chain.  OpenRouter vision
-# models remain as fallbacks when that key/quota is unavailable.
+# Vision backends, tried in order.  GitHub Copilot's OAuth token (already
+# connected for opencode) serves GPT-4.1 with image input and a generous
+# quota, so it is the reliable primary.  Groq's Qwen3.8-27B is the fast
+# fallback and OpenRouter vision models remain as a last resort.
+COPILOT_VISION_MODELS = [
+    m.strip()
+    for m in os.environ.get("PIXI_COPILOT_VISION_MODELS", "gpt-4.1").split(",")
+    if m.strip()
+]
+COPILOT_CHAT_URL = "https://api.githubcopilot.com/chat/completions"
+COPILOT_AUTH_JSON = Path.home() / ".local" / "share" / "opencode" / "auth.json"
 GROQ_VISION_MODELS = [
     m.strip()
     for m in os.environ.get("PIXI_GROQ_VISION_MODELS", "qwen/qwen3.8-27b").split(",")
@@ -87,12 +94,17 @@ ACCESSIBILITY CONTROLS (live Windows UI Automation snapshot of the active window
 
 RULES:
 - You may only issue ONE action per response.
-- PREFER accessibility targets when a listed control matches what you need:
+- PREFER accessibility targets when a listed control matches what you need
+  AND belongs to the target app (not PIXI's own window):
   ACTION: control N   (click listed control N; most reliable, preferred over raw coordinates)
 - PREFER keyboard navigation over mouse clicks when no listed control matches:
   - To open an app: press win, then type the app name, then press enter.
   - To save: press ctrl+s.
   - To close: press alt+f4.
+- Do NOT operate PIXI's own assistant window controls (the browser page titled
+  PIXI) unless the task is specifically about PIXI.  If PIXI is in front and
+  the task targets another app, open that real app first (for example press
+  win, type Spotify, press enter).  PIXI's media panel is not the target app.
 - Only use raw mouse clicks when no listed control and no keyboard shortcut fits:
   ACTION: click X Y   (click at pixel coordinates X Y)
 - Other actions:
@@ -121,10 +133,32 @@ def _openrouter_key() -> str:
         return ""
 
 
-def _vision_candidates() -> list[tuple[str, str, str]]:
-    """Ordered (endpoint_url, api_key, model) list for screenshot reasoning."""
-    out: list[tuple[str, str, str]] = []
-    # Prefer Groq: Qwen3.8-27B is multimodal, fast, and uses the existing key.
+def _copilot_token() -> str:
+    """GitHub Copilot OAuth token connected to opencode, when available."""
+    env = (os.environ.get("GITHUB_COPILOT_TOKEN") or os.environ.get("COPILOT_TOKEN") or "").strip()
+    if env:
+        return env
+    try:
+        auth = json.loads(COPILOT_AUTH_JSON.read_text(encoding="utf-8"))
+        item = auth.get("github-copilot") or {}
+        return str(item.get("access") or item.get("refresh") or "").strip()
+    except Exception:
+        return ""
+
+
+def _vision_candidates() -> list[tuple[str, str, str, dict[str, str]]]:
+    """Ordered (endpoint_url, token, model, extra_headers) vision backends."""
+    out: list[tuple[str, str, str, dict[str, str]]] = []
+    copilot = _copilot_token()
+    if copilot:
+        headers = {
+            "Copilot-Integration-Id": "vscode-chat",
+            "Editor-Version": "vscode/1.100.0",
+        }
+        for model in COPILOT_VISION_MODELS:
+            out.append((COPILOT_CHAT_URL, copilot, model, headers))
+    # Groq: Qwen3.8-27B is multimodal and fast; its free tier has an 8k TPM
+    # limit, so Copilot above is the steadier primary.
     try:
         from . import grok
 
@@ -132,21 +166,21 @@ def _vision_candidates() -> list[tuple[str, str, str]]:
         if key:
             endpoint = f"{base.rstrip('/')}/chat/completions"
             for model in GROQ_VISION_MODELS:
-                out.append((endpoint, key, model))
+                out.append((endpoint, key, model, {}))
     except Exception:
         log.debug("groq vision credentials unavailable", exc_info=True)
     token = _openrouter_key()
     if token:
         for model in OPENROUTER_VISION_MODELS:
-            out.append((OPENROUTER_URL, token, model))
+            out.append((OPENROUTER_URL, token, model, {}))
     seen: set[tuple[str, str]] = set()
-    unique: list[tuple[str, str, str]] = []
-    for endpoint, key, model in out:
+    unique: list[tuple[str, str, str, dict[str, str]]] = []
+    for endpoint, key, model, extra in out:
         mark = (endpoint, model)
         if mark in seen:
             continue
         seen.add(mark)
-        unique.append((endpoint, key, model))
+        unique.append((endpoint, key, model, extra))
     return unique
 
 
@@ -182,22 +216,20 @@ async def _vision_chat(
         return {"ok": False, "error": "No vision API key available."}
     errors: list[str] = []
     async with httpx.AsyncClient(timeout=55) as client:
-        for endpoint, key, model in candidates:
+        for endpoint, key, model, extra_headers in candidates:
             payload = {
                 "model": model,
                 "messages": messages,
                 "max_tokens": max_tokens,
                 "temperature": temperature,
             }
+            headers = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                **extra_headers,
+            }
             try:
-                r = await client.post(
-                    endpoint,
-                    headers={
-                        "Authorization": f"Bearer {key}",
-                        "Content-Type": "application/json",
-                    },
-                    json=payload,
-                )
+                r = await client.post(endpoint, headers=headers, json=payload)
             except Exception as exc:
                 errors.append(f"{model}: {str(exc)[:120]}")
                 continue
@@ -207,7 +239,7 @@ async def _vision_chat(
                     snippet = str((r.json().get("error") or {}).get("message") or r.text)
                 except Exception:
                     snippet = r.text
-                errors.append(f"{model}: HTTP {r.status_code} {snippet[:160]}")
+                errors.append(f"{model}: HTTP {r.status_code} {snippet[:140]}")
                 log.warning("vision model %s failed (%s), trying next", model, r.status_code)
                 continue
             try:
@@ -223,11 +255,15 @@ async def _vision_chat(
             if parse is not None:
                 parsed = parse(text)
                 if parsed is None:
-                    errors.append(f"{model}: unparseable response: {text[:160]}")
+                    errors.append(f"{model}: unparseable response: {text[:140]}")
                     continue
+                log.info("vision backend %s -> %s", model, text.splitlines()[-1][:160])
                 return {"ok": True, "model": model, "text": text, "parsed": parsed}
+            log.info("vision backend %s -> %s", model, text.splitlines()[-1][:160])
             return {"ok": True, "model": model, "text": text}
-    detail = "; ".join(errors)[-500:] if errors else "all vision models failed"
+    # Keep the beginning of each error (model + status) instead of cutting the
+    # tail, which used to produce unreadable messages like "00 free requests...".
+    detail = "; ".join(errors[:5])[:500] if errors else "all vision models failed"
     log.warning("vision request failed across %d backend(s): %s", len(candidates), detail)
     return {"ok": False, "error": detail}
 
@@ -572,6 +608,18 @@ def image_to_b64(path: str) -> str:
         return base64.b64encode(f.read()).decode("ascii")
 
 
+def screen_change_score(before_path: str, after_path: str) -> float:
+    """Cheap local before/after difference (0..255); no vision tokens spent."""
+    try:
+        with Image.open(before_path) as a, Image.open(after_path) as b:
+            size = (160, 90)
+            ga = a.convert("L").resize(size)
+            gb = b.convert("L").resize(size)
+            return float(ImageStat.Stat(ImageChops.difference(ga, gb)).mean[0])
+    except Exception:
+        return 0.0
+
+
 # --------------------------------------------------------------------------- #
 # Main verified control loop
 # --------------------------------------------------------------------------- #
@@ -840,53 +888,14 @@ async def run_verified_task(
             consecutive_waits = 0
             steps_taken += 1
 
-            # --- Step 4: screenshot after acting ---
+            # --- Step 4: let the UI settle, then check the result locally ---
+            await asyncio.sleep(0.8)
             after = await capture_screenshot(f"verify-after-{steps_taken}.png")
-
-            # --- Step 5: verify the action worked ---
-            before_b64 = image_to_b64(before)
-            after_b64 = image_to_b64(after)
-
-            # Combined comparison prompt
-            comp_prompt = f"""You are checking whether a PC control action had its intended effect.
-
-TASK: {task}
-ACTION TAKEN: {action} {detail}
-PREVIOUS ACTIONS: {" | ".join(previous_actions) if previous_actions else "(none)"}
-
-You are shown TWO screenshots: "before" (left) and "after" (right).
-
-Did the action produce the expected change?
-- If YES: reply ACTION: ok
-- If NO (screen looks identical): reply ACTION: no_change
-- If something unexpected happened: reply ACTION: wrong DESCRIPTION
-
-Reply with ONLY the ACTION line."""
-
-            comp_messages = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": comp_prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{before_b64}"}},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{after_b64}"}},
-                    ],
-                }
-            ]
-            comp_res = await _vision_chat(
-                comp_messages, parse=_parse_compare, max_tokens=300, temperature=0.2
-            )
-            if comp_res.get("ok"):
-                comp_result = comp_res["parsed"]
+            change = await asyncio.to_thread(screen_change_score, before, after)
+            if change >= 0.25:
+                STATE["message"] = f"Step {steps_taken} changed the screen: {action} {detail}".strip()
             else:
-                # A comparison failure must not abort or silently stop the task:
-                # assume the action landed and let the next screenshot decide.
-                comp_result = {"ok": True, "detail": str(comp_res.get("error") or "")[:160]}
-
-            if comp_result.get("ok"):
-                STATE["message"] = f"Step {steps_taken} confirmed: {action} {detail}".strip()
-            else:
-                STATE["message"] = f"Step {steps_taken} uncertain: {comp_result.get('detail', '')}"
+                STATE["message"] = f"Step {steps_taken} produced little visible change: {action} {detail}".strip()
 
             STATE["updated_at"] = time.time()
             await emit({"kind": "progress", "text": STATE["message"]})
