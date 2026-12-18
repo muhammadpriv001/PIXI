@@ -3356,6 +3356,26 @@ function openWhatsAppModal() {
   const modal = $wa("whatsapp-modal");
   if (modal) modal.classList.remove("hidden");
   waQr = null;
+  // If WhatsApp is already linked/ready, skip straight to the done/sync state.
+  if (waConnected) {
+    waWantQr = false;
+    waState = "connected";
+    setWaStatus("WhatsApp already connected — syncing contacts & groups…", true);
+    showWaSection("status");
+    syncWhatsappDirectory().then(() => {
+      waState = "done";
+      setWaStatus("Connected & synced", false);
+      showWaSection("done");
+      setTimeout(() => { closeWhatsAppModal(); }, 1500);
+    }).catch(() => {
+      waState = "done";
+      setWaStatus("Connected (sync skipped)", false);
+      showWaSection("done");
+      setTimeout(() => { closeWhatsAppModal(); }, 1500);
+    });
+    return;
+  }
+  waWantQr = true;
   waState = "connecting";
   setWaStatus("Connecting to WhatsApp bridge…", true);
   showWaSection("status");
@@ -3366,6 +3386,11 @@ function openWhatsAppModal() {
 }
 
 function connectWsWhatsApp() {
+  // If the socket is already open, just (re)request the QR immediately.
+  if (wsWhatsApp && wsWhatsApp.readyState === WebSocket.OPEN) {
+    if (waWantQr) requestWhatsAppQr();
+    return;
+  }
   if (wsWhatsApp && wsWhatsApp.readyState <= 1) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const host = location.hostname || "127.0.0.1";
