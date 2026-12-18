@@ -2208,31 +2208,10 @@ async function enterApp(message = "", opts = {}) {
   greetOnStartup(opts.greetName || "").catch(() => {});
 }
 
-const WMO_WEATHER = {
-  0: "clear skies", 1: "mostly clear", 2: "partly cloudy", 3: "overcast",
-  45: "foggy", 48: "foggy",
-  51: "light drizzle", 53: "drizzle", 55: "heavy drizzle",
-  56: "freezing drizzle", 57: "freezing drizzle",
-  61: "light rain", 63: "rain", 65: "heavy rain",
-  66: "freezing rain", 67: "freezing rain",
-  71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
-  80: "light rain showers", 81: "rain showers", 82: "heavy rain showers",
-  85: "snow showers", 86: "heavy snow showers",
-  95: "thunderstorms", 96: "thunderstorms with hail", 99: "thunderstorms with hail",
-};
-
-function spokenTimeNow() {
-  const d = new Date();
-  let h = d.getHours();
-  const suffix = h >= 12 ? "PM" : "AM";
-  h = h % 12;
-  if (!h) h = 12;
-  return `${h}:${String(d.getMinutes()).padStart(2, "0")} ${suffix}`;
-}
-
-// Startup / unlock welcome: the manager character gives a short spoken status
-// of connections, hardware health, time and weather. It shares the normal
-// speech pipeline (and stopSpeech on voice/text input) so it can be interrupted.
+// Startup / unlock welcome: the manager character speaks a fast local status
+// briefing. Hardware, connections and time/weather are composed by small
+// backend workers (no opencode/LLM round-trip). Speech stays in the normal
+// queue so voice or text input interrupts it via stopSpeech().
 async function greetOnStartup(greetName = "") {
   const token = S.ttsToken;
   const seq = ++S.startupGreetingSeq;
@@ -2241,65 +2220,32 @@ async function greetOnStartup(greetName = "") {
     || (S.personas || []).find(p => p.id === S.personaId)
     || (S.personas || [])[0]
     || { voice_id: "pixi", name: "PIXI" };
-  const weatherPromise = S.weatherTemp != null ? Promise.resolve(S.weatherTemp) : (S.weatherPromise || fetchWeather());
-  const [gRes, spRes, waRes, awRes, wxRes] = await Promise.allSettled([
-    api("/api/google/status"),
-    api("/api/spotify/status"),
-    api("/api/whatsapp/status"),
-    api("/api/awareness"),
-    weatherPromise,
-  ]);
-  // A user input (voice or text) interrupted/closed this greeting while the
-  // status calls were in flight: stay silent.
-  if (seq !== S.startupGreetingSeq || token !== S.ttsToken) return;
-  const parts = [];
+  const qs = new URLSearchParams();
   const who = String(greetName || S.userName || "").trim();
-  parts.push(who ? `Welcome back, ${who}.` : "Welcome back.");
-  let timeLine = `It's ${spokenTimeNow()}`;
-  const temp = S.weatherTemp != null ? S.weatherTemp : (wxRes.status === "fulfilled" ? wxRes.value : null);
-  if (temp != null) {
-    const cond = S.weatherCode != null ? WMO_WEATHER[Number(S.weatherCode)] : "";
-    timeLine += `, ${temp} degrees Celsius${cond ? " and " + cond : ""}`;
+  if (who) qs.set("name", who);
+  if (S.weatherTemp != null) qs.set("weather_temp", String(S.weatherTemp));
+  if (S.weatherCode != null) qs.set("weather_code", String(S.weatherCode));
+  let data = null;
+  try {
+    data = await api(`/api/greeting/startup?${qs.toString()}`);
+  } catch { /* fall back to a short local line below */ }
+  // A user input (voice or text) interrupted/closed this greeting while the
+  // briefing was loading: stay silent.
+  if (seq !== S.startupGreetingSeq || token !== S.ttsToken) return;
+  let spoken = stringOrEmpty(data?.text);
+  let speaker = manager;
+  if (data?.manager_id) {
+    speaker = (S.personas || []).find(p => p.id === data.manager_id) || manager;
   }
-  parts.push(timeLine + ".");
-  if (gRes.status === "fulfilled" && gRes.value?.ok) {
-    const g = gRes.value;
-    parts.push(g.connected ? `Google is connected${g.email ? " as " + g.email : ""}.` : "Google isn't connected.");
-  } else {
-    parts.push("I couldn't check Google right now.");
+  if (!spoken) {
+    spoken = `${manager.name || "PIXI"} here. Welcome back${who ? ", " + who : ""}.`;
   }
-  if (spRes.status === "fulfilled" && spRes.value?.ok) {
-    const sp = spRes.value;
-    parts.push(sp.connected ? `Spotify is connected${sp.user ? " as " + sp.user : ""}.` : "Spotify isn't connected.");
-  } else {
-    parts.push("I couldn't check Spotify right now.");
-  }
-  if (waRes.status === "fulfilled" && waRes.value?.ok) {
-    const wa = waRes.value;
-    if (wa.bridge_ready) parts.push("WhatsApp is connected.");
-    else if (wa.bridge_connected) parts.push("The WhatsApp bridge is online and still starting.");
-    else parts.push("The WhatsApp bridge is offline.");
-  } else {
-    parts.push("I couldn't check the WhatsApp bridge right now.");
-  }
-  if (awRes.status === "fulfilled" && awRes.value?.ok) {
-    const a = awRes.value;
-    const bits = [];
-    if (a.cpu != null) bits.push(`CPU at ${Math.round(a.cpu)} percent`);
-    if (a.memory != null) bits.push(`memory at ${Math.round(a.memory)} percent`);
-    if (a.disk_free_gb != null) bits.push(`${Math.round(a.disk_free_gb)} gigabytes free`);
-    if (bits.length) {
-      const heavy = (a.cpu != null && a.cpu > 85) || (a.memory != null && a.memory > 90);
-      parts.push(`System health is ${heavy ? "under some load" : "all good"}: ${bits.join(", ")}.`);
-    } else {
-      parts.push("System health looks fine.");
-    }
-  } else {
-    parts.push("I couldn't read hardware health right now.");
-  }
-  const spoken = parts.join(" ");
   setCharacterPose("happy", spoken.slice(0, 80));
-  speak(spoken, manager);
+  speak(spoken, speaker);
+}
+
+function stringOrEmpty(v) {
+  return typeof v === "string" ? v.trim() : "";
 }
 
 /* ------------------------------------------------------------------ */
@@ -3841,6 +3787,9 @@ async function fetchWeather() {
       S.weatherTemp = Math.round(t);
       const code = j.current_weather.weathercode ?? j.current_weather.weather_code;
       S.weatherCode = code != null ? Number(code) : null;
+      try {
+        localStorage.setItem("pixi_weather", JSON.stringify({ temp: S.weatherTemp, code: S.weatherCode, ts: Date.now() }));
+      } catch { /* storage unavailable */ }
       const el = $("#weather-text");
       if (el) el.textContent = S.weatherTemp + "°C";
     }
@@ -6167,6 +6116,13 @@ async function boot() {
   bind();
   initOrb();
   loadLaptopVoices();
+  try {
+    const wc = JSON.parse(localStorage.getItem("pixi_weather") || "null");
+    if (wc && Date.now() - Number(wc.ts || 0) < 30 * 60 * 1000) {
+      if (wc.temp != null) S.weatherTemp = Math.round(Number(wc.temp));
+      if (wc.code != null) S.weatherCode = Number(wc.code);
+    }
+  } catch { /* ignore malformed cache */ }
   S.token = sessionStorage.getItem("pixi_token") || "";
   try {
     const st = await loadState();
