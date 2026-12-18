@@ -137,10 +137,13 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
         })
 
         # Ask the routing decider (the brain) to classify the message first,
-        # then run the normal respond pipeline with that route hint.  This lets
-        # implicit messages like "tell Ali I'll be late" route correctly even
-        # without the word "WhatsApp".  Meanwhile get a fast acknowledgement.
+        # then run the normal respond pipeline with that route hint.  The PIXI
+        # group is just another input channel — a message from WhatsApp can be
+        # a WhatsApp send, a Spotify command, a PC control request, or plain
+        # chat, and the decider decides which.
+        route_hint = ""
         async def _decide_and_respond() -> dict[str, Any]:
+            nonlocal route_hint
             try:
                 route_hint = await agent.decide_route(text)
             except Exception:
@@ -155,11 +158,6 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
             )
 
         task = asyncio.create_task(_decide_and_respond())
-        # PIXI group messages are WhatsApp inputs by definition.  Always force
-        # WhatsApp handling so implicit messages ("tell Ali I'll be late")
-        # route to the bridge even when the decider can't run (models
-        # rate-limited) and can't classify without the word "WhatsApp".
-        route_hint = "whatsapp"
         # Bare numbers (contact disambiguation picks) reply instantly with
         # the final result; no need for a separate "working on it" ack.
         bare_pick = bool(re.fullmatch(r"\s*\d{1,2}\s*[\.\)]?\s*", text or ""))
