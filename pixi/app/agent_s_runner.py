@@ -39,6 +39,21 @@ EVENT_PREFIX = "PIXI_AS3_EVENT "
 # logging are redirected to the run log file.
 _EVENT_STREAM = sys.stdout
 _RUN_LOG = None
+# HWND of the Chrome/browser window/profile hosting the PIXI web app (passed
+# in by the parent).  Browser "open" and "switch" requests reuse this window
+# instead of spawning a new browser window/profile picker.
+_PIXI_HWND = 0
+_BROWSER_ALIASES = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "edge": "msedge",
+    "microsoft edge": "msedge",
+    "firefox": "firefox",
+    "mozilla firefox": "firefox",
+    "brave": "brave",
+    "opera": "opera",
+}
+_BROWSER_STEMS = {"chrome", "msedge", "firefox", "brave", "opera"}
 
 
 def emit(kind: str, text: str = "", **extra: Any) -> None:
@@ -70,17 +85,51 @@ def _focus_window(hwnd: int) -> bool:
         return False
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-        if user32.IsIconic(hwnd):
-            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        target = int(hwnd)
+        if not user32.IsWindow(target):
+            return False
+        if user32.IsIconic(target):
+            user32.ShowWindow(target, 9)  # SW_RESTORE
         else:
-            user32.ShowWindow(hwnd, 5)  # SW_SHOW
+            user32.ShowWindow(target, 5)  # SW_SHOW
+        cur_tid = int(kernel32.GetCurrentThreadId())
+        fg = int(user32.GetForegroundWindow() or 0)
+        fg_tid = int(user32.GetWindowThreadProcessId(fg, None)) if fg else 0
+        tgt_tid = int(user32.GetWindowThreadProcessId(target, None))
+        attached: list[int] = []
+        for tid in {fg_tid, tgt_tid}:
+            if tid and tid != cur_tid:
+                try:
+                    if user32.AttachThreadInput(cur_tid, tid, True):
+                        attached.append(tid)
+                except Exception:
+                    pass
+        try:
+            user32.BringWindowToTop(target)
+            user32.SetForegroundWindow(target)
+            user32.SetActiveWindow(target)
+            user32.SetFocus(target)
+        finally:
+            for tid in attached:
+                try:
+                    user32.AttachThreadInput(cur_tid, tid, False)
+                except Exception:
+                    pass
+        if int(user32.GetForegroundWindow()) == target:
+            return True
         # Tapping Alt releases Windows' foreground lock before activation.
         user32.keybd_event(0x12, 0, 0, 0)
         user32.keybd_event(0x12, 0, 2, 0)
-        user32.BringWindowToTop(hwnd)
-        user32.SetForegroundWindow(hwnd)
-        user32.SetFocus(hwnd)
-        return int(user32.GetForegroundWindow()) == int(hwnd)
+        user32.BringWindowToTop(target)
+        user32.SetForegroundWindow(target)
+        user32.SetFocus(target)
+        if int(user32.GetForegroundWindow()) == target:
+            return True
+        user32.ShowWindow(target, 6)  # SW_MINIMIZE
+        user32.ShowWindow(target, 9)  # SW_RESTORE
+        user32.SetForegroundWindow(target)
+        return int(user32.GetForegroundWindow()) == target
     except Exception:
         return False
 
@@ -152,19 +201,26 @@ def _activate_window_matching(query: str) -> bool:
     # Normalize executable/path forms: "notepad.exe" -> "notepad".
     qstem = Path(q.replace("\\", "/")).stem.lower().strip()
     titles = _visible_windows()
+    # A browser switch always prefers the exact browser window hosting the
+    # PIXI app (the user's Chrome profile window), never another profile window.
+    browser_proc = _BROWSER_ALIASES.get(q) or _BROWSER_ALIASES.get(qstem)
+    if browser_proc and _PIXI_HWND:
+        for hwnd, _title, proc in titles:
+            if hwnd == _PIXI_HWND and proc == browser_proc and _focus_window(hwnd):
+                return True
     # Prefer a window owned by the matching process (so "notepad.exe" does not
     # match a browser tab titled "notepad.exe - Google Chrome"), then title.
     ranked: list[tuple[int, int]] = []
     for hwnd, title, proc in titles:
         low = title.lower()
         if proc and qstem and (proc == qstem or ("." not in q and (qstem in proc or proc in qstem))):
-            ranked.append((0, hwnd))
+            ranked.append((0 if hwnd == _PIXI_HWND else 1, hwnd))
         elif low == q or low == qstem:
-            ranked.append((1, hwnd))
-        elif low.startswith(qstem + " ") or low.startswith(qstem + " -") or low.startswith(qstem + ":") or low.startswith(qstem + ","):
             ranked.append((2, hwnd))
-        elif qstem and qstem in low and not proc.startswith(("chrome", "msedge", "firefox", "brave")):
+        elif low.startswith(qstem + " ") or low.startswith(qstem + " -") or low.startswith(qstem + ":") or low.startswith(qstem + ","):
             ranked.append((3, hwnd))
+        elif qstem and qstem in low and not proc.startswith(("chrome", "msedge", "firefox", "brave")):
+            ranked.append((4, hwnd))
     for _, hwnd in sorted(ranked):
         if _focus_window(hwnd):
             return True
@@ -201,6 +257,22 @@ def _launch_target(target: str) -> bool:
         "visual studio code": "code",
     }
     run = aliases.get(low, raw)
+    browser_proc = _BROWSER_ALIASES.get(low)
+    if browser_proc:
+        # Chrome/Edge/etc. is already running (it hosts the PIXI web app).
+        # Launching chrome.exe would open a new window or profile picker, so
+        # reuse the existing browser window instead — preferring the exact
+        # PIXI/Chrome profile window we started from.
+        titles = _visible_windows()
+        if _PIXI_HWND:
+            for hwnd, _title, proc in titles:
+                if hwnd == _PIXI_HWND and proc == browser_proc and _focus_window(hwnd):
+                    print(f"[agent_s_runner] open({target!r}) reused existing PIXI browser window {hwnd}")
+                    return True
+        for hwnd, _title, proc in titles:
+            if proc == browser_proc and _focus_window(hwnd):
+                print(f"[agent_s_runner] open({target!r}) reused existing browser window {hwnd}")
+                return True
     try:
         # Protocols (spotify:, ms-settings:, whatsapp:, https:) and existing
         # files open through the Windows shell.
@@ -231,7 +303,7 @@ def _launch_target(target: str) -> bool:
 
 
 def main() -> int:
-    global _RUN_LOG
+    global _RUN_LOG, _PIXI_HWND
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
     ap.add_argument("--log-file", default="")
@@ -241,7 +313,9 @@ def main() -> int:
     ap.add_argument("--max-steps", type=int, default=15)
     ap.add_argument("--max-trajectory", type=int, default=8)
     ap.add_argument("--tesseract", default="")
+    ap.add_argument("--pixi-hwnd", type=int, default=0)
     args = ap.parse_args()
+    _PIXI_HWND = int(args.pixi_hwnd or 0)
 
     if args.log_file:
         try:
@@ -512,6 +586,7 @@ def main() -> int:
         "\n\nPIXI desktop-control rules:\n"
         "- You are already controlling the real Windows desktop. PIXI's chat/browser window is currently in the foreground.\n"
         "- Do NOT click inside the PIXI browser window or repeat clicks on it. Use agent.open('AppName') to launch applications (for example agent.open('Spotify') or agent.open('Notepad')).\n"
+        "- Use the existing browser window/profile; never open a new browser window or profile picker, and never navigate the PIXI tab away from the PIXI app.\n"
         "- Use agent.hotkey([...]) for shortcuts, agent.type(...) to enter text, and agent.done() only after verifying the result on screen.\n"
         "- If an action does not change the screen, do not repeat it; try a different approach.\n"
     )
