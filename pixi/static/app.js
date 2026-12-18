@@ -4879,9 +4879,15 @@ const GOOGLE_SETUP_STEPS = [
     'Make sure the same project is selected.',
     'Click ENABLE (or skip if it already says API enabled).'
   ], fields:[] },
+  { id:'people', title:'Enable People API (Google Contacts)', url:'https://console.cloud.google.com/apis/library/people.googleapis.com', lines:[
+    'Make sure the PIXI Assistant project is selected at the top.',
+    'Click ENABLE (or skip if it already says API enabled).',
+    'This lets PIXI read your Google Contacts names, phone numbers and email addresses.'
+  ], fields:[] },
   { id:'consent', title:'Configure OAuth consent screen', url:'https://console.cloud.google.com/apis/credentials/consent', lines:[
     'For a normal personal Gmail account: choose External (Internal is only for Google Workspace organizations).',
     'Fill App name, User support email, Developer contact email. Save/continue.',
+    'Scopes: make sure https://www.googleapis.com/auth/contacts.readonly is included (add it if prompted, together with calendar and Gmail scopes).',
     'On Audience/Test users: keep Publishing status = Testing and add your own Gmail address as a Test user.',
     'Important: when connecting later, sign in with the same Google account you added as Test user (otherwise Google shows access denied / waiting for developer).'
   ], fields:[['App name','PIXI Assistant'],['User support email','(your Google email)'],['Developer contact email','(your Google email)'],['Audience/User type','External (personal Gmail)'],['Publishing status','Testing'],['Test users','Add your own Gmail address']] },
