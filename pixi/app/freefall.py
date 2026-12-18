@@ -51,6 +51,9 @@ STATE: dict[str, Any] = {
     "started_at": 0.0,
     "finished_at": 0.0,
     "updated_at": 0.0,
+    # While true, the desktop border/cursor overlay hides so screenshots are
+    # captured from the real desktop with nothing covering it.
+    "capture": False,
 }
 
 _PROC: asyncio.subprocess.Process | None = None
@@ -290,15 +293,6 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         user_hand = None
 
     ensure_overlay(force=True)
-    # Unseen capture: hide the overlay while Freefall controls the PC so it
-    # never appears in captured frames (already has WDA_EXCLUDEFROMCAPTURE,
-    # plus explicit hide for Windows 10 compatibility).
-    try:
-        from .overlay import Overlay as _OvCls
-        # The overlay process runs separately; signal it to hide via state.
-        pass
-    except Exception:
-        pass
 
     turns = int(max_turns or config.FREEFALL_MAX_TURNS or 10)
     limit = float(timeout or config.FREEFALL_TIMEOUT or 360)
