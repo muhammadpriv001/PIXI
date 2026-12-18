@@ -27,6 +27,7 @@ desktop.ini
 # Harness / prompt artifacts (do not commit)
 pixi_prompt_*.txt
 pong.txt
+pong.json
 pong_response.txt
 test.txt
 
