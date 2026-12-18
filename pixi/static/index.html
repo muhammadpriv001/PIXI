@@ -4,7 +4,7 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
-<link rel="stylesheet" href="/static/style.css?v=6.9" />
+<link rel="stylesheet" href="/static/style.css?v=7.0" />
 <link rel="icon" href="/static/favicon.png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" sizes="180x180" />
 </head>
@@ -232,31 +232,35 @@
 
     <div id="unlock-panel" class="hidden">
       <h2 id="unlock-title">Who's there?</h2>
-      <p class="muted" id="unlock-hint">Choose how to unlock.</p>
+      <p class="muted unlock-hint" id="unlock-hint">Unlock with your voice, your face, or your PIN.</p>
 
       <div class="unlock-methods">
-        <div class="unlock-method">
+        <div class="unlock-method unlock-voice">
           <button class="mic-big" id="unlock-mic" title="Hold to speak to unlock">
             <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12Z"/></svg>
-            <span class="method-label">Voice</span>
+          </button>
+          <span class="method-label">Hold to speak</span>
+        </div>
+
+        <div class="unlock-divider" id="unlock-divider" aria-hidden="true"><span>or</span></div>
+
+        <div class="unlock-method" id="unlock-method-face" style="display:none">
+          <button class="btn primary unlock-btn" id="unlock-face">
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="11" r="2.4"/><path d="M8.6 16.2c.7-1.3 1.9-2 3.4-2s2.7.7 3.4 2"/></svg>
+            Scan face
           </button>
         </div>
-        <div class="unlock-method" id="unlock-method-face" style="display:none">
-          <button class="btn primary" id="unlock-face">Scan Face</button>
-          <span class="method-label">Face</span>
-        </div>
+
         <div class="unlock-method" id="unlock-method-pin" style="display:none">
           <div class="pin-inline">
             <input id="unlock-pin-input" type="password" inputmode="numeric" placeholder="PIN" autocomplete="current-password" />
             <button class="btn primary" id="unlock-pin-go">Unlock</button>
           </div>
-          <span class="method-label">PIN</span>
         </div>
       </div>
 
-      <button class="btn ghost" id="unlock-retry">Re-scan voice packages</button>
       <p class="status" id="unlock-status"></p>
-      <p class="muted small" id="unlock-voices"></p>
+      <p class="muted small unlock-voices" id="unlock-voices"></p>
     </div>
   </div>
   <div class="lock-foot">100% local voiceprint  /  no cloud identity  /  <a href="https://ai-speaker-identification.vercel.app/" target="_blank" rel="noopener">voice setup</a>
@@ -560,14 +564,13 @@
           <button class="btn" id="face-models">Download face models</button>
           <button class="btn" id="face-enroll">Enroll my face</button>
         </div>
-        <label class="check"><input id="set-face-required" type="checkbox" /> Require face <em>and</em> voice to unlock</label>
         <label class="field"><span>Face threshold <b id="face-thresh-label">0.363</b></span><input id="face-thresh" type="range" min="0.2" max="0.7" step="0.005" /></label>
         <p class="muted small" id="face-state">Face models not downloaded.</p>
       </section>
 
       <section>
         <h3>Privacy lock</h3>
-        <label class="check"><input id="set-app-lock" type="checkbox" /> Require PIN or voice to open PIXI</label>
+        <label class="check"><input id="set-app-lock" type="checkbox" /> Require PIN, face, or voice to open PIXI</label>
         <label class="field"><span>Set or replace fallback PIN</span><input id="set-pin" type="password" inputmode="numeric" placeholder="4"12 digits or letters" autocomplete="new-password" /></label>
         <p class="muted small">Off by default: PIXI opens straight to the bridge and typed commands always work. Voice identification still filters spoken commands. The PIN is stored as a hash locally.</p>
       </section>
@@ -731,18 +734,29 @@
 </div>
 </div>
 
-<div class="modal hidden" id="camera-modal" style="z-index:80">
-  <div class="modal-card camera" style="max-width:520px;width:92vw">
-    <header style="border:none;padding:0;margin-bottom:12px"><h2 id="camera-title" style="margin:0;font-size:20px;letter-spacing:0.1em">Face Scan</h2><button class="icon-btn close" data-close aria-label="Close" style="position:absolute;top:8px;right:10px"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
-    <div class="modal-body" style="padding:0">
-      <div class="video-wrap" style="max-width:420px;margin:0 auto 18px">
+<div class="modal hidden" id="camera-modal">
+  <div class="modal-card face-card">
+    <header class="face-head">
+      <div class="face-head-text">
+        <h2 id="camera-title">Face scan</h2>
+        <p class="muted small" id="camera-sub">Face unlock</p>
+      </div>
+      <button class="icon-btn close" type="button" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </header>
+    <div class="modal-body face-body">
+      <div class="video-wrap">
         <video id="camera" autoplay playsinline muted></video>
         <div class="scan"></div>
+        <div class="face-frame" aria-hidden="true"></div>
       </div>
-      <p class="muted small" id="camera-hint" style="text-align:center">Look straight at the camera in good light.</p>
-      <div class="row end" style="margin-top:10px">
-        <span class="muted small grow" id="camera-count"></span>
-        <button class="btn primary" id="camera-shoot">Capture</button>
+      <p class="muted small face-hint" id="camera-hint">Look straight at the camera in good light.</p>
+      <p class="face-status" id="camera-status"></p>
+      <div class="face-actions">
+        <span class="muted small" id="camera-count"></span>
+        <div class="row end">
+          <button class="btn ghost" type="button" data-close>Cancel</button>
+          <button class="btn primary" id="camera-shoot" type="button">Capture</button>
+        </div>
       </div>
     </div>
   </div>
@@ -750,14 +764,20 @@
 
 <div class="modal hidden" id="voice-modal">
   <div class="modal-card voice-record-card">
-    <header><h2>Voiceprint samples</h2><button class="icon-btn close" id="voice-modal-close" aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
-    <div class="modal-body">
-      <p class="muted small">Read each sentence out loud, exactly as written, in your normal voice. Three samples take about 20 seconds and stay on this PC.</p>
+    <header class="voice-head">
+      <div class="voice-head-text">
+        <h2>Voiceprint samples</h2>
+        <p class="muted small">Recorded locally · never uploaded</p>
+      </div>
+      <button class="icon-btn close" id="voice-modal-close" aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </header>
+    <div class="modal-body voice-body">
+      <p class="muted small voice-lede">Read each sentence out loud, exactly as written, in your normal voice. Three samples take about 20 seconds and stay on this PC.</p>
       <div class="voice-rec-step"><span id="voice-rec-count">Sample 1 of 3</span><i id="voice-rec-dots"><b></b><b></b><b></b></i></div>
       <blockquote class="voice-sentence" id="voice-sentence">Ready when you are.</blockquote>
       <div class="voice-meter"><i id="voice-meter-fill"></i></div>
       <p class="voice-rec-status" id="voice-rec-status">Press start, then read the sentence in a natural voice.</p>
-      <div class="row">
+      <div class="voice-actions">
         <button class="btn ghost" id="voice-hear" type="button">Hear it</button>
         <button class="btn primary" id="voice-start" type="button">Start recording</button>
         <button class="btn ghost" id="voice-cancel" type="button">Cancel</button>
@@ -807,7 +827,7 @@
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.11"></script>
+<script src="/static/app.js?v=7.12"></script>
 </body>
 </html>
 
