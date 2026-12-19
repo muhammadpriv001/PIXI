@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import http from "http";
+import crypto from "crypto";
 
 const SENSOR_TYPES = [
   "android.sensor.orientation",
@@ -14,16 +15,21 @@ let lastHeading = 0;
 let lastUpdatedAt = 0;
 let currentSensorIdx = 0;
 
+function generateWebSocketKey(): string {
+  return crypto.randomBytes(16).toString("base64");
+}
+
 function connectBridge(host: string, port: string, sensorType: string) {
   if (activeSocket || isConnecting) return;
   isConnecting = true;
 
   try {
+  const wsKey = generateWebSocketKey();
     const req = http.request(`http://${host}:${port}/sensor/connect?type=${sensorType}`, {
       headers: {
         Connection: "Upgrade",
         Upgrade: "websocket",
-        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Key": generateWebSocketKey(),
         "Sec-WebSocket-Version": "13",
       },
     });

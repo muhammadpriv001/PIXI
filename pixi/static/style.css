@@ -249,6 +249,8 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .topbar-left .pill { font-size: 9px; letter-spacing: 0.05em; padding: 3px 7px; }
 .topbar-left .brand { min-width: 0; }
 .topbar-left .wa-pill { font-size: 9.5px; padding: 3px 9px; gap: 5px; }
+.topbar-left .icon-btn { width: 30px; height: 30px; border-radius: 9px; }
+.topbar-left .icon-btn svg { width: 15px; height: 15px; }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 190px; }
 .brand-mark {
   width: 36px; height: 36px; border-radius: 11px; display: grid; place-items: center;
@@ -266,6 +268,30 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
   grid-template-columns: 300px minmax(0, 1.22fr) minmax(350px, 0.95fr);
   grid-template-rows: minmax(0, 1fr) 240px;
   grid-template-areas: "world stage voice" "world hub hub";
+  transition: grid-template-columns 0.35s ease, grid-template-rows 0.35s ease;
+}
+/* While an app is embedded, the Your World box morphs to half the screen,
+   the orb is hidden, and the media player stays visible. The Visual Hub keeps
+   its full size. */
+body.app-opened .bridge {
+  grid-template-columns: 50vw minmax(0, 1fr) minmax(260px, 0.72fr);
+}
+body.app-opened #orb,
+body.app-opened .orb {
+  display: none !important;
+  visibility: hidden !important;
+}
+body.app-opened .node-col { display: none; }
+body.app-opened .orb-stage {
+  margin-left: 0;
+  margin-top: 0;
+  width: 100%;
+  justify-content: center;
+}
+body.app-opened .media-window {
+  left: 0;
+  top: 0;
+  max-width: 100%;
 }
 .panel {
   position: relative; min-height: 0; border-radius: var(--radius);
@@ -409,7 +435,7 @@ code { color: #93e9ff; background: rgba(34, 211, 238, 0.09); padding: 1px 5px; b
 .media-window {
   --m-amber: #ffd98a; --m-amber-2: #ffe9b8; --m-gold: #f6c76a;
   width: clamp(200px, 18vw, 250px); height: 268px; flex: none;
-  display: flex; flex-direction: column; position: relative; top: 22px; overflow: hidden;
+  display: flex; flex-direction: column; position: relative; top: 22px; left: -34px; overflow: hidden;
   border-radius: 16px; border: 1px solid rgba(255, 217, 138, 0.3);
   background:
     radial-gradient(120% 90% at 0% 0%, rgba(255, 217, 138, 0.15), transparent 55%),
@@ -902,6 +928,10 @@ body.classic .orb-copy { display: flex; }
 .face-body { padding: 18px; gap: 12px; align-items: center; }
 .video-wrap { position: relative; width: 100%; aspect-ratio: 4 / 3; border-radius: 16px; overflow: hidden; border: 1px solid var(--line-strong); background: #021019; box-shadow: 0 18px 50px rgba(0, 0, 0, 0.5); }
 .video-wrap video { width: 100%; height: 100%; object-fit: cover; display: block; transform: scaleX(-1); }
+.camera-picker { width: 100%; display: flex; align-items: center; gap: 10px; }
+.camera-picker label { flex: 0 0 auto; letter-spacing: 0.04em; }
+.camera-select { flex: 1 1 auto; min-width: 0; width: 100%; padding: 8px 10px; border-radius: 9px; font-size: 12px; cursor: pointer; }
+.camera-select:disabled { opacity: 0.55; cursor: progress; }
 .video-wrap .scan { position: absolute; inset: 0; background: linear-gradient(180deg, transparent 0 46%, rgba(34, 211, 238, 0.45) 48% 52%, transparent 54% 100%); background-size: 100% 240%; animation: scan 2.4s linear infinite; pointer-events: none; }
 .face-frame { position: absolute; left: 50%; top: 50%; width: 52%; height: 64%; transform: translate(-50%, -50%); border: 1.5px solid rgba(94, 234, 212, 0.55); border-radius: 50%; box-shadow: 0 0 24px rgba(34, 211, 238, 0.25); pointer-events: none; }
 @keyframes scan { to { background-position: 0 -240%; } }
@@ -1729,6 +1759,189 @@ body.classic .workspace-scene { display: flex; }
   color: var(--muted);
   border-top: 1px solid var(--line);
   padding-top: 5px;
+}
+
+/* Application ribbon (Electron desktop shell) */
+.app { padding-left: 84px; }
+.corner-dock {
+  position: fixed;
+  left: 8px;
+  top: 12px;
+  width: 64px;
+  height: 54px;
+  z-index: 41;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+}
+.corner-dock > * { pointer-events: auto; }
+.corner-dock .corner-profile { width: 54px; height: 54px; flex: none; cursor: default; }
+.app-ribbon {
+  position: fixed;
+  left: 8px;
+  top: 74px;
+  bottom: 14px;
+  width: 64px;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 6px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: linear-gradient(165deg, rgba(11, 26, 38, 0.86), rgba(5, 13, 20, 0.82));
+  backdrop-filter: blur(14px);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  overflow-y: auto;
+  overflow-x: hidden;
+  overflow-anchor: none;
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.app-ribbon::-webkit-scrollbar { display: none; }
+.app-ribbon-item {
+  position: relative;
+  width: 48px;
+  height: 48px;
+  flex: none;
+  padding: 0;
+  border-radius: 12px;
+  border: 1px solid rgba(120, 240, 255, 0.14);
+  background: rgba(255, 255, 255, 0.045);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 0.15s ease, border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+}
+.app-ribbon-item:hover {
+  transform: translateX(4px) scale(1.08);
+  border-color: rgba(34, 211, 238, 0.65);
+  background: rgba(34, 211, 238, 0.13);
+  box-shadow: 0 0 18px rgba(34, 211, 238, 0.35);
+}
+.app-ribbon-item:active { transform: translateX(3px) scale(1.02); }
+.app-ribbon-item img {
+  width: 32px;
+  height: 32px;
+  object-fit: contain;
+  border-radius: 7px;
+  pointer-events: none;
+}
+.app-ribbon-fallback {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 700;
+  color: #04141c;
+  background: linear-gradient(135deg, var(--accent), var(--accent-2));
+  box-shadow: 0 0 12px rgba(34, 211, 238, 0.25);
+  pointer-events: none;
+}
+.app-ribbon-loading {
+  width: 34px;
+  height: 34px;
+  margin-top: 4px;
+  display: grid;
+  place-items: center;
+}
+.app-ribbon-loading span {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid rgba(34, 211, 238, 0.2);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+}
+.app-ribbon-empty {
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.35;
+  text-align: center;
+  padding: 8px 2px;
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  letter-spacing: 0.08em;
+}
+@media (max-width: 1100px) {
+  .app { padding-left: 76px; }
+  .corner-dock { left: 2px; }
+  .app-ribbon { width: 56px; left: 6px; padding: 6px 4px; }
+  .app-ribbon-item { width: 44px; height: 44px; }
+  .app-ribbon-item img { width: 28px; height: 28px; }
+}
+
+/* Embedded application inside the world panel */
+.world-app-host {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  border-radius: inherit;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(8, 24, 34, 0.97), rgba(4, 12, 18, 0.98));
+}
+.world-app-bar {
+  height: 40px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px 0 12px;
+  border-bottom: 1px solid var(--line);
+  background: rgba(9, 24, 34, 0.92);
+}
+.world-app-icon { width: 20px; height: 20px; border-radius: 5px; object-fit: contain; flex: none; }
+.world-app-title {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.world-app-spacer { flex: 1; }
+.world-app-btn { width: 28px; height: 28px; border-radius: 8px; }
+.world-app-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.world-app-viewport {
+  position: relative;
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  overflow: hidden;
+  background: #04090e;
+  border-radius: 0 0 12px 12px;
+}
+.world-app-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+  color: var(--muted);
+  font-size: 10.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  text-align: center;
+  pointer-events: none;
+}
+.world-app-loading span {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid rgba(34, 211, 238, 0.25);
+  border-top-color: var(--accent);
+  animation: spin 0.8s linear infinite;
+  flex: none;
 }
 
 /* WhatsApp QR modal */

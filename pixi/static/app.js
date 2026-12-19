@@ -899,7 +899,128 @@ async function unlockPin() {
 /* ------------------------------------------------------------------ */
 /* camera / face */
 /* ------------------------------------------------------------------ */
-let camera = { stream: null, mode: null, shots: [], need: 1, name: "" };
+const CAMERA_PREF_KEY = "pixi_camera_id";
+let cameraDevices = [];
+let camera = { stream: null, mode: null, shots: [], need: 1, name: "", activeId: "" };
+const obCam = { stream: null, urls: [], activeId: "" };
+
+function preferredCameraId() {
+  try { return localStorage.getItem(CAMERA_PREF_KEY) || ""; } catch { return ""; }
+}
+
+function savePreferredCameraId(id) {
+  try {
+    if (id) localStorage.setItem(CAMERA_PREF_KEY, id);
+    else localStorage.removeItem(CAMERA_PREF_KEY);
+  } catch { /* storage unavailable */ }
+}
+
+// No facingMode and no deviceId when id is empty: Chromium picks the Windows
+// default camera.  A saved deviceId is used only when the user picked one.
+function cameraConstraints(deviceId, hd = false) {
+  const video = hd
+    ? { width: { ideal: 1920 }, height: { ideal: 1080 } }
+    : { width: { ideal: 640 }, height: { ideal: 480 } };
+  if (deviceId) video.deviceId = { exact: deviceId };
+  return video;
+}
+
+async function acquireCameraStream(deviceId, opts = {}) {
+  if (!navigator.mediaDevices?.getUserMedia) throw new Error("Camera not available.");
+  return navigator.mediaDevices.getUserMedia({ video: cameraConstraints(deviceId, !!opts.hd), audio: false });
+}
+
+async function openPreferredCameraStream(opts = {}) {
+  const wanted = preferredCameraId();
+  if (!wanted) return acquireCameraStream("", opts);
+  try {
+    return await acquireCameraStream(wanted, opts);
+  } catch {
+    savePreferredCameraId("");
+    return acquireCameraStream("", opts);
+  }
+}
+
+async function listCameras() {
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const seen = new Set();
+    cameraDevices = [];
+    devices.forEach((d) => {
+      if (d.kind !== "videoinput" || !d.deviceId || seen.has(d.deviceId)) return;
+      seen.add(d.deviceId);
+      cameraDevices.push({
+        deviceId: d.deviceId,
+        label: (d.label || "").trim() || `Camera ${cameraDevices.length + 1}`,
+      });
+    });
+  } catch {
+    cameraDevices = [];
+  }
+  return cameraDevices;
+}
+
+function fillCameraSelect(sel, activeId) {
+  if (!sel) return;
+  const ids = new Set(cameraDevices.map((d) => d.deviceId));
+  const selected = activeId && ids.has(activeId) ? activeId : "";
+  const opts = ['<option value="">Default camera</option>'];
+  cameraDevices.forEach((d, i) => {
+    const label = d.label || `Camera ${i + 1}`;
+    opts.push(`<option value="${escapeHtml(d.deviceId)}">${escapeHtml(label)}</option>`);
+  });
+  sel.innerHTML = opts.join("");
+  sel.value = selected;
+}
+
+async function refreshCameraOptions(activeId) {
+  await listCameras();
+  fillCameraSelect($("#camera-select"), activeId);
+  fillCameraSelect($("#ob-camera-select"), activeId);
+}
+
+// Swap the live stream in place.  The previous stream is stopped only after
+// the new camera actually opens, so a failed switch never leaves a black view.
+async function applyCameraSelection(dev, videoEl, select, wanted, opts = {}) {
+  if (!dev || !videoEl) return false;
+  if (select) select.disabled = true;
+  const previous = dev.stream;
+  try {
+    let stream;
+    let chosen = wanted || "";
+    try {
+      stream = await acquireCameraStream(chosen, opts);
+    } catch (err) {
+      if (!chosen) throw err;
+      stream = await acquireCameraStream("", opts);
+      chosen = "";
+      toast("Couldn't open that camera — switched to the default camera.", "bad");
+    }
+    dev.stream = stream;
+    dev.activeId = chosen;
+    savePreferredCameraId(chosen);
+    videoEl.srcObject = stream;
+    try { await videoEl.play(); } catch { /* autoplay attr handles it */ }
+    if (previous && previous !== stream) previous.getTracks().forEach((t) => t.stop());
+    await refreshCameraOptions(chosen);
+    return true;
+  } catch (err) {
+    if (!opts.quiet) toast("Camera unavailable: " + err.message, "bad");
+    if (select) select.value = dev.activeId || "";
+    return false;
+  } finally {
+    if (select) select.disabled = false;
+  }
+}
+
+async function switchCameraDevice(kind, select) {
+  const wanted = select?.value || "";
+  if (kind === "ob") {
+    await applyCameraSelection(obCam, $("#ob-camera"), select, wanted, { quiet: true });
+  } else {
+    await applyCameraSelection(camera, $("#camera"), select, wanted);
+  }
+}
 
 async function openCamera(mode, name = "", profileId = "") {
   camera.mode = mode;
@@ -919,20 +1040,16 @@ async function openCamera(mode, name = "", profileId = "") {
   const shoot = $("#camera-shoot");
   if (shoot) shoot.disabled = false;
   $("#camera-modal").classList.remove("hidden");
-  try {
-    camera.stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" } });
-    const v = $("#camera");
-    v.srcObject = camera.stream;
-    try { await v.play(); } catch { /* autoplay attr handles it */ }
-  } catch (err) {
-    toast("Camera unavailable: " + err.message, "bad");
-    closeCamera();
-  }
+  const opened = await applyCameraSelection(
+    camera, $("#camera"), $("#camera-select"), preferredCameraId(),
+  );
+  if (!opened) closeCamera();
 }
 
 function closeCamera() {
   if (camera.stream) camera.stream.getTracks().forEach(t => t.stop());
   camera.stream = null;
+  camera.activeId = "";
   const v = $("#camera");
   if (v) v.srcObject = null;
   $("#camera-modal").classList.add("hidden");
@@ -1136,8 +1253,12 @@ function applyPersona(p, opts = {}) {
   document.documentElement.style.setProperty("--accent", color);
   $("#persona-name")?.replaceChildren(document.createTextNode(p.name || "PIXI"));
   $("#persona-avatar") && ($("#persona-avatar").textContent = p.avatar || (p.name || "P")[0]);
-  if ($("#brand-avatar")) setAvatarSlot($("#brand-avatar"), p);
-  else setAvatarSlot($("#brand"), p);
+  const brandAvatar = $("#brand-avatar");
+  if (brandAvatar) {
+    setAvatarSlot(brandAvatar, p);
+    brandAvatar.title = p.name || "PIXI";
+    brandAvatar.setAttribute("aria-label", p.name || "PIXI");
+  } else setAvatarSlot($("#brand"), p);
   setAvatarSlot($("#orb-letter"), p);
   setAvatarSlot($("#lock-letter"), p);
   const brandName = $("#brand-name");
@@ -2204,6 +2325,11 @@ async function enterApp(message = "", opts = {}) {
   $("#lock").classList.add("hidden");
   $("#onboard").classList.add("hidden");
   $("#app").classList.remove("hidden");
+  const ribbon = $("#app-ribbon");
+  if (ribbon) {
+    ribbon.scrollTop = 0;
+    requestAnimationFrame(() => { ribbon.scrollTop = 0; });
+  }
   try {
     await loadState();
   } catch { /* state is best-effort */ }
@@ -3306,10 +3432,7 @@ async function stylizeAvatarFile(file) {
 
 async function captureAvatarPhoto() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 } },
-      audio: false,
-    });
+    const stream = await openPreferredCameraStream({ hd: true });
     const video = document.createElement("video");
     video.srcObject = stream; video.muted = true; await video.play();
     await new Promise(r => setTimeout(r, 600));
@@ -3827,23 +3950,51 @@ function fmtClock() {
   const m = String(d.getMinutes()).padStart(2, "0");
   return `${h}:${m}`;
 }
+async function resolveWeatherCoords() {
+  try {
+    const pos = await new Promise((res, rej) =>
+      navigator.geolocation.getCurrentPosition(res, rej, { timeout: 6000, maximumAge: 600000 })
+    );
+    return { lat: pos.coords.latitude, lon: pos.coords.longitude };
+  } catch {
+    /* permission denied or unavailable */
+  }
+  // Electron main resolves a coarse location without renderer restrictions.
+  try {
+    const desktop = window.pixiDesktop;
+    if (desktop && typeof desktop.getLocation === "function") {
+      const loc = await desktop.getLocation();
+      if (loc && loc.ok && loc.latitude != null && loc.longitude != null) {
+        return { lat: Number(loc.latitude), lon: Number(loc.longitude) };
+      }
+    }
+  } catch {
+    /* try direct lookups below */
+  }
+  for (const url of ["https://ipapi.co/json/", "https://ipwho.is/", "http://ip-api.com/json/"]) {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(6000) });
+      const j = await res.json();
+      const lat = j.latitude ?? j.lat;
+      const lon = j.longitude ?? j.lon;
+      if (lat != null && lon != null) return { lat: Number(lat), lon: Number(lon) };
+    } catch {
+      /* next provider */
+    }
+  }
+  return null;
+}
+function renderWeatherText() {
+  const el = $("#weather-text");
+  if (!el) return;
+  if (S.weatherTemp != null) el.textContent = S.weatherTemp + "°C";
+  else el.textContent = "--°";
+}
 async function fetchWeather() {
   try {
-    let lat, lon;
-    try {
-      const pos = await new Promise((res, rej) =>
-        navigator.geolocation.getCurrentPosition(res, rej, { timeout: 6000, maximumAge: 600000 })
-      );
-      lat = pos.coords.latitude;
-      lon = pos.coords.longitude;
-    } catch {
-      // Permission denied or unavailable: fall back to coarse IP location.
-      const ip = await fetch("https://ipapi.co/json/", { signal: AbortSignal.timeout(6000) });
-      const ij = await ip.json();
-      if (ij.latitude == null) throw new Error("no location");
-      lat = ij.latitude;
-      lon = ij.longitude;
-    }
+    const coords = await resolveWeatherCoords();
+    if (!coords) throw new Error("no location");
+    const { lat, lon } = coords;
     const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current_weather=true&timezone=auto`, { signal: AbortSignal.timeout(8000) });
     const j = await r.json();
     const t = j.current_weather && j.current_weather.temperature;
@@ -3854,16 +4005,14 @@ async function fetchWeather() {
       try {
         localStorage.setItem("pixi_weather", JSON.stringify({ temp: S.weatherTemp, code: S.weatherCode, ts: Date.now() }));
       } catch { /* storage unavailable */ }
-      const el = $("#weather-text");
-      if (el) el.textContent = S.weatherTemp + "°C";
+      renderWeatherText();
     }
     return S.weatherTemp;
   } catch (e) {
-    S.weatherTemp = null;
-    S.weatherCode = null;
-    const el = $("#weather-text");
-    if (el) el.textContent = "--°";
-    return null;
+    // Keep a cached temperature visible instead of blanking the widget when a
+    // transient network request fails.
+    if (S.weatherTemp == null) renderWeatherText();
+    return S.weatherTemp;
   }
 }
 function startClock() {
@@ -4011,8 +4160,6 @@ function obLine(kind, key, name = "") {
   const line = (table[lang] && table[lang][key]) || (table.en && table.en[key]) || "";
   return String(line).replace("{name}", name);
 }
-
-const obCam = { stream: null, urls: [] };
 
 function obHint(text) {
   const el = $("#ob-hint");
@@ -4610,10 +4757,10 @@ async function obStartCamera() {
     if (!navigator.mediaDevices?.getUserMedia) $("#ob-face-hint").textContent = "Camera unavailable - skip this step.";
     return;
   }
-  try {
-    obCam.stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480, facingMode: "user" } });
-    $("#ob-camera").srcObject = obCam.stream;
-  } catch {
+  const opened = await applyCameraSelection(
+    obCam, $("#ob-camera"), $("#ob-camera-select"), preferredCameraId(), { quiet: true },
+  );
+  if (!opened) {
     $("#ob-face-hint").textContent = "Camera unavailable or permission denied - you can skip.";
   }
 }
@@ -4621,6 +4768,7 @@ async function obStartCamera() {
 function obStopCamera() {
   if (obCam.stream) obCam.stream.getTracks().forEach(t => t.stop());
   obCam.stream = null;
+  obCam.activeId = "";
   const v = $("#ob-camera");
   if (v) v.srcObject = null;
 }
@@ -5634,6 +5782,12 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
 
   /* camera */
   $("#camera-shoot").onclick = captureShot;
+  $("#camera-select")?.addEventListener("change", (e) => switchCameraDevice("modal", e.target));
+  $("#ob-camera-select")?.addEventListener("change", (e) => switchCameraDevice("ob", e.target));
+  navigator.mediaDevices?.addEventListener?.("devicechange", () => {
+    if (camera.stream) refreshCameraOptions(camera.activeId || "");
+    else if (obCam.stream) refreshCameraOptions(obCam.activeId || "");
+  });
   $("#camera-modal").addEventListener("click", (e) => { if (e.target.id === "camera-modal") closeCamera(); });
 
   bindHubGestures();
@@ -6178,15 +6332,376 @@ function bindMedia() {
   renderMedia();
 }
 
+/* ------------------------------------------------------------------ */
+/* application ribbon (Electron desktop shell) */
+/* ------------------------------------------------------------------ */
+let _ribbonLoaded = false;
+
+/* Embedded applications: the native app window is parented inside
+   #world-app-viewport, while #world-app-host carries the small toolbar
+   (maximize / close). Original world content stays in the DOM underneath. */
+const WORLD_APP = {
+  app: null,
+  opening: false,
+  observer: null,
+  watchersBound: false,
+  layoutFrame: 0,
+  layoutBusy: false,
+  layoutAgain: false,
+  mutationObserver: null,
+  watchTimer: 0,
+};
+
+function embeddedAppsAvailable() {
+  const d = window.pixiDesktop;
+  return !!(d && d.isElectron
+    && typeof d.openEmbeddedApp === "function"
+    && typeof d.layoutEmbeddedApp === "function"
+    && typeof d.maximizeEmbeddedApp === "function"
+    && typeof d.closeEmbeddedApp === "function");
+}
+
+function measureWorldAppViewport() {
+  const host = $("#world-app-host");
+  const viewport = $("#world-app-viewport");
+  const lock = $("#lock");
+  const appRoot = $("#app");
+  const blockingOverlay = !!document.querySelector(".modal:not(.hidden), #onboard:not(.hidden)");
+  let visible = !!host && !!viewport
+    && !host.classList.contains("hidden")
+    && !(lock && !lock.classList.contains("hidden"))
+    && !(appRoot && appRoot.classList.contains("hidden"))
+    && !blockingOverlay
+    && document.visibilityState !== "hidden";
+  if (!viewport) return { x: 0, y: 0, width: 0, height: 0, visible: false };
+  const r = viewport.getBoundingClientRect();
+  if (!(r.width > 1 && r.height > 1)) visible = false;
+  const scale = window.devicePixelRatio || 1;
+  return {
+    x: Math.round(r.left * scale),
+    y: Math.round(r.top * scale),
+    width: Math.round(r.width * scale),
+    height: Math.round(r.height * scale),
+    visible,
+  };
+}
+
+function scheduleWorldAppLayout() {
+  if (!WORLD_APP.app) return;
+  if (WORLD_APP.layoutFrame) return;
+  WORLD_APP.layoutFrame = requestAnimationFrame(async () => {
+    WORLD_APP.layoutFrame = 0;
+    if (!WORLD_APP.app) return;
+    if (WORLD_APP.layoutBusy) {
+      WORLD_APP.layoutAgain = true;
+      return;
+    }
+    WORLD_APP.layoutBusy = true;
+    try {
+      const rect = measureWorldAppViewport();
+      const res = await window.pixiDesktop.layoutEmbeddedApp(rect);
+      if (res && res.embedded === false && WORLD_APP.app) {
+        // The application window closed itself (or disappeared).
+        clearWorldAppUi();
+      }
+    } catch { /* layout will retry on the next resize */ }
+    finally {
+      WORLD_APP.layoutBusy = false;
+      if (WORLD_APP.layoutAgain) {
+        WORLD_APP.layoutAgain = false;
+        scheduleWorldAppLayout();
+      }
+    }
+  });
+}
+
+function bindWorldAppWatchers() {
+  bindWorldAppWatchers._done = true;
+  window.addEventListener("resize", scheduleWorldAppLayout);
+  document.addEventListener("visibilitychange", scheduleWorldAppLayout);
+  if (typeof MutationObserver === "function" && !WORLD_APP.mutationObserver) {
+    const mo = new MutationObserver(() => scheduleWorldAppLayout());
+    for (const sel of ["#lock", "#app", "#onboard", ".modal"]) {
+      document.querySelectorAll(sel).forEach((el) => {
+        mo.observe(el, { attributes: true, attributeFilter: ["class", "style"] });
+      });
+    }
+    WORLD_APP.mutationObserver = mo;
+  }
+}
+
+function attachWorldAppObserver() {
+  if (typeof ResizeObserver !== "function") return;
+  const viewport = $("#world-app-viewport");
+  const panel = document.querySelector(".world-panel");
+  if (!viewport) return;
+  if (!WORLD_APP.observer) {
+    WORLD_APP.observer = new ResizeObserver(() => scheduleWorldAppLayout());
+  }
+  WORLD_APP.observer.disconnect();
+  WORLD_APP.observer.observe(viewport);
+  if (panel) WORLD_APP.observer.observe(panel);
+}
+
+function setWorldAppBar(app) {
+  const title = $("#world-app-title");
+  if (title) title.textContent = app?.name || "Application";
+  const icon = $("#world-app-icon");
+  if (icon) {
+    if (app?.icon) {
+      icon.src = app.icon;
+      icon.classList.remove("hidden");
+    } else {
+      icon.removeAttribute("src");
+      icon.classList.add("hidden");
+    }
+  }
+}
+
+function setWorldAppButtonsDisabled(disabled) {
+  const host = $("#world-app-host");
+  if (!host) return;
+  host.querySelectorAll(".world-app-btn").forEach((btn) => { btn.disabled = !!disabled; });
+}
+
+function setWorldAppLoading(show, text) {
+  const loading = $("#world-app-loading");
+  if (loading) loading.classList.toggle("hidden", !show);
+  if (text) {
+    const label = $("#world-app-loading-text");
+    if (label) label.textContent = text;
+  }
+}
+
+function clearWorldAppUi() {
+  if (WORLD_APP.observer) {
+    WORLD_APP.observer.disconnect();
+    WORLD_APP.observer = null;
+  }
+  if (WORLD_APP.layoutFrame) {
+    cancelAnimationFrame(WORLD_APP.layoutFrame);
+    WORLD_APP.layoutFrame = 0;
+  }
+  WORLD_APP.layoutAgain = false;
+  if (WORLD_APP.watchTimer) {
+    clearInterval(WORLD_APP.watchTimer);
+    WORLD_APP.watchTimer = 0;
+  }
+  WORLD_APP.app = null;
+  WORLD_APP.opening = false;
+  document.body.classList.remove("app-opened");
+  const host = $("#world-app-host");
+  if (host) host.classList.add("hidden");
+  setWorldAppButtonsDisabled(false);
+}
+
+async function waitForWorldMorph() {
+  const bridge = $("#bridge");
+  if (!bridge) return;
+  await new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      bridge.removeEventListener("transitionend", onEnd);
+      resolve();
+    };
+    const onEnd = (ev) => {
+      if (ev.target === bridge && (ev.propertyName === "grid-template-columns" || ev.propertyName === "grid-template-rows")) {
+        finish();
+      }
+    };
+    bridge.addEventListener("transitionend", onEnd);
+    setTimeout(finish, 450);
+  });
+}
+
+async function openAppInWorldPanel(app) {
+  const desktop = window.pixiDesktop;
+  if (!desktop) return;
+
+  // Older preload builds don't expose the embedding IPC: keep plain launch.
+  if (!embeddedAppsAvailable()) {
+    try {
+      const res = await desktop.launchApp({ appId: app.appId, launch: app.launch, exe: app.exe });
+      if (res && res.ok === false) {
+        if (typeof toast === "function") toast(res.error || "Could not open app", "bad");
+        else console.warn("launch failed:", res.error);
+      }
+    } catch (err) {
+      if (typeof toast === "function") toast("Could not open app: " + err.message, "bad");
+      else console.warn("launch failed:", err);
+    }
+    return;
+  }
+
+  if (WORLD_APP.opening) return;
+  if (WORLD_APP.app) await closeWorldApp();
+
+  const host = $("#world-app-host");
+  if (!host) return;
+
+  WORLD_APP.opening = true;
+  // Morph the world panel to half-screen width (orb + media hide, Visual Hub shrinks).
+  document.body.classList.add("app-opened");
+  setWorldAppBar(app);
+  setWorldAppLoading(true, "Opening " + (app.name || "application") + "...");
+  setWorldAppButtonsDisabled(true);
+  host.classList.remove("hidden");
+  bindWorldAppWatchers();
+
+  // Wait for the morph transition to settle so the embedded app is sized to
+  // the final box and matches its width and height exactly.
+  await waitForWorldMorph();
+  await new Promise((resolve) => {
+    requestAnimationFrame(() => requestAnimationFrame(resolve));
+  });
+
+  const rect = measureWorldAppViewport();
+  try {
+    const res = await desktop.openEmbeddedApp({
+      app: {
+        appId: app.appId || "",
+        launch: app.launch || "shell",
+        exe: app.exe || "",
+        targetExe: app.targetExe || "",
+        name: app.name || "",
+      },
+      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    });
+    if (res && res.ok) {
+      WORLD_APP.app = app;
+      WORLD_APP.opening = false;
+      setWorldAppLoading(false);
+      setWorldAppButtonsDisabled(false);
+      attachWorldAppObserver();
+      scheduleWorldAppLayout();
+      // Detect an embedded window that closed or crashed on its own.
+      if (!WORLD_APP.watchTimer) {
+        WORLD_APP.watchTimer = setInterval(scheduleWorldAppLayout, 900);
+      }
+      return;
+    }
+    const fellBack = !!(res && res.fallback);
+    clearWorldAppUi();
+    if (fellBack) {
+      toast((app.name || "Application") + " opened in its own window.", "ok");
+    } else {
+      toast((res && res.error) || ("Could not open " + (app.name || "application")), "bad");
+    }
+  } catch (err) {
+    clearWorldAppUi();
+    toast("Could not open " + (app.name || "application") + ": " + (err && err.message ? err.message : err), "bad");
+  }
+}
+
+async function closeWorldApp() {
+  const desktop = window.pixiDesktop;
+  clearWorldAppUi();
+  if (desktop && typeof desktop.closeEmbeddedApp === "function") {
+    try {
+      const res = await desktop.closeEmbeddedApp();
+      if (res && res.ok === false) {
+        if (typeof toast === "function") toast(res.error || "Could not close application", "bad");
+      }
+    } catch (err) {
+      if (typeof toast === "function") toast("Could not close application: " + (err && err.message ? err.message : err), "bad");
+    }
+  }
+}
+
+async function maximizeWorldApp() {
+  const desktop = window.pixiDesktop;
+  if (!desktop || typeof desktop.maximizeEmbeddedApp !== "function") return;
+  if (!WORLD_APP.app) return;
+  let res = null;
+  try {
+    res = await desktop.maximizeEmbeddedApp();
+  } catch (err) {
+    res = { ok: false, error: err && err.message ? err.message : String(err) };
+  }
+  clearWorldAppUi();
+  if (res && res.ok === false) {
+    if (typeof toast === "function") toast(res.error || "Could not open application in a window", "bad");
+  }
+}
+
+function bindWorldAppToolbar() {
+  const closeBtn = $("#world-app-close");
+  if (closeBtn) closeBtn.onclick = () => { closeWorldApp(); };
+  const maxBtn = $("#world-app-maximize");
+  if (maxBtn) maxBtn.onclick = () => { maximizeWorldApp(); };
+}
+
+function renderApplicationRibbon(apps) {
+  const ribbon = $("#app-ribbon");
+  if (!ribbon) return;
+  ribbon.innerHTML = "";
+  if (!Array.isArray(apps) || !apps.length) {
+    const empty = document.createElement("div");
+    empty.className = "app-ribbon-empty";
+    empty.textContent = "No applications";
+    ribbon.appendChild(empty);
+    return;
+  }
+  for (const app of apps) {
+    if (!app || !app.name) continue;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "app-ribbon-item";
+    btn.title = app.name || "Application";
+    btn.dataset.appId = app.id || "";
+    btn.setAttribute("aria-label", "Open " + (app.name || "application"));
+    if (app.icon) {
+      const img = document.createElement("img");
+      img.src = app.icon;
+      img.alt = "";
+      img.draggable = false;
+      btn.appendChild(img);
+    } else {
+      const fallback = document.createElement("span");
+      fallback.className = "app-ribbon-fallback";
+      fallback.textContent = String(app.name || "?").trim().charAt(0).toUpperCase() || "?";
+      btn.appendChild(fallback);
+    }
+    btn.addEventListener("click", () => {
+      openAppInWorldPanel(app);
+    });
+    ribbon.appendChild(btn);
+  }
+}
+
+async function initApplicationRibbon() {
+  bindWorldAppToolbar();
+  if (_ribbonLoaded) return;
+  _ribbonLoaded = true;
+  const ribbon = $("#app-ribbon");
+  if (!ribbon) return;
+  const desktop = window.pixiDesktop;
+  if (!desktop || !desktop.isElectron || typeof desktop.listInstalledApps !== "function") {
+    ribbon.classList.add("hidden");
+    return;
+  }
+  try {
+    const apps = await desktop.listInstalledApps();
+    renderApplicationRibbon(apps);
+  } catch (err) {
+    console.warn("application ribbon failed to load apps:", err);
+    renderApplicationRibbon([]);
+  }
+}
+
 async function boot() {
   bind();
   initOrb();
   loadLaptopVoices();
+  initApplicationRibbon();
   try {
     const wc = JSON.parse(localStorage.getItem("pixi_weather") || "null");
     if (wc && Date.now() - Number(wc.ts || 0) < 30 * 60 * 1000) {
       if (wc.temp != null) S.weatherTemp = Math.round(Number(wc.temp));
       if (wc.code != null) S.weatherCode = Number(wc.code);
+      renderWeatherText();
     }
   } catch { /* ignore malformed cache */ }
   S.token = sessionStorage.getItem("pixi_token") || "";
