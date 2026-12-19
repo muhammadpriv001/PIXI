@@ -39,9 +39,9 @@ EVENT_PREFIX = "PIXI_AS3_EVENT "
 # logging are redirected to the run log file.
 _EVENT_STREAM = sys.stdout
 _RUN_LOG = None
-# HWND of the Chrome/browser window/profile hosting the PIXI web app (passed
-# in by the parent).  Browser "open" and "switch" requests reuse this window
-# instead of spawning a new browser window/profile picker.
+# HWND of the PIXI desktop window (Electron, or a legacy browser window)
+# hosting the app (passed in by the parent).  App "open" and "switch" requests
+# reuse this window instead of spawning a new browser window/profile picker.
 _PIXI_HWND = 0
 _BROWSER_ALIASES = {
     "chrome": "chrome",
@@ -219,7 +219,7 @@ def _activate_window_matching(query: str) -> bool:
             ranked.append((2, hwnd))
         elif low.startswith(qstem + " ") or low.startswith(qstem + " -") or low.startswith(qstem + ":") or low.startswith(qstem + ","):
             ranked.append((3, hwnd))
-        elif qstem and qstem in low and not proc.startswith(("chrome", "msedge", "firefox", "brave")):
+        elif qstem and qstem in low and not proc.startswith(("chrome", "msedge", "firefox", "brave", "electron")):
             ranked.append((4, hwnd))
     for _, hwnd in sorted(ranked):
         if _focus_window(hwnd):
@@ -584,9 +584,9 @@ def main() -> int:
 
     guidance = (
         "\n\nPIXI desktop-control rules:\n"
-        "- You are already controlling the real Windows desktop. PIXI's chat/browser window is currently in the foreground.\n"
-        "- Do NOT click inside the PIXI browser window or repeat clicks on it. Use agent.open('AppName') to launch applications (for example agent.open('Spotify') or agent.open('Notepad')).\n"
-        "- Use the existing browser window/profile; never open a new browser window or profile picker, and never navigate the PIXI tab away from the PIXI app.\n"
+        "- You are already controlling the real Windows desktop. PIXI's own desktop window is currently in the foreground.\n"
+        "- Do NOT click inside the PIXI window or repeat clicks on it. Use agent.open('AppName') to launch applications (for example agent.open('Spotify') or agent.open('Notepad')).\n"
+        "- Treat PIXI's window as the user's control panel: leave it running, never navigate it away from the PIXI app, and work in other windows.\n"
         "- Use agent.hotkey([...]) for shortcuts, agent.type(...) to enter text, and agent.done() only after verifying the result on screen.\n"
         "- If an action does not change the screen, do not repeat it; try a different approach.\n"
     )

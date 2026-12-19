@@ -2521,13 +2521,18 @@ async function talk(button, mode = "hold") {
   if (speech) {
     await new Promise(r => setTimeout(r, 700));
     speech.stop();
+    // Give the recogniser a moment to deliver its final result before falling
+    // back to server-side transcription.
+    await new Promise(r => setTimeout(r, 250));
   }
+  const browserText = (speech?.text() || "").trim();
   setTicker("checking voiceprint...");
-  $("#vc-label").textContent = "Checking your voiceprint...";
+  $("#vc-label").textContent = "Verifying voiceprint and transcribing...";
   const form = new FormData();
   form.append("audio", blob, "voice.wav");
   form.append("persona_id", S.personaId || "");
   form.append("lang", S.lang);
+  form.append("browser_text", browserText);
   const check = await apiForm("/api/chat/voice", form);
   $("#orb").classList.remove("listening");
   $("#vc-label").textContent = "Opening the voice channel...";
@@ -2540,10 +2545,19 @@ async function talk(button, mode = "hold") {
     }
     return;
   }
-  const text = speech?.text() || "";
+  const text = (check.text || browserText || "").trim();
   if (!text) {
     setTicker("");
-    toast("Verified, but speech-to-text found nothing. Type it instead (or use Chrome).", "bad");
+    const why = check.stt_error || "";
+    if (why === "rate_limited") {
+      toast("Voice verified, but transcription is rate-limited right now. Type it instead.", "bad");
+    } else if (why === "no_key") {
+      toast("Voice verified, but speech-to-text is not configured. Type it instead.", "bad");
+    } else if (why === "silent") {
+      toast("Voice verified, but I didn't hear anything. Try again or type it.", "bad");
+    } else {
+      toast("Verified, but speech-to-text found nothing. Try again or type it.", "bad");
+    }
     return;
   }
   setTicker("");
