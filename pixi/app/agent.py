@@ -823,7 +823,7 @@ def _task_now() -> float:
 
 
 def _task_snapshot(rec: dict[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in rec.items() if k != "steps"}
+    out = {k: v for k, v in rec.items() if k != "steps" and not str(k).startswith("_")}
     out["steps"] = [dict(s) for s in (rec.get("steps") or [])]
     return out
 
@@ -1595,6 +1595,68 @@ async def _task_heartbeat(rec: dict[str, Any]) -> None:
         return
 
 
+async def _brief_task_summary(rec: dict[str, Any], name: str, task: str, ok: bool) -> str:
+    """One short WhatsApp sentence describing what the finished task achieved."""
+    reply = " ".join(str(rec.get("reply") or "").split())
+    err = " ".join(str(rec.get("error") or "").split())
+    if not reply:
+        reply = err or ("Task completed successfully." if ok else "The task could not be completed.")
+    try:
+        text = await asyncio.wait_for(
+            grok.complete_text(
+                "You write ONE ultra-brief WhatsApp status summary for a finished task. "
+                "Reply with only one short sentence of at most 18 words, plain text, no markdown, "
+                "no greeting, no emojis. State the concrete result or failure.",
+                f"Character: {name}\nTask: {task[:400]}\nOutcome: {'completed' if ok else 'failed'}\n"
+                f"Result:\n{reply[:1200]}\n\nBrief summary:",
+                temperature=0.2,
+                max_tokens=120,
+                reasoning_effort="low",
+            ),
+            timeout=8.0,
+        )
+        text = " ".join((text or "").strip().strip('"').split())
+        if text:
+            parts = re.split(r"(?<=[.!?])\s+", text)
+            text = parts[0] if parts else text
+            words = text.split()
+            if len(words) > 22:
+                text = " ".join(words[:22]).rstrip(".,;:") + "."
+            if text:
+                return text[:180]
+    except Exception as exc:
+        log.debug("brief task summary failed: %s", exc)
+    first = re.split(r"(?<=[.!?])\s+|\n+", reply.strip())[0].strip()
+    if len(first) > 160:
+        first = first[:157].rstrip() + "..."
+    return first or ("Task completed." if ok else "Task failed.")
+
+
+async def _notify_task_completion(rec: dict[str, Any], ok: bool) -> None:
+    """Send a final confirmation + brief summary back to the originating WhatsApp chat."""
+    target = rec.get("_notify")
+    if not isinstance(target, dict) or target.get("channel") != "whatsapp":
+        return
+    to = str(target.get("to") or "").strip()
+    if not to or rec.get("_completion_notified"):
+        return
+    rec["_completion_notified"] = True
+    name = str(rec.get("target_name") or rec.get("target_id") or "PIXI")
+    task = str(rec.get("task") or "").strip()
+    try:
+        summary = await _brief_task_summary(rec, name, task, ok)
+        confirm = f"Done - {name} completed the task." if ok else f"{name} couldn't complete the task."
+        for body in (confirm, f"Summary: {summary}"):
+            try:
+                sent = await whatsapp.send_message(to, body, timeout=25)
+                if not sent.get("ok"):
+                    log.warning("WhatsApp completion message failed: %s", sent.get("error"))
+            except Exception as exc:
+                log.warning("WhatsApp completion message failed: %s", exc)
+    except Exception:
+        log.warning("task completion WhatsApp notify failed", exc_info=True)
+
+
 async def _run_character_task(rec: dict[str, Any]) -> None:
     pid = str(rec.get("target_id") or "pixi")
     name = str(rec.get("target_name") or pid)
@@ -1747,6 +1809,7 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
                                              "status": rec.get("status"), "ok": ok})
         await _emit_task(rec, "done")
+        await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         # Move on to the next queued task for this character without a gap.
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
@@ -1803,6 +1866,7 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
         db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
                                              "status": rec.get("status"), "ok": ok, "engine": "agent_s3"})
         await _emit_task(rec, "done")
+        await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
             nxt = q.get_nowait()
@@ -1853,6 +1917,7 @@ async def _run_character_task_whatsapp(rec: dict[str, Any], task: str, name: str
                                              "status": rec.get("status"), "ok": ok,
                                              "engine": "whatsapp_bridge"})
         await _emit_task(rec, "done")
+        await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
             nxt = q.get_nowait()
@@ -1902,6 +1967,7 @@ async def _run_character_task_spotify(rec: dict[str, Any], task: str, name: str,
         db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
                                              "status": rec.get("status"), "ok": ok, "engine": "spotify"})
         await _emit_task(rec, "done")
+        await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
             nxt = q.get_nowait()
@@ -1913,7 +1979,8 @@ async def _run_character_task_spotify(rec: dict[str, Any], task: str, name: str,
 
 async def _enqueue_character_task(target: dict[str, Any], task: str, requested_by: str,
                                   origin_persona_id: str, origin_name: str = "",
-                                  route: str = "") -> dict[str, Any]:
+                                  route: str = "",
+                                  notify: dict[str, Any] | None = None) -> dict[str, Any]:
     pid = str(target.get("id") or "pixi")
     name = str(target.get("name") or pid)
     now_ts = _task_now()
@@ -1936,6 +2003,7 @@ async def _enqueue_character_task(target: dict[str, Any], task: str, requested_b
         "reply": "",
         "error": "",
         "model": "",
+        "_notify": notify if isinstance(notify, dict) and notify else None,
     }
     if _CHAR_BUSY.get(pid):
         rec["status"] = "queued"
@@ -2124,7 +2192,8 @@ async def respond(text: str, persona_id: str | None = None,
                   lang: str = "auto", allow_tools: bool = True,
                   mood_info: dict[str, Any] | None = None,
                   context_key: str = "",
-                  route: str = "") -> dict[str, Any]:
+                  route: str = "",
+                  notify: dict[str, Any] | None = None) -> dict[str, Any]:
     main = persona(persona_id)
     persona_id = str(main["id"])
     route_hint = str(route or "").strip().lower().replace("-", "_")
@@ -2253,6 +2322,7 @@ async def respond(text: str, persona_id: str | None = None,
         info = await _enqueue_character_task(
             target, task, str(main.get("name") or "Pixi"), persona_id,
             origin_name=str(main.get("name") or "Pixi"), route=route_hint,
+            notify=notify,
         )
         status = str(info.get("status") or "started")
         task_rec = info.get("task") or {}

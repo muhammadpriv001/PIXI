@@ -157,6 +157,7 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
                 allow_tools=True,
                 context_key=f"whatsapp:{from_id}",
                 route=route_hint,
+                notify={"channel": "whatsapp", "to": from_id, "group": group or "PIXI"},
             )
 
         task = asyncio.create_task(_decide_and_respond())
