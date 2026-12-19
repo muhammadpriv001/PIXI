@@ -1827,13 +1827,15 @@ async def chat_voice(
     audio: UploadFile = File(...),
     persona_id: str = Form(""),
     lang: str = Form("auto"),
+    browser_text: str = Form(""),
     token: str = Header("", alias="X-Pixi-Token"),
 ) -> dict[str, Any]:
-    """Verify the speaker first; only then accept the (client-side) transcript.
+    """Verify the speaker, then return a transcript for the verified clip.
 
-    Browsers without cloud speech recognition can still call /api/chat after
-    unlocking; this route exists so a voice clip alone can never reach the agent
-    without passing the voiceprint gate.
+    The speaker voiceprint is always checked first.  Chrome/Edge can provide a
+    live transcript from the Web Speech API; when it cannot (Electron, offline
+    builds), the verified clip is transcribed by Groq Whisper.  A voice clip
+    alone can never reach the agent without passing the voiceprint gate.
     """
     raw = await audio.read()
     import asyncio
@@ -1845,8 +1847,79 @@ async def chat_voice(
     tone = await asyncio.to_thread(mood.analyze_audio, raw)
     mood.set_last_voice(tone)
     text_mood = mood.fuse({}, tone)
+    text = (browser_text or "").strip()
+    stt_error = ""
+    if not text:
+        text, stt_error = await _transcribe_voice(raw, lang)
     return {"ok": True, "speaker": check.get("speaker"), "score": check.get("score"),
-            "mood": text_mood, "voice_tone": tone}
+            "mood": text_mood, "voice_tone": tone, "text": text, "stt_error": stt_error}
+
+
+async def _transcribe_voice(raw: bytes, lang: str = "auto") -> tuple[str, str]:
+    """Transcribe a verified voice clip with Groq Whisper.
+
+    Returns ``(text, error)``.  An empty error means success.  This keeps the
+    same Groq credentials the rest of PIXI already uses, and works inside the
+    Electron desktop app where Chromium's Web Speech API is unavailable.
+    """
+    if not raw:
+        return "", "empty_audio"
+    # Ignore near-silent clips so the model cannot hallucinate a command.
+    try:
+        import array
+        import io
+        import wave
+
+        with wave.open(io.BytesIO(raw), "rb") as w:
+            if w.getsampwidth() == 2 and w.getnframes():
+                samples = array.array("h")
+                samples.frombytes(w.readframes(w.getnframes()))
+                peak = max((abs(s) for s in samples), default=0)
+                if peak < 180:
+                    return "", "silent"
+    except Exception:
+        pass
+    key, _model, base = grok.credentials()
+    if not key:
+        return "", "no_key"
+    model = (os.environ.get("GROQ_STT_MODEL") or "whisper-large-v3-turbo").strip()
+    data: dict[str, str] = {
+        "model": model,
+        "response_format": "json",
+        "temperature": "0",
+    }
+    code = (lang or "").strip().lower()
+    if code in ("en", "hi", "ur"):
+        data["language"] = code
+    elif code == "roman":
+        # Roman Hindi/Urdu is Hindi/Urdu speech written in Latin script.
+        data["language"] = "hi"
+        data["prompt"] = (
+            "Roman Hindi/Urdu written in Latin script, for example: "
+            "mujhe kal subah yaad dilana."
+        )
+    try:
+        async with httpx.AsyncClient(timeout=90) as client:
+            res = await client.post(
+                f"{base}/audio/transcriptions",
+                headers={"Authorization": f"Bearer {key}"},
+                files={"file": ("speech.wav", raw, "audio/wav")},
+                data=data,
+            )
+    except Exception as exc:
+        log.warning("voice transcription request failed: %s", str(exc)[:200])
+        return "", "network"
+    if res.status_code != 200:
+        log.warning("voice transcription failed (%s): %s", res.status_code, res.text[:300])
+        if res.status_code == 429:
+            return "", "rate_limited"
+        return "", f"http_{res.status_code}"
+    try:
+        payload = res.json()
+    except Exception:
+        return "", "bad_response"
+    text = str((payload or {}).get("text") or "").strip()
+    return text, "" if text else "empty_text"
 
 
 # --------------------------------------------------------------------------- #

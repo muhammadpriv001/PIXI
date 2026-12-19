@@ -437,7 +437,7 @@ _PIXI_CONNECTIONS = """PIXI connections and execution capabilities (hard-coded):
 3. Agent S3 whole-PC control (Windows desktop GUI automation):
    - Opens/launches desktop apps, clicks, types, scrolls, drags, presses shortcuts,
      changes system settings, operates browser UI, file dialogs, and visible windows.
-   - Shows PIXI's teal border/cursor overlay and returns focus to the exact PIXI Chrome window.
+   - Shows PIXI's teal border/cursor overlay and returns focus to the exact PIXI desktop window.
    - NEVER used for WhatsApp messages or Spotify playback.
 4. Google account (Gmail, Calendar, Contacts; Contacts merged into the WhatsApp directory):
    - Calendar/events, Gmail/email, Google Contacts lookup and contact management.

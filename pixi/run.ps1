@@ -6,6 +6,22 @@ $Port = if ($env:PIXI_PORT) { [int]$env:PIXI_PORT } else { 8765 }
 $Url  = "http://127.0.0.1:$Port"
 $Venv = Join-Path $PSScriptRoot ".venv"
 $Py   = Join-Path $Venv "Scripts\python.exe"
+$ElectronExe = Join-Path $PSScriptRoot "node_modules\electron\dist\electron.exe"
+$ElectronCmd = Join-Path $PSScriptRoot "node_modules\.bin\electron.cmd"
+
+function Start-PixiApp {
+  if (Test-Path $ElectronExe) {
+    Start-Process -FilePath $ElectronExe -ArgumentList @($PSScriptRoot) -WorkingDirectory $PSScriptRoot | Out-Null
+    return $true
+  }
+  if (Test-Path $ElectronCmd) {
+    Start-Process -FilePath $ElectronCmd -ArgumentList @(".") -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
+    return $true
+  }
+  Write-Host "  The PIXI desktop app is not installed yet." -ForegroundColor Red
+  Write-Host "  Run 'npm install' in $PSScriptRoot once, then start PIXI again." -ForegroundColor Red
+  return $false
+}
 
 function Find-Python {
   $candidates = @(
@@ -21,13 +37,12 @@ function Find-Python {
   return $null
 }
 
-# Already running? Open it instead of failing on a busy port.
+# Already running? Open the desktop app instead of failing on a busy port.
 try {
   Invoke-WebRequest -UseBasicParsing "$Url/api/health" -TimeoutSec 2 | Out-Null
   Write-Host ""
   Write-Host "  PIXI is already running at $Url" -ForegroundColor Cyan
-  Start-Process $Url
-  Read-Host "  Press Enter to close this window"
+  Start-PixiApp | Out-Null
   exit 0
 } catch {
   # Not running yet.
@@ -61,6 +76,27 @@ if (-not (Test-Path $Py)) {
   }
 }
 
+# The desktop frontend (Electron) is what the user sees; make sure it exists.
+if (-not (Test-Path $ElectronExe) -and -not (Test-Path $ElectronCmd)) {
+  if (Get-Command npm -ErrorAction SilentlyContinue) {
+    Write-Host ""
+    Write-Host "  Installing desktop dependencies (Electron, first run only) ..." -ForegroundColor Cyan
+    & npm install --no-audit --no-fund --prefix $PSScriptRoot
+    # npm may skip Electron's binary download in restricted setups; run it
+    # explicitly so the app can open.
+    $electronInstall = Join-Path $PSScriptRoot "node_modules\electron\install.js"
+    if (-not (Test-Path $ElectronExe) -and (Test-Path $electronInstall)) {
+      & node $electronInstall
+    }
+  }
+  if (-not (Test-Path $ElectronExe) -and -not (Test-Path $ElectronCmd)) {
+    Write-Host "  Node.js/npm was not found or Electron could not be installed." -ForegroundColor Red
+    Write-Host "  Install Node.js from https://nodejs.org/ then run this again." -ForegroundColor Red
+    Read-Host "  Press Enter to close"
+    exit 1
+  }
+}
+
 # First boot: trigger Google auto-setup helper once (separate window, waits for PIXI server).
 $googleMarker = Join-Path $PSScriptRoot "data\.google_setup_prompted"
 $googleHelper = Join-Path $PSScriptRoot "scripts\google_auto_setup.py"
@@ -76,20 +112,12 @@ if ((Test-Path $googleHelper) -and -not (Test-Path $googleMarker)) {
 }
 
 Write-Host ""
-Write-Host "  PIXI is starting ..." -ForegroundColor Cyan
+Write-Host "  PIXI is starting in its desktop window ..." -ForegroundColor Cyan
 Write-Host "  Local address: $Url"
-Write-Host "  Close this window to stop PIXI."
 Write-Host ""
 
-# Open the browser once the server answers.
-Start-Process powershell -WindowStyle Hidden -ArgumentList @(
-  "-NoProfile", "-Command",
-  "for (`$i=0; `$i -lt 60; `$i++) { try { Invoke-WebRequest -UseBasicParsing '$Url/api/health' -TimeoutSec 1 | Out-Null; Start-Process '$Url'; break } catch { Start-Sleep -Milliseconds 700 } }"
-) | Out-Null
-
-try {
-  & $Py -m uvicorn app.main:app --host 127.0.0.1 --port $Port
-} finally {
-  Write-Host ""
-  Write-Host "  PIXI stopped." -ForegroundColor DarkGray
-}
+# The Electron desktop shell owns the app: it starts the backend if needed and
+# stops it again when the PIXI window is closed.  No system browser is used.
+$env:PIXI_SERVER_START_GRACE = "0"
+if (-not (Start-PixiApp)) { Read-Host "  Press Enter to close"; exit 1 }
+exit 0

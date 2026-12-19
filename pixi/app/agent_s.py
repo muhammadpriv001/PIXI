@@ -10,7 +10,7 @@ runs in its own virtualenv under ``pixi/agent_s_runtime/.venv``.  This module:
   tells it whether it is excluded from screen capture (``WDA_EXCLUDEFROMCAPTURE``)
   or must hide while the agent takes screenshots,
 * borrows the user's pointer during control and returns it afterwards,
-* gives focus back to the PIXI browser window when control finishes.
+* gives focus back to the PIXI desktop window (Electron) when control finishes.
 """
 from __future__ import annotations
 
@@ -319,6 +319,10 @@ def _set_cursor_pos(pos: tuple[int, int] | None) -> None:
 _PIXI_TITLE = "PIXI - Personal Interactive eXpression Interpreter"
 _PIXI_WINDOW_FILE = config.DATA / "pixi_window.json"
 _BROWSER_STEMS = {"chrome", "msedge", "firefox", "brave", "opera"}
+# PIXI's desktop frontend is Electron (process stem ``electron`` in
+# development, ``pixi`` when packaged).  Older browser-hosted windows are
+# still recognised so upgrades keep working.
+_DESKTOP_STEMS = _BROWSER_STEMS | {"electron", "pixi"}
 
 
 def _window_process_stem(hwnd: int) -> str:
@@ -370,9 +374,10 @@ def _is_pixi_title(title: str, proc: str = "") -> bool:
     if not low:
         return False
     # Never match VS Code ("index.html - PIXI - Visual Studio Code") or
-    # File Explorer ("PIXI - File Explorer").  PIXI's web app lives in a browser.
+    # File Explorer ("PIXI - File Explorer").  PIXI lives in its Electron
+    # desktop window (or, on older installs, a browser window).
     if _PIXI_TITLE.lower() in low:
-        if not proc or proc in _BROWSER_STEMS:
+        if not proc or proc in _DESKTOP_STEMS:
             return True
         return False
     if low.startswith("pixi - ") and ("chrome" in low or "edge" in low or "firefox" in low
@@ -383,6 +388,16 @@ def _is_pixi_title(title: str, proc: str = "") -> bool:
 
 def is_browser_window(hwnd: int) -> bool:
     return bool(hwnd) and _window_process_stem(hwnd) in _BROWSER_STEMS
+
+
+def is_pixi_window(hwnd: int) -> bool:
+    """True when ``hwnd`` is PIXI's own desktop window (Electron or legacy browser)."""
+    if not hwnd:
+        return False
+    proc = _window_process_stem(hwnd)
+    if proc not in _DESKTOP_STEMS:
+        return False
+    return _is_pixi_title(_window_title(hwnd), proc)
 
 
 def _remember_pixi_window(hwnd: int) -> None:
@@ -412,7 +427,7 @@ def _load_remembered_pixi_window() -> int:
         import ctypes
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-        if user32.IsWindow(hwnd) and is_browser_window(hwnd):
+        if user32.IsWindow(hwnd) and is_pixi_window(hwnd):
             return hwnd
     except Exception:
         pass
@@ -432,7 +447,7 @@ def foreground_window() -> int:
 
 
 def find_pixi_window(prefer_hwnd: int = 0) -> int:
-    """HWND the PIXI web app's browser window (same profile/tab we started from)."""
+    """HWND of PIXI's desktop window (the exact window we were started from)."""
     if sys.platform != "win32":
         return 0
     try:
@@ -452,7 +467,7 @@ def find_pixi_window(prefer_hwnd: int = 0) -> int:
                 if not title:
                     return True
                 proc = _window_process_stem(h)
-                if proc in _BROWSER_STEMS and _is_pixi_title(title, proc):
+                if proc in _DESKTOP_STEMS and _is_pixi_title(title, proc):
                     matches.append(h)
             except Exception:
                 pass
@@ -462,7 +477,7 @@ def find_pixi_window(prefer_hwnd: int = 0) -> int:
         preferred = int(prefer_hwnd or 0)
         if preferred and user32.IsWindow(preferred):
             proc = _window_process_stem(preferred)
-            if proc in _BROWSER_STEMS:
+            if proc in _DESKTOP_STEMS:
                 if preferred in matches or _is_pixi_title(_window_title(preferred), proc):
                     return preferred
         if matches:
@@ -477,7 +492,7 @@ def find_pixi_window(prefer_hwnd: int = 0) -> int:
 
 
 def restore_pixi_window(hwnd: int = 0) -> bool:
-    """Bring the exact PIXI browser window/profile we started from back to the foreground."""
+    """Bring the exact PIXI desktop window we started from back to the foreground."""
     if sys.platform != "win32":
         return False
     try:
@@ -643,16 +658,15 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     json_path = run_base.with_suffix(".json")
 
     user_hand = _get_cursor_pos()
-    # Remember the exact browser window/profile that hosts the PIXI web app
-    # (the same window/tab the user is chatting from).  Even if its title
-    # changes during control, its HWND lets us return to that exact window
-    # instead of another Chrome profile window, a new tab, or an unrelated app.
+    # Remember the exact PIXI desktop window that the user is chatting from.
+    # Even if its title changes during control, its HWND lets us return to that
+    # exact window instead of another app or a newly opened window.
     original_foreground = foreground_window()
     original_pixi = find_pixi_window(prefer_hwnd=original_foreground)
-    if not original_pixi and is_browser_window(original_foreground):
-        # PIXI tab may not be the active tab in that browser window; if the
-        # user invoked PIXI from the browser, that window is the one they
-        # started from.  Otherwise use the last known PIXI browser window.
+    if not original_pixi and (is_browser_window(original_foreground) or is_pixi_window(original_foreground)):
+        # Legacy browser host with a non-PIXI tab active, or PIXI window whose
+        # title was momentarily changed: that foreground window is still the
+        # one the user invoked PIXI from.
         original_pixi = original_foreground
     if not original_pixi:
         original_pixi = _load_remembered_pixi_window()
@@ -782,7 +796,7 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     # Pointer borrowing: return cursor to the user's hand position.
     _set_cursor_pos(user_hand)
 
-    # Give the user their exact PIXI browser window/tab back once control has ended.
+    # Give the user their exact PIXI desktop window back once control has ended.
     restored = False
     try:
         restored = await asyncio.to_thread(restore_pixi_window, int(original_pixi or 0))
