@@ -305,10 +305,11 @@ async def _startup() -> None:
     except Exception:
         pass
     # Launch (and supervise) the Node.js WhatsApp bridge automatically so
-    # starting PIXI also brings WhatsApp online.  Clear any stored WhatsApp
-    # session first so a fresh QR code is shown on every server restart.
+    # starting PIXI also brings WhatsApp online.  Keep the linked session on
+    # normal restarts; stale bridge processes are killed, and a fresh QR is
+    # only needed when no saved session exists.
     try:
-        whatsapp_bridge.clear_session()
+        whatsapp_bridge.clear_session(preserve_auth=True)
     except Exception:
         pass
     try:

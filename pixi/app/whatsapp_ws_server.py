@@ -111,6 +111,8 @@ async def _handle_ui(websocket) -> None:
                 await _forward_to_bridge({"type": "get_qr"})
             elif kind == "send_message":
                 await _forward_to_bridge(data)
+            elif kind == "set_group_icon":
+                await _forward_to_bridge(data)
     except ConnectionClosed:
         pass
     finally:
@@ -225,7 +227,7 @@ async def _handle_bridge(websocket) -> None:
             kind = data.get("type")
 
             # Correlated RPC replies from the bridge.
-            if kind in ("send_result", "contacts_result"):
+            if kind in ("send_result", "contacts_result", "icon_result"):
                 rid = str(data.get("request_id") or "")
                 fut = PENDING.get(rid) if rid else None
                 if fut is not None and not fut.done():

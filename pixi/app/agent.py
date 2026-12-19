@@ -357,6 +357,7 @@ def _character_context_md(p: dict[str, Any]) -> str:
 _PIXI_CONNECTIONS = """PIXI connections and execution capabilities (hard-coded):
 1. WhatsApp Bridge (linked WhatsApp account, whatsapp-web.js over local WebSocket):
    - Sends and schedules WhatsApp messages to contacts/groups through the bridge.
+   - Updates a WhatsApp group's icon/picture (including using PIXI's project favicon).
    - Lists WhatsApp contacts/groups and handles numbered contact disambiguation.
    - Listens to the WhatsApp group named "PIXI" for user inputs and replies there.
    - Handles implicit person-to-person messaging even when the user never says "WhatsApp":
@@ -1018,7 +1019,7 @@ Reply with EXACTLY ONE WORD from: WHATSAPP, SPOTIFY, PC_CONTROL, TASK, CHAT, VIS
 {_PIXI_CONNECTIONS}
 
 Decision rules (apply even when the user does not name the service):
-- WHATSAPP = any request to communicate with a person or group on WhatsApp: send/text/message/tell/say/ask a contact or group something, schedule a WhatsApp message, list WhatsApp contacts/groups or scheduled messages, or pick from a contact list. Treat "tell Ali I'll be late", "message Mom I reached home", "ask Sara if she is coming", "say to the family group dinner is at 8", "whatsapp Ali that I reached home" as WHATSAPP even though the word "WhatsApp" is absent. Do NOT confuse with "tell me a joke", "say that again", "text summarization", or "message me the result" (those are CHAT or TASK).
+- WHATSAPP = any request to communicate with a person or group on WhatsApp (send/text/message/tell/say/ask a contact or group something, schedule a WhatsApp message, update a WhatsApp group icon/picture, list WhatsApp contacts/groups or scheduled messages, or pick from a contact list). Treat "tell Ali I'll be late", "message Mom I reached home", "ask Sara if she is coming", "say to the family group dinner is at 8", "whatsapp Ali that I reached home" as WHATSAPP even though the word "WhatsApp" is absent. Do NOT confuse with "tell me a joke", "say that again", "text summarization", or "message me the result" (those are CHAT or TASK).
 - SPOTIFY = playback/music control (play, pause, resume, next, previous, loop/repeat, shuffle, play a playlist/song/artist/album, stop the music), including implicit commands like "put on the Zd playlist", "repeat this song", "skip this track".
 - PC_CONTROL = wants something done on the Windows desktop through GUI/screen control: open/launch/switch/close apps, click, type, scroll, drag, keyboard shortcuts, change system settings (volume/brightness/wifi/bluetooth), look at the screen, operate another app's window.
 - TASK = an action/result not covered directly above: coding, files/folders, terminal commands, web searches/research, writing/editing content, local reminders/notes, multi-step work via opencode.
@@ -1031,7 +1032,7 @@ If a message mixes several things, choose the main requested outcome. Never expl
 _DECIDER_VERSION_KEY = "opencode_decider_rules_version"
 # Bump when _DECIDER_RULES / _PIXI_CONNECTIONS change so the stored opencode
 # decider session is discarded and re-primed with the new hard-coded brain.
-_DECIDER_RULES_VERSION = "2026-12-v2-six-routes"
+_DECIDER_RULES_VERSION = "2026-12-v3-group-icon"
 
 
 def _decider_session_id() -> str:
@@ -1074,13 +1075,13 @@ async def ensure_decider_session() -> str:
     return _decider_session_id()
 
 
-def _maybe_context(text: str) -> str:
-    # Only fetch calendar/gmail when relevant to keep chat fast.
-    low = (text or "").lower()
-    needs = any(k in low for k in ["calendar", "schedule", "meeting", "event", "gmail", "email", "mail", "inbox"])
-    if not needs:
+async def _maybe_context(text: str = "") -> str:
+    # Live local context is always provided; no keyword heuristics decide what
+    # the brain is allowed to see.
+    try:
+        return await asyncio.to_thread(_local_context)
+    except Exception:
         return f"Current time: {time.strftime('%Y-%m-%d %H:%M:%S %Z').strip()}"
-    return _local_context()
 
 
 async def decide_route(text: str) -> str:
@@ -1509,47 +1510,6 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     return {"ok": False, "html": "", "session_id": server_sid or "visual", "error": (err or "No HTML returned")[:800]}
 
 
-_PC_CONTROL_PATTERNS = [
-    r"\b(?:freefall|agent s3|agent-s)\b",
-    r"\b(control|operate|take over|drive)\b.{0,30}\b(pc|computer|desktop|screen|mouse|keyboard|cursor)\b",
-    r"\b(click|double[- ]?click|right[- ]?click|scroll|drag|hover)\b",
-    r"\bmove (the )?(mouse|cursor|pointer)\b",
-    r"\b(type|enter|write)\b.{0,40}\b(into|in|on)\b.{0,30}\b(notepad|app|window|field|box|browser|screen|pc|computer|whatsapp)\b",
-    r"\b(press|hit)\b.{0,30}\b(win|windows|super|ctrl|alt|shift|enter|return|tab|esc|escape|key|shortcut|hotkey)\b",
-    r"\b(open|launch|start)\b.{0,40}\b(app|application|program|notepad|calculator|paint|browser|chrome|edge|firefox|explorer|folder|settings|whatsapp|telegram|vscode|vs code|spotify)\b",
-    r"\b(whatsapp|browser|website|web page|webpage|address bar|new tab)\b",
-    r"\b(on|from|using|through) (my|the) (pc|computer|screen|desktop)\b",
-    r"^(please )?(open|launch|start)\b",
-    r"\b(what'?s|what is) on (my|the) screen\b|\blook at (my|the) screen\b|\bsee (my|the) screen\b",
-]
-
-
-def _looks_like_pc_control(text: str) -> bool:
-    """True when a task asks for whole-PC GUI control (Agent S3's job)."""
-    low = (text or "").strip().lower()
-    if not low:
-        return False
-    # Spotify playback/playlist/loop commands are handled directly through
-    # Spotify's Web API and must never invoke screen control.
-    try:
-        if spotify.looks_like_command(text):
-            return False
-    except Exception:
-        pass
-    # Any WhatsApp mention is handled through the direct bridge (send/schedule/
-    # contacts/PIXI group), never through Agent S3 desktop control or a browser
-    # WhatsApp Web tab.  This also catches incomplete phrasings that the intent
-    # parser could not fully structure.
-    if re.search(r"\b(whatsapp|wa)\b", low):
-        return False
-    # Coding / file / terminal jobs stay with opencode.
-    if re.search(r"\b(code|coding|script|repository|repo|refactor|bug|compile|unit test|git|powershell|terminal|file content|read file|write file)\b", low):
-        # An explicit Agent S3 request still uses PC control.
-        if not re.search(r"\b(freefall|agent s3|agent-s)\b", low):
-            return False
-    return any(re.search(p, low) for p in _PC_CONTROL_PATTERNS)
-
-
 async def _run_pc_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
     """Run a task through Agent S3 desktop control, streaming steps into rec."""
     provider = "pixi-gui (Copilot GPT-4.1 / Groq Qwen fallback)"
@@ -1663,12 +1623,12 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     if sp_probe is not None:
         await _run_character_task_spotify(rec, task, name, requested_by, sp_probe)
         return
-    if (route_hint == "pc_control" or _looks_like_pc_control(task)) and agent_s.available():
+    if route_hint == "pc_control" and agent_s.available():
         # Whole-PC GUI tasks go through the Agent S3 desktop-control runtime.
         await _run_character_task_pc_control(rec, task, name, requested_by)
         return
     sid = _opencode_session_id(pid)
-    ctx = _maybe_context(task)
+    ctx = await _maybe_context(task)
     bundle = load_session_bundle(f"character:{pid}")
     prompt = (
         f"You are {name}, a character in PIXI on the user's Windows PC.\n"
@@ -2052,7 +2012,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     pid = str(main.get("id") or "pixi")
     name = str(main.get("name") or pid)
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
-    ctx = _maybe_context(text)
+    ctx = await _maybe_context(text)
     try:
         hist = memory.history(pid, limit=6)
         hist_lines = []
@@ -2103,9 +2063,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     }
     _save_task(rec)
     await _emit_task(rec, "started")
-    use_pc_control = (
-        str(route or "").strip().lower() == "pc_control" or _looks_like_pc_control(text)
-    ) and agent_s.available()
+    use_pc_control = str(route or "").strip().lower() == "pc_control" and agent_s.available()
     heartbeat = None if use_pc_control else asyncio.create_task(_task_heartbeat(rec))
     error = ""
     try:
@@ -2176,7 +2134,7 @@ async def respond(text: str, persona_id: str | None = None,
     # pick) are handled directly through the bridge — never via screen control.
     # The routing decider may mark an implicit message ("tell Ali I'll be
     # late") as WHATSAPP even when the word "WhatsApp" is not present.
-    force_wa = route_hint in ("whatsapp", "wa", "message", "whatsapp_bridge")
+    force_wa = route_hint == "whatsapp"
     try:
         wa_result = await whatsapp.maybe_handle(text, context_key=context_key, force=force_wa)
     except Exception:

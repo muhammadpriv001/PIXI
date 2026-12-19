@@ -73,10 +73,14 @@ def _force_remove(path: Path) -> None:
             pass
 
 
-def clear_session() -> None:
+def clear_session(preserve_auth: bool = False) -> None:
     """Kill any running bridge process (ours or a leftover from a previous
-    server instance) and wipe stored WhatsApp session/auth data so the next
-    bridge start requires a fresh QR code scan."""
+    server instance).
+
+    By default also wipes stored WhatsApp session/auth data so the next
+    bridge start requires a fresh QR code scan. Pass ``preserve_auth=True`` to
+    keep the linked session across a server restart.
+    """
     global _PROC
     # Kill our tracked bridge process, if any.
     proc, _PROC = _PROC, None
@@ -111,6 +115,8 @@ def clear_session() -> None:
         _time.sleep(1.0)
     except Exception:
         pass
+    if preserve_auth:
+        return
     cache_dirs = [config.ROOT / ".wwebjs_cache", config.ROOT / ".wwebjs_auth"]
     for cache_dir in cache_dirs:
         if cache_dir.exists():

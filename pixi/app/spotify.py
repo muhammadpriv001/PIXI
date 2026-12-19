@@ -511,40 +511,6 @@ async def playback_summary() -> dict[str, Any] | None:
 # --------------------------------------------------------------------------- #
 # Direct command handling (chat -> Spotify Web API, never screen control)
 # --------------------------------------------------------------------------- #
-def looks_like_command(text: str) -> bool:
-    """True when the message is a Spotify playback/playlist/loop command."""
-    low = " ".join((text or "").lower().split())
-    if not low:
-        return False
-    if "spotify" in low:
-        return bool(re.search(
-            r"\b(play|start|put on|listen|loop|repeat|shuffle|pause|resume|unpause|"
-            r"next|skip|previous|prev|stop|music|song|track|playlist)\b", low
-        ))
-    if re.search(r"\bplaylists?\b", low):
-        return bool(re.search(
-            r"\b(play|start|put on|listen|loop|repeat|shuffle|pause|resume|"
-            r"next|previous|prev|skip|stop)\b", low
-        ))
-    if re.search(r"\b(loop(?:ing)?|repeat(?:ing)?)\b", low) and re.search(
-        r"\b(play|playing|music|song|track|playlist|it|this|stop|turn off|disable|off|no|don'?t)\b", low
-    ):
-        return True
-    if re.search(r"\bshuffle\b", low) and re.search(
-        r"\b(play|playing|music|song|track|playlist|on|off)\b", low
-    ):
-        return True
-    if re.search(r"\b(play|put on|listen to|start)\b", low) and re.search(
-        r"\b(music|song|songs|track|tracks|album|artist)\b", low
-    ):
-        return True
-    if re.search(r"\b(pause|resume|unpause|next|skip|previous|prev)\b", low) and re.search(
-        r"\b(music|song|track|playing|playback)\b", low
-    ):
-        return True
-    return False
-
-
 _GENERIC_NAMES = {
     "", "music", "some", "any", "some music", "my music", "songs", "song", "tracks",
     "track", "spotify", "playlist", "the playlist", "it", "this", "something",
@@ -622,7 +588,9 @@ def _resolve_playlist(playlists_list: list[dict[str, Any]], name: str) -> tuple[
 async def maybe_handle(text: str, context_key: str = "", force: bool = False) -> dict[str, Any] | None:
     """Handle a Spotify playback/playlist/loop command directly via the Web API."""
     raw = (text or "").strip()
-    if not force and not looks_like_command(raw):
+    if not force:
+        # Routing is decided by the decider brain; this handler only runs
+        # when the decider routes the message to Spotify.
         return None
     if not connected():
         return {

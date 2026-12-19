@@ -1,4 +1,4 @@
-const { Client, LocalAuth } = require('whatsapp-web.js');
+const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const QRCode = require('qrcode');
 const WebSocket = require('ws');
 const fs = require('fs');
@@ -82,6 +82,8 @@ function connectWS() {
         sendWhatsAppMessage(msg.to, msg.text, msg.request_id || '');
       } else if (msg.type === 'get_contacts') {
         sendContactsAndGroups(msg.request_id || '');
+      } else if (msg.type === 'set_group_icon') {
+        setGroupIcon(msg.to, msg.path, msg.request_id || '');
       } else if (msg.type === 'get_qr') {
         // Resend current QR if available
         if (currentQr) {
@@ -138,6 +140,49 @@ async function sendWhatsAppMessage(to, text, requestId) {
     reply(true, { message_id: sent && sent.id ? sent.id._serialized : '', target });
   } catch (e) {
     console.error('[bridge] Failed to send WhatsApp message:', e.message);
+    reply(false, { error: String((e && e.message) || e) });
+  }
+}
+
+async function setGroupIcon(to, imagePath, requestId) {
+  const reply = (ok, extra) => {
+    if (!requestId) return;
+    wsSend(Object.assign({ type: 'icon_result', request_id: requestId, ok, to }, extra || {}));
+  };
+  if (!client || !clientReady) {
+    reply(false, { error: 'WhatsApp is not connected yet. Link your phone from the Connect Mobile Device button.' });
+    return;
+  }
+  try {
+    const target = String(to || '').trim();
+    if (!target) {
+      reply(false, { error: 'No group specified.' });
+      return;
+    }
+    if (!imagePath || !fs.existsSync(imagePath)) {
+      reply(false, { error: 'Icon image file not found.' });
+      return;
+    }
+    let chat;
+    try {
+      chat = await client.getChatById(target);
+    } catch (e) {
+      chat = null;
+    }
+    if (!chat || !chat.isGroup) {
+      reply(false, { error: 'That WhatsApp chat is not a group.' });
+      return;
+    }
+    const media = MessageMedia.fromFilePath(imagePath);
+    const ok = await chat.setPicture(media);
+    if (!ok) {
+      reply(false, { error: 'WhatsApp did not accept the new group icon (you may not be a group admin).' });
+      return;
+    }
+    console.log('[bridge] Updated group icon for', chat.name || target);
+    reply(true, { target: chat.id && chat.id._serialized ? chat.id._serialized : target, name: chat.name || '' });
+  } catch (e) {
+    console.error('[bridge] Failed to update group icon:', e.message);
     reply(false, { error: String((e && e.message) || e) });
   }
 }
