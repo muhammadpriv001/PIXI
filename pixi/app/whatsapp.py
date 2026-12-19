@@ -515,56 +515,128 @@ async def _send_or_schedule(action: str, query: str, text: str, when_ts: float,
 
 
 # --------------------------------------------------------------------------- #
+# group icon (LLM-selected image, sent through the bridge)
+# --------------------------------------------------------------------------- #
+def _resolve_icon_path(image: str) -> str:
+    """Map the planner's image reference to a local file for the bridge."""
+    from pathlib import Path
+
+    key = str(image or "").strip()
+    low = key.lower()
+    if low in (
+        "", "project_favicon", "project favicon", "project_icon", "project icon",
+        "favicon", "pixi_favicon", "pixi favicon", "pixi_icon", "pixi icon", "app_icon", "app icon",
+    ):
+        favicon = config.STATIC / "favicon.png"
+        return str(favicon) if favicon.exists() else ""
+    if low.startswith(("http://", "https://")):
+        try:
+            import urllib.request
+            import uuid
+
+            dest = config.UPLOADS / f"wa_group_icon_{uuid.uuid4().hex[:8]}.img"
+            req = urllib.request.Request(key, headers={"User-Agent": "pixi"})
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                dest.write_bytes(resp.read())
+            return str(dest)
+        except Exception:
+            return ""
+    try:
+        p = Path(key).expanduser()
+        if p.exists() and p.is_file():
+            return str(p.resolve())
+    except Exception:
+        pass
+    return ""
+
+
+async def _apply_group_icon(item: dict[str, Any], image: str) -> dict[str, Any]:
+    from . import whatsapp_ws_server
+
+    name = str(item.get("name") or item.get("target") or "the group")
+    target = str(item.get("target") or "").strip()
+    if not target:
+        return {"ok": False, "reply": "I couldn't identify that WhatsApp group."}
+    path = _resolve_icon_path(image)
+    if not path:
+        return {"ok": False, "reply": "I couldn't find the image to use for the group icon."}
+    if not whatsapp_ws_server.is_bridge_ready():
+        return {
+            "ok": False,
+            "reply": "WhatsApp is not connected right now. Link your phone from Connect Mobile Device, then try again.",
+        }
+    try:
+        res = await whatsapp_ws_server.bridge_request(
+            {"type": "set_group_icon", "to": target, "path": path}, timeout=90
+        )
+    except Exception as exc:
+        return {"ok": False, "reply": f"I couldn't update the icon of {name}: {exc}", "error": str(exc)}
+    if not res.get("ok"):
+        err = str(res.get("error") or "WhatsApp rejected the icon change.")
+        return {"ok": False, "reply": f"I couldn't update the icon of {name}: {err}", "error": err}
+    return {
+        "ok": True,
+        "action": "set_group_icon",
+        "target": item,
+        "reply": f"Updated the WhatsApp group icon for {name}.",
+    }
+
+
+async def _set_group_icon_reply(query: str, image: str, context_key: str) -> dict[str, Any]:
+    items, warnings = await get_directory(force=True)
+    groups = [x for x in items if x.get("kind") == "group"]
+    if not groups:
+        detail = f" ({warnings[0]})" if warnings else ""
+        return {
+            "ok": False,
+            "reply": f"I couldn't load any WhatsApp groups right now{detail}. "
+                     "Make sure WhatsApp is connected and try again.",
+        }
+    target, candidates = resolve_candidates(query, groups)
+    if target is None and not candidates:
+        return {"ok": False, "reply": f'I couldn\'t find any WhatsApp group matching "{query}".'}
+    if target is None:
+        _pending[context_key] = {
+            "action": "set_group_icon",
+            "image": image,
+            "query": query,
+            "candidates": candidates,
+            "ts": time.time(),
+        }
+        return {
+            "ok": False,
+            "needs_disambiguation": True,
+            "candidates": [{k: c.get(k) for k in ("target", "name", "kind")} for c in candidates],
+            "reply": ambiguity_reply(query, candidates),
+        }
+    return await _apply_group_icon(target, image)
+
+
+# --------------------------------------------------------------------------- #
 # intent parsing
 # --------------------------------------------------------------------------- #
-def _prefilter(text: str) -> bool:
-    low = str(text or "").strip().lower()
-    if not low:
-        return False
-    if re.search(r"\bwhatsapp\b", low):
-        return True
-    if re.search(r"\b(schedule|scheduled|delayed|deliver later)\b", low) and re.search(
-        r"\b(message|messages|text|send|whatsapp|msg)\b", low
-    ):
-        return True
-    if re.match(
-        r"^(?:please\s+|pls\s+|hey\s+pixi[,\s]+|pixi[,\s]+)?(?:can you\s+|could you\s+|would you\s+)?"
-        r"(?:send|text|message|msg|dm|whatsapp)\b",
-        low,
-    ):
-        return True
-    if re.search(r"\b(contact|contacts|groups?)\b", low) and re.search(
-        r"\b(list|show|what|which|find|search|lookup|look up|saved|do i have)\b", low
-    ):
-        return True
-    if re.search(r"\b(scheduled|pending)\b", low) and re.search(r"\b(message|messages|whatsapp)\b", low):
-        return True
-    return False
+_INTENT_SYSTEM = """You are PIXI's WhatsApp intent planner. Turn the user's request into exactly ONE JSON object describing what to do with the linked WhatsApp account.
 
+Direct WhatsApp capabilities available to PIXI:
+- send: send a WhatsApp message to a contact or group now.
+- schedule: schedule a WhatsApp message to a contact or group for a future time.
+- list_contacts / list_groups / list_scheduled: show saved contacts, WhatsApp groups, or pending scheduled messages.
+- cancel_scheduled: cancel a pending scheduled message.
+- set_group_icon: change the icon/picture of a WhatsApp group. PIXI's own project favicon is available as image "project_favicon".
+- none: the request is not a WhatsApp action these capabilities can perform.
 
-_INTENT_SYSTEM = """You turn a user's request into ONE JSON object for PIXI's WhatsApp tools.
-Return ONLY JSON, no markdown, with exactly these keys:
-{"is_whatsapp": bool, "action": "send"|"schedule"|"list_contacts"|"list_groups"|"list_scheduled"|"cancel_scheduled"|"none", "target": string, "message": string, "when": string, "delay_seconds": number|null}
+Return ONLY JSON with exactly these keys:
+{"is_whatsapp": bool, "action": "send"|"schedule"|"list_contacts"|"list_groups"|"list_scheduled"|"cancel_scheduled"|"set_group_icon"|"none", "target": string, "message": string, "when": string, "delay_seconds": number|null, "image": string}
 
 Rules:
-- is_whatsapp is true only when the user asks to send/schedule a WhatsApp message to a contact or group, manage scheduled WhatsApp messages, or list WhatsApp contacts/groups. General chat or other tasks -> is_whatsapp false, action "none".
-- action "send": send a WhatsApp message now.
-- action "schedule": send a WhatsApp message later at a date/time. Extract the send time into BOTH "when" (local ISO datetime YYYY-MM-DDTHH:MM:SS, no timezone offset, computed from the current local time given below) and "delay_seconds" (seconds from now, if the user gave a relative delay such as "in 10 minutes"; otherwise null).
-- action "list_contacts": show saved contacts. action "list_groups": show WhatsApp groups.
-- action "list_scheduled": show pending scheduled messages. action "cancel_scheduled": cancel a scheduled message (target = message id or contact name, or "all").
-- "target": the contact or group name/number exactly as the user referred to it (remove filler like "on whatsapp", "a message", "saying"). For a phone number keep the number.
-- "message": the exact message body the user wants sent, without surrounding quotes and without instruction words. If the user did not give a message body, leave it empty.
-- Never invent a target or a message. If unsure, use action "none".
-- Requests like "message Ali hello", "text Mom I reached home", "send a WhatsApp to the family group that dinner is at 8" are WhatsApp sends even without the word WhatsApp.
-- If the user says "message Ali hi on WhatsApp" -> target "Ali", message "hi".
-- If the user says "send Ali a WhatsApp saying I'll be late" -> target "Ali", message "I'll be late".
-- If the user says "tell Ali on WhatsApp that I will be late" -> action "send", target "Ali", message "I will be late".
-- If the user says "whatsapp Ali that I reached home" -> action "send", target "Ali", message "I reached home".
-- If the user says "tell Ali I will be late" or "message Mom I reached home" (even without the word WhatsApp) -> action "send" to that contact with that message.
-- If the user says "ask Ali if he is coming" -> action "send", target "Ali", message "if he is coming" (or a polite equivalent).
-- If the user says "open WhatsApp and send ..." still use action "send" through the bridge, never a browser or desktop action.
-- If the user says "open WhatsApp and send message to Ali hi" -> still action "send", target "Ali", message "hi" (never a browser/desktop action).
-- If the user says "schedule a WhatsApp message to Ali tomorrow at 9am saying good morning" -> action "schedule", target "Ali", message "good morning", when is tomorrow 09:00."""
+- Decide from the meaning of the request. The user does not need to mention WhatsApp or any particular word.
+- "target" is the contact or group name or phone number exactly as the user referred to it.
+- "message" is the exact message body to send, without surrounding quotes or instruction words. Leave it empty if the user did not give a message body.
+- "schedule": set "when" to the local ISO datetime YYYY-MM-DDTHH:MM:SS computed from the current local time shown below, and "delay_seconds" when the user gave a relative delay such as a number of seconds/minutes/hours; otherwise null.
+- "cancel_scheduled": target is the message id, contact/group name, or "all".
+- "set_group_icon": target is the group name; image is "project_favicon" when the user asks for PIXI's or the project's favicon/icon/logo, or the URL/file path the user explicitly provides.
+- Never invent a target or message body. For ordinary conversation, questions, or anything these capabilities cannot do, return is_whatsapp false and action "none".
+"""
 
 
 def _extract_json(text: str) -> dict[str, Any] | None:
@@ -609,205 +681,8 @@ async def _parse_intent_llm(text: str) -> dict[str, Any] | None:
     return _extract_json(out)
 
 
-def _fallback_time(when_text: str, now: datetime) -> float:
-    s = str(when_text or "").strip().lower()
-    m = re.search(r"\bin\s+(\d+(?:\.\d+)?)\s*(sec|secs|second|seconds|min|mins|minute|minutes|hr|hrs|hour|hours)\b", s)
-    if m:
-        n = float(m.group(1))
-        unit = m.group(2)
-        mult = 1 if unit.startswith("sec") else (60 if unit.startswith("min") else 3600)
-        return time.time() + n * mult
-    m = re.search(r"\b(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b", s)
-    if m:
-        hour = int(m.group(1)) % 12
-        minute = int(m.group(2) or 0)
-        if m.group(3) == "pm":
-            hour += 12
-        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if "tomorrow" in s or target <= now:
-            target = target + timedelta(days=1)
-        return target.timestamp()
-    m = re.search(r"\b(?:at\s+)?(\d{1,2}):(\d{2})\b", s)
-    if m:
-        hour, minute = int(m.group(1)), int(m.group(2))
-        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-        if "tomorrow" in s or target <= now:
-            target = target + timedelta(days=1)
-        return target.timestamp()
-    return 0.0
-
-
-_WHATSAPP_HELP = (
-    "WhatsApp messages go through the connected WhatsApp bridge (never a browser tab). "
-    'Tell me who to message and what to say — for example: '
-    '"send a WhatsApp message to Ali saying I will be late", '
-    '"tell Ali on WhatsApp that I will be late", or '
-    '"schedule a WhatsApp message to Ali tomorrow at 9am saying good morning".'
-)
-
-_TIME_TOKEN = (
-    r"(?:in\s+\d+(?:\.\d+)?\s*(?:seconds?|secs?|sec|minutes?|mins?|min|hours?|hrs?|hr)\b"
-    r"|(?:tomorrow|today|tonight)\b"
-    r"|(?:next\s+)?(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b"
-    r"|(?:at\s+)?\d{1,2}(?::\d{2})?\s*(?:am|pm)\b"
-    r"|at\s+\d{1,2}:\d{2}\b)"
-)
-_TIME_PHRASE = rf"{_TIME_TOKEN}(?:\s+{_TIME_TOKEN})*"
-
-
-def _parse_intent_fallback(text: str, force: bool = False) -> dict[str, Any] | None:
-    raw = str(text or "").strip()
-    low = raw.lower()
-    if not raw:
-        return None
-    list_verb = bool(
-        re.search(r"\b(list|show|find|search|lookup|look up|saved|have)\b", low)
-        or re.match(r"^(?:what|which)\b", low)
-    )
-    if re.search(r"\bcontacts?\b", low) and list_verb:
-        return {"is_whatsapp": True, "action": "list_contacts", "target": "", "message": "", "when": "", "delay_seconds": None}
-    if re.search(r"\bgroups?\b", low) and list_verb:
-        return {"is_whatsapp": True, "action": "list_groups", "target": "", "message": "", "when": "", "delay_seconds": None}
-    if re.search(r"\b(scheduled|pending)\b", low) and re.search(r"\b(message|messages|whatsapp)\b", low):
-        return {"is_whatsapp": True, "action": "list_scheduled", "target": "", "message": "", "when": "", "delay_seconds": None}
-
-    sched = bool(re.search(r"\b(schedule|scheduled|delayed|deliver later)\b", low))
-
-    # Normalize the phrasing before matching:
-    #  - drop leading filler / wake words
-    #  - "open WhatsApp and send ..." is still a bridge send, not a browser open
-    #  - remove "on/via/through WhatsApp" qualifiers
-    #  - collapse "a WhatsApp message" / "a WhatsApp" into message wording
-    work = raw
-    work = re.sub(
-        r"^(?:please\s+|pls\s+)?(?:hey\s+pixi[,\s]+|pixi[,\s]+)?"
-        r"(?:can you\s+|could you\s+|would you\s+|will you\s+)?",
-        "", work, flags=re.I,
-    ).strip()
-    work = re.sub(
-        r"^(?:open|launch|start|go\s+to|switch\s+to)\s+(?:the\s+)?whatsapp(?:\s+web)?"
-        r"(?:\s+(?:and|then))?\s*",
-        "", work, flags=re.I,
-    ).strip()
-    work = re.sub(r"\s+(?:on|via|through|using|over)\s+whatsapp(?:\s+web)?\b", "", work, flags=re.I).strip()
-    work = re.sub(r"\bwhatsapp\s+message\b", "message", work, flags=re.I)
-    work = re.sub(r"\b(?:a|an)\s+whatsapp\b", "a message", work, flags=re.I).strip()
-    if not work:
-        return {"is_whatsapp": True, "action": "help", "target": "", "message": "", "when": "", "delay_seconds": None}
-
-    verbs = r"(?:send|text|message|msg|dm|whatsapp|tell|say|ask|schedule)"
-    delim = r"(?:saying|that\s+says|with(?:\s+the)?\s+text|telling\s+(?:him|her|them)|that|:)"
-    delimited_pats = [
-        # send [a] [message] to TARGET <delimiter> MESSAGE
-        rf"^(?:send|text|message|msg|dm|whatsapp|tell|say|ask)\s+(?:a\s+)?(?:message\s+|msg\s+)?to\s+(?P<target>.+?)\s+{delim}\s*(?P<message>.+)$",
-        # schedule [a] [message] [to] TARGET <delimiter> MESSAGE
-        rf"^schedule\s+(?:a\s+)?(?:message\s+|msg\s+)?(?:to\s+)?(?P<target>.+?)\s+{delim}\s*(?P<message>.+)$",
-        # VERB TARGET [a] [message] <delimiter> MESSAGE
-        rf"^{verbs}\s+(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?:a\s+)?(?:message\s+)?{delim}\s*(?P<message>.+)$",
-    ]
-    no_message_pats = [
-        rf"^{verbs}\s+(?:a\s+)?(?:message\s+|msg\s+)?to\s+(?P<target>.+?)\s*$",
-        rf"^{verbs}\s+(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?:a\s+)?message\s*$",
-    ]
-    generic_pats = [
-        rf"^{verbs}\s+(?:a\s+)?(?:message\s+|msg\s+)to\s+(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?P<message>[^\s].{{0,500}})$",
-        rf"^{verbs}\s+(?:a\s+)?(?:message\s+|msg\s+)(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?P<message>[^\s].{{0,500}})$",
-        rf"^{verbs}\s+(?:to\s+)?(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{{0,40}}?)\s+(?P<message>[^\s].{{0,500}})$",
-    ]
-
-    target = ""
-    message = ""
-    matched = False
-    for p in delimited_pats:
-        m = re.match(p, work, re.I)
-        if m:
-            target = m.group("target").strip()
-            message = m.group("message").strip()
-            matched = True
-            break
-    if not matched:
-        # "send good morning to Ali" (message before target)
-        m = re.match(
-            r"^(?:send|text|message|msg|dm|whatsapp)\s+(?P<message>.+?)\s+to\s+"
-            r"(?P<target>[A-Za-z0-9+][A-Za-z0-9+ ._@-]{0,40}?)\s*$",
-            work, re.I,
-        )
-        if m and m.group("message").strip().lower() not in ("a message", "message", "msg"):
-            target = m.group("target").strip()
-            message = m.group("message").strip()
-            matched = True
-    if not matched:
-        for p in generic_pats:
-            m = re.match(p, work, re.I)
-            if (
-                m
-                and m.group("target").strip().lower() not in (
-                    "a", "an", "to", "for", "message", "messages", "msg", "whatsapp",
-                )
-                and m.group("message").strip().lower() not in ("a message", "message", "msg")
-            ):
-                target = m.group("target").strip()
-                message = m.group("message").strip()
-                matched = True
-                break
-    if not matched:
-        for p in no_message_pats:
-            m = re.match(p, work, re.I)
-            if m:
-                target = m.group("target").strip()
-                message = ""
-                matched = True
-                break
-    if not matched:
-        return None
-
-    target = re.sub(r"^(?:to|for)\s+", "", target, flags=re.I).strip().strip(" ,.-:")
-    message = _clean_text(message.strip().strip(" ,"))
-    message = re.sub(r"^(?:that|:)\s+", "", message, flags=re.I).strip()
-    if target.lower() in ("me", "a message", "message", "msg"):
-        return None
-
-    when_ts = 0.0
-    delay = None
-    when_text = ""
-    if sched:
-        tm = re.search(rf"\b({_TIME_PHRASE})\b", target, re.I)
-        if tm:
-            when_text = tm.group(1).strip()
-            target = (target[:tm.start()] + " " + target[tm.end():]).strip(" ,.-:")
-        if not when_text and message:
-            tm = re.search(rf"\b({_TIME_PHRASE})\b", message, re.I)
-            if tm:
-                when_text = tm.group(1).strip()
-                message = (message[:tm.start()] + " " + message[tm.end():]).strip(" ,.-")
-        if when_text:
-            dm = re.search(
-                r"\bin\s+(\d+(?:\.\d+)?)\s*(seconds?|secs?|sec|minutes?|mins?|min|hours?|hrs?|hr)\b",
-                when_text, re.I,
-            )
-            if dm:
-                mult = 1 if dm.group(2).startswith("sec") else (60 if dm.group(2).startswith("min") else 3600)
-                delay = float(dm.group(1)) * mult
-            else:
-                when_ts = _fallback_time(when_text, datetime.now().astimezone())
-
-    return {
-        "is_whatsapp": True,
-        "action": "schedule" if sched else "send",
-        "target": target,
-        "message": message,
-        "when": "",
-        "when_text": when_text,
-        "delay_seconds": delay,
-        "_when_ts": when_ts,
-    }
-
-
 def _resolve_when(intent: dict[str, Any]) -> float:
     now = datetime.now().astimezone()
-    preset = intent.get("_when_ts")
-    if isinstance(preset, (int, float)) and preset > 0:
-        return float(preset)
     delay = intent.get("delay_seconds")
     if isinstance(delay, (int, float)) and delay > 0:
         return time.time() + float(delay)
@@ -823,7 +698,7 @@ def _resolve_when(intent: dict[str, Any]) -> float:
                 return ts
         except Exception:
             pass
-    return _fallback_time(when or str(intent.get("when_text") or ""), now)
+    return 0.0
 
 
 # --------------------------------------------------------------------------- #
@@ -942,9 +817,7 @@ async def _handle_intent_dict(intent: dict[str, Any], text: str, context_key: st
     if not intent.get("is_whatsapp"):
         return None
     action = str(intent.get("action") or "none").lower().strip()
-    if action == "help":
-        return {"ok": False, "reply": _WHATSAPP_HELP}
-    if action in ("none", ""):
+    if action in ("none", "", "help"):
         return None
     query = str(intent.get("target") or "").strip()
     message = _clean_text(intent.get("message") or "")
@@ -961,8 +834,13 @@ async def _handle_intent_dict(intent: dict[str, Any], text: str, context_key: st
             return {"ok": False, "reply": f"What should the scheduled message to {query} say?"}
         when_ts = _resolve_when(intent)
         if not when_ts or when_ts <= time.time() + 1:
-            return {"ok": False, "reply": "When should I send it? Please give a date/time (e.g. 'tomorrow at 9am' or 'in 20 minutes')."}
+            return {"ok": False, "reply": "When should I send it? Please give a future date and time."}
         return await _send_or_schedule("schedule", query, message, when_ts, context_key)
+    if action == "set_group_icon":
+        if not query:
+            return {"ok": False, "reply": "Which WhatsApp group should I update the icon for?"}
+        image = str(intent.get("image") or "").strip() or "project_favicon"
+        return await _set_group_icon_reply(query, image, context_key)
     if action == "list_contacts":
         return await list_contacts_reply(query)
     if action == "list_groups":
@@ -978,9 +856,10 @@ async def handle_intent(text: str, context_key: str = "", force: bool = False) -
     """Handle pending disambiguation picks and WhatsApp intents.
 
     Returns ``None`` when the message is not a WhatsApp request (so the normal
-    agent pipeline can handle it).  ``force=True`` is used when the routing
-    decider has already classified the message as a WhatsApp request even
-    though it does not contain the word "WhatsApp" (e.g. "tell Ali I'll be late").
+    agent pipeline can handle it).  ``force=True`` is set when the routing
+    decider brain has classified the message as a WhatsApp request. The LLM
+    planner then decides the exact action from the capabilities it was given;
+    nothing is matched by keywords.
     """
     key = context_key or "local"
     pending = _pending_get(key)
@@ -997,6 +876,8 @@ async def handle_intent(text: str, context_key: str = "", force: bool = False) -
                 action = str(pending.get("action") or "send")
                 ptext = str(pending.get("text") or "")
                 when_ts = float(pending.get("when_ts") or 0)
+                if action == "set_group_icon":
+                    return await _apply_group_icon(item, str(pending.get("image") or ""))
                 if action == "send":
                     sent = await send_message(str(item.get("target") or ""), ptext)
                     if not sent.get("ok"):
@@ -1008,27 +889,14 @@ async def handle_intent(text: str, context_key: str = "", force: bool = False) -
         _pending.pop(key, None)
 
     if not force:
-        # Cheap regex pre-check to avoid LLM calls for obvious non-WhatsApp
-        # messages. Not a hotword — the fallback patterns match specific
-        # WhatsApp send/schedule/list action patterns, not the word "WhatsApp".
-        fb = _parse_intent_fallback(text, force=False)
-        if fb is None or not fb.get("is_whatsapp"):
-            return None
+        return None
     intent = await _parse_intent_llm(text)
-    llm_ok = bool(
-        intent and intent.get("is_whatsapp")
-        and str(intent.get("action") or "none").lower().strip() not in ("", "none")
-    )
-    if not llm_ok:
-        fb = _parse_intent_fallback(text, force=force)
-        if fb is not None:
-            intent = fb
-    if not intent or not intent.get("is_whatsapp") or str(intent.get("action") or "none").lower().strip() in ("", "none"):
-        # Never let a WhatsApp request fall through to PC control / opencode /
-        # a browser tab: answer with bridge guidance instead.
-        return {"ok": False, "reply": _WHATSAPP_HELP}
-    handled = await _handle_intent_dict(intent, text, key)
-    return handled if handled is not None else {"ok": False, "reply": _WHATSAPP_HELP}
+    if not intent or not intent.get("is_whatsapp"):
+        return None
+    action = str(intent.get("action") or "none").lower().strip()
+    if action in ("", "none", "help"):
+        return None
+    return await _handle_intent_dict(intent, text, key)
 
 
 async def maybe_handle(text: str, context_key: str = "", force: bool = False) -> dict[str, Any] | None:
