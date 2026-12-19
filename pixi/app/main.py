@@ -38,7 +38,7 @@ from . import db, voice, face, memory, agent, tools, events, grok, config, chara
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="PIXI", version="0.1.0")
+app = FastAPI(title="PIXI", version="4.1.0")
 
 
 # --------------------------------------------------------------------------- #
@@ -261,15 +261,9 @@ async def _startup() -> None:
         voice.import_packages()
     except Exception:
         pass
-    # Ping model availability ONCE at startup; never on a periodic timer.
-    # The chain refreshes on demand only when it reaches its last two models.
-    try:
-        import asyncio as _asyncio
-        _asyncio.create_task(agent._prewarm_models())
-    except Exception:
-        pass
-    # Persistent background cleanup of stray .txt files (pixi_prompt_*.txt,
-    # pong.txt, etc.) so the user never sees them.  Runs every 2 seconds.
+    # Persistent background cleanup of stray .txt files (pixi_prompt_*.txt, etc.)
+    # so the user never sees them.  Runs every 2 seconds.  Models are never
+    # pinged or prewarmed: the active model only rolls forward on real failures.
     try:
         import asyncio as _asyncio
         _asyncio.create_task(tools.start_cleanup_task())
@@ -2672,7 +2666,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "0.1.0",
+    return {"ok": True, "app": "PIXI", "version": "4.1.0",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 

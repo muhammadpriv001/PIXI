@@ -17,10 +17,8 @@ from . import agent_s, config, db, events, google, grok, memory, spotify, tools,
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
-# Timeout per model attempt when walking the chain (fail fast, move to next model).
-MODEL_ATTEMPT_TIMEOUT = 25
-# Short timeout used only for availability probes (concurrent ping).
-PING_TIMEOUT = 12
+# Default timeout for an opencode run when the caller does not pass one.
+MODEL_ATTEMPT_TIMEOUT = OPENCODE_TIMEOUT
 
 
 def persona(persona_id: str | None = None) -> dict[str, Any]:
@@ -79,19 +77,73 @@ async def _add(role: str, text: str, persona_id: str) -> None:
 
 
 _MODEL_COOLDOWN: dict[str, float] = {}
+_ACTIVE_MODEL: str = ""
+_ACTIVE_MODEL_KEY = "opencode_active_model"
 
 
-_PING_CACHE: dict[str, tuple[float, list[str]]] = {}
-_PING_CACHE_TTL = 900  # cache ping results for 15 minutes
-_LAST_OK_MODEL: str = ""
-_PING_LOCK: asyncio.Lock | None = None
+def _model_chain() -> list[str]:
+    chain: list[str] = []
+    preferred = (getattr(config, "OPENCODE_MODEL", "") or "").strip()
+    pool = [preferred, *(getattr(config, "OPENCODE_MODELS", []) or [])]
+    for m in pool:
+        m = (m or "").strip()
+        if m and m not in chain:
+            chain.append(m)
+    return chain
 
 
-def _ping_lock() -> asyncio.Lock:
-    global _PING_LOCK
-    if _PING_LOCK is None:
-        _PING_LOCK = asyncio.Lock()
-    return _PING_LOCK
+def _active_model(chain: list[str] | None = None) -> str:
+    """Return the model to use next: the last active/rolled-forward model.
+
+    The chain is never probed or re-checked on healthy input; it only moves
+    forward when the current model fails.
+    """
+    global _ACTIVE_MODEL
+    chain = chain or _model_chain() or [""]
+    if _ACTIVE_MODEL and _ACTIVE_MODEL in chain:
+        return _ACTIVE_MODEL
+    stored = (db.get_setting(_ACTIVE_MODEL_KEY, "") or "").strip()
+    if stored and stored in chain:
+        _ACTIVE_MODEL = stored
+        return stored
+    _ACTIVE_MODEL = chain[0]
+    return _ACTIVE_MODEL
+
+
+def _set_active_model(model: str) -> None:
+    global _ACTIVE_MODEL
+    if not model:
+        return
+    _ACTIVE_MODEL = model
+    try:
+        with db.connect() as conn:
+            db.set_setting(conn, _ACTIVE_MODEL_KEY, model)
+            conn.commit()
+    except Exception:
+        log.debug("could not persist active opencode model", exc_info=True)
+
+
+def _next_model(chain: list[str], current: str, tried: set[str]) -> str:
+    """Next model in chain order after ``current``, skipping tried/cooling ones."""
+    models = [m for m in chain if m]
+    if not models:
+        return ""
+    try:
+        start = models.index(current) + 1
+    except ValueError:
+        start = 0
+    rotated = [models[(start + i) % len(models)] for i in range(len(models))]
+    remaining = [m for m in rotated if m not in tried]
+    if not remaining:
+        return ""
+    for m in remaining:
+        if not _model_is_cooling(m):
+            return m
+    return remaining[0]
+
+
+def _opencode_error_detail(result: dict[str, Any]) -> str:
+    return str(result.get("error") or result.get("stderr") or result.get("output") or "").strip()
 
 
 async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
@@ -114,100 +166,6 @@ async def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
             proc.kill()
         except Exception:
             pass
-
-
-async def _ping_model(model: str, timeout: int = PING_TIMEOUT) -> tuple[str, bool]:
-    """Send a minimal test prompt to check if a model is responsive."""
-    if not model:
-        return model, False
-    try:
-        result = await _run_opencode_attempt(
-            "Reply with exactly: PONG",
-            model=model,
-            timeout=timeout,
-            auto=False,
-        )
-        return model, bool(result.get("ok"))
-    except Exception:
-        return model, False
-
-
-async def _ping_all_models(chain: list[str], force: bool = False) -> list[str]:
-    """Ping all models concurrently (bounded) and cache which ones are available.
-
-    Groq models are intentionally NOT pinged: they are at the front of the chain
-    (tried directly) and pinging them through opencode burns the free-tier TPM
-    budget that real chat requests need.
-    """
-    models = [m for m in chain if m]
-    if not models:
-        return []
-    ping_models = [m for m in models if not m.startswith("groq/")]
-    if not ping_models:
-        return []
-    cache_key = ",".join(models)
-    async with _ping_lock():
-        now = time.time()
-        if not force and cache_key in _PING_CACHE:
-            cached_at, cached_order = _PING_CACHE[cache_key]
-            if now - cached_at < _PING_CACHE_TTL:
-                return cached_order
-        sem = asyncio.Semaphore(4)
-
-        async def _one(m: str) -> tuple[str, bool]:
-            async with sem:
-                try:
-                    return await _ping_model(m)
-                except Exception:
-                    return m, False
-
-        results = await asyncio.gather(*(_one(m) for m in ping_models))
-        available = [m for m, ok in results if ok]
-        if _LAST_OK_MODEL and _LAST_OK_MODEL not in available and _LAST_OK_MODEL in models:
-            available.insert(0, _LAST_OK_MODEL)
-        _PING_CACHE[cache_key] = (time.time(), available)
-        log.info("model ping: %d/%d available: %s", len(available), len(ping_models), ", ".join(available) or "none")
-        return available
-
-
-def _note_model_ok(model: str) -> None:
-    """Record a successful model in the availability cache (front of list)."""
-    if not model:
-        return
-    chain = _model_chain() or []
-    if not chain:
-        return
-    cache_key = ",".join(chain)
-    _, cached = _PING_CACHE.get(cache_key, (0.0, []))
-    new_order = [model] + [m for m in cached if m != model]
-    _PING_CACHE[cache_key] = (time.time(), new_order)
-
-
-async def _prewarm_models() -> None:
-    """Ping fallback models once shortly after startup in the background so
-    later requests are fast without competing with the very first chat request.
-
-    Models are NOT pinged periodically after that: pinging them on a timer burns
-    rate limits. Availability is refreshed on demand only when the chain gets
-    down to its last two untried models (see ``_run_opencode_prompt``)."""
-    try:
-        await asyncio.sleep(10)
-        chain = _model_chain() or [""]
-        log.info("prewarming %d models at startup...", len(chain))
-        await _ping_all_models(chain)
-    except Exception as exc:
-        log.warning("model prewarm failed: %s", exc)
-
-
-def _model_chain() -> list[str]:
-    chain: list[str] = []
-    preferred = (getattr(config, "OPENCODE_MODEL", "") or "").strip()
-    pool = [preferred, *(getattr(config, "OPENCODE_MODELS", []) or [])]
-    for m in pool:
-        m = (m or "").strip()
-        if m and m not in chain:
-            chain.append(m)
-    return chain
 
 
 async def quick_ack(message: str) -> str:
@@ -250,21 +208,7 @@ async def quick_ack(message: str) -> str:
     return "On it — I'm working on this now."
 
 
-def _is_switchable_error(text: str) -> bool:
-    """True when the failure looks like a quota/limit/model problem worth retrying elsewhere."""
-    low = (text or "").lower()
-    keys = (
-        "free usage limit", "free-limit", "usage limit", "rate limit", "rate-limit",
-        "quota", "too many requests", "429", "insufficient", "billing",
-        "overloaded", "capacity", "model not found", "no such model",
-        "model unavailable", "not supported", "invalid model",
-        "not available in your country", "not available in your region",
-        "unauthorized", "invalid api key", "401", "403",
-    )
-    return any(k in low for k in keys)
-
-
-def _mark_model_limited(model: str) -> None:
+def _mark_model_failed(model: str) -> None:
     if model:
         _MODEL_COOLDOWN[model] = time.time() + max(60, int(getattr(config, "OPENCODE_MODEL_COOLDOWN", 1800) or 1800))
 
@@ -276,14 +220,6 @@ def _model_is_cooling(model: str) -> bool:
     if until:
         _MODEL_COOLDOWN.pop(model, None)
     return False
-
-
-def _is_session_limit(text: str) -> bool:
-    low = (text or "").lower()
-    return any(k in low for k in (
-        "free usage limit", "free-limit", "freeusagelimit", "usage limit",
-        "quota", "too many requests", "429",
-    ))
 
 
 def _is_real_session(sid: str) -> bool:
@@ -661,68 +597,25 @@ def _repair_opencode_session_directory(session_id: str, target_dir: str, old_dir
 
 
 async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool = True, session_id: str = "", continue_last: bool = False, timeout: int | None = None, session_key: str = "", extra_files: list[str] | None = None, direct_fallback: bool = False, prefer_direct: bool = False) -> dict[str, Any]:
-    """Run the opencode CLI, transparently falling back through the free model chain.
+    """Run opencode in the stored session, rolling the model on failure.
 
-    Sessions are always created by opencode itself (fabricated ids are rejected by the
-    free tier), then remembered in the DB so each character keeps its own context.
-
-    Model selection:
-      1. Try last-known-good model first (fast path, no ping).
-      2. Then try cached available models from startup prewarm / 15-min refresh.
-      3. If nothing cached yet, probe chain models one at a time.
-      Walks through models until one works — only gives up when all fail.
+    Models are never pinged or probed.  The active model is remembered and is
+    the only starting point for the next input.  If it fails for any reason
+    (upstream error, quota/limit, timeout, exception) we simply move to the
+    next model in the chain and retry in the SAME opencode session.
     """
-    global _LAST_OK_MODEL
     if session_id and not _is_real_session(session_id):
         session_id = ""
+    if not session_id and session_key:
+        stored = (db.get_setting(session_key, "") or "").strip()
+        if _is_real_session(stored):
+            session_id = stored
+
     chain = _model_chain() or [""]
-    fast_model = _LAST_OK_MODEL if _LAST_OK_MODEL in chain else ""
-    cache_key = ",".join(chain)
-    now = time.time()
-    cached_available: list[str] = []
-    if cache_key in _PING_CACHE:
-        cached_at, cached_order = _PING_CACHE[cache_key]
-        if now - cached_at < _PING_CACHE_TTL:
-            cached_available = cached_order
-    last: dict[str, Any] = {"ok": False, "error": "opencode produced no usable response."}
-
-    async def _attempt(model: str, sid: str) -> tuple[dict[str, Any], str]:
-        result = await _run_opencode_attempt(prompt, model=model, cwd=cwd, auto=auto,
-                                             session_id=sid, continue_last=continue_last, timeout=timeout,
-                                             extra_files=extra_files)
-        if (not result.get("ok") and session_key
-                and _is_session_limit(str(result.get("error") or result.get("stderr") or ""))):
-            _drop_session(session_key)
-            sid = ""
-            log.warning("opencode session quota exhausted, starting a fresh session")
-            result = await _run_opencode_attempt(prompt, model=model, cwd=cwd, auto=auto,
-                                                 session_id="", continue_last=continue_last, timeout=timeout,
-                                                 extra_files=extra_files)
-        if result.get("session_id") and session_key:
-            _store_session(session_key, str(result["session_id"]))
-            sid = str(result["session_id"])
-        return result, sid
-
-    tried: set[str] = set()
-
-    def _ordered(models: list[str], include_fast: bool = True) -> list[str]:
-        pool: list[str] = []
-        if include_fast and fast_model:
-            pool.append(fast_model)
-        pool.extend(m for m in models if m)
-        pool.extend(m for m in cached_available if m)
-        seen: set[str] = set()
-        out: list[str] = []
-        for m in pool:
-            if m and m not in seen:
-                seen.add(m)
-                out.append(m)
-        return out
 
     async def _direct_groq() -> dict[str, Any] | None:
         """Last-resort direct Groq API call (no opencode session/tools) for
-        plain text/JSON responses — keeps chat working even if opencode is
-        down or its CLI request overhead exceeds the free-tier TPM limit."""
+        plain text/JSON responses."""
         try:
             text = await grok.complete_text(
                 "You are PIXI's helpful AI assistant running locally on Windows. "
@@ -746,82 +639,48 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
             log.warning("direct groq fallback failed: %s", exc)
         return None
 
-    refresh_triggered = False
-
-    async def _try_order(order: list[str], limit: int) -> dict[str, Any] | None:
-        nonlocal session_id, last, refresh_triggered
-        count = 0
-        for model in order:
-            if model in tried:
-                continue
-            if limit and count >= limit:
-                break
-            # Re-ping once when only the last two chain models remain untried.
-            # This is the only mid-request refresh (no periodic model pinging).
-            if not refresh_triggered:
-                remaining = [m for m in chain if m and m not in tried]
-                if len(remaining) <= 2:
-                    refresh_triggered = True
-                    try:
-                        fresh = await _ping_all_models(chain, force=True)
-                        for m in fresh:
-                            if m not in tried and m not in order:
-                                order.append(m)
-                        log.info("refreshed model availability at last-2-models: %s", ", ".join(fresh) or "none")
-                    except Exception as exc:
-                        log.debug("last-2-models refresh failed: %s", exc)
-            tried.add(model)
-            count += 1
-            result, session_id = await _attempt(model, session_id)
-            if result.get("ok"):
-                _LAST_OK_MODEL = model
-                _note_model_ok(model)
-                return result
-            last = result
-            detail = str(result.get("error") or result.get("stderr") or "")
-            if detail and "opencode is not installed" in detail.lower():
-                break
-            if model:
-                _mark_model_limited(model)
-                log.warning("opencode model %s unavailable, switching to next model", model)
-        return None
-
-    # Fast path: direct Groq HTTP API (plain text/JSON only, no tools). ~1-2s vs
-    # ~10-15s through the opencode CLI, and avoids opencode's token overhead.
     if prefer_direct:
         direct = await _direct_groq()
         if direct:
             return direct
 
-    # First pass: last-known-good / cached available, then the first few chain entries.
-    # Groq models are at the front of the chain, so the common case is one fast attempt.
-    first_pass = _ordered(chain[:5])
-    result = await _try_order(first_pass, limit=5)
-    if result:
-        return result
-
-    # Second pass: try other cached-available models (populated by the background
-    # prewarm / 15-minute refresh). If the cache is empty we trigger a background
-    # refresh and fail fast instead of blocking the request on a full probe.
-    remaining_cached = [m for m in cached_available if m not in tried]
-    if remaining_cached:
-        result = await _try_order(remaining_cached, limit=3)
-        if result:
+    last: dict[str, Any] = {"ok": False, "error": "opencode produced no usable response."}
+    tried: set[str] = set()
+    model = _active_model(chain)
+    while model and model not in tried:
+        tried.add(model)
+        result = await _run_opencode_attempt(
+            prompt, model=model, cwd=cwd, auto=auto,
+            session_id=session_id, continue_last=continue_last,
+            timeout=timeout, extra_files=extra_files,
+        )
+        sid = str(result.get("session_id") or "").strip()
+        if _is_real_session(sid):
+            session_id = sid
+            if session_key:
+                _store_session(session_key, sid)
+        if result.get("ok"):
+            _set_active_model(model)
+            _MODEL_COOLDOWN.pop(model, None)
             return result
+        last = result
+        detail = _opencode_error_detail(result)
+        if "opencode is not installed" in detail.lower():
+            break
+        _mark_model_failed(model)
+        nxt = _next_model(chain, model, tried)
+        if not nxt:
+            log.warning("all opencode models failed; last model %s: %s", model, detail[:300] or "error")
+            break
+        log.warning("opencode model %s failed (%s); rolling to %s in the same session",
+                    model, detail[:180] or "error", nxt)
+        _set_active_model(nxt)
+        model = nxt
 
     if direct_fallback:
         direct = await _direct_groq()
         if direct:
             return direct
-
-    # Nothing worked. Make sure the availability cache gets refreshed for next time
-    # (non-blocking), then return the best error we have.
-    if not cached_available:
-        try:
-            asyncio.create_task(_ping_all_models(chain, force=True))
-        except Exception:
-            pass
-    log.warning("no working opencode model found (%d in chain)", len(chain))
     return last
 
 
@@ -859,11 +718,32 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
             )
         except asyncio.TimeoutError:
             await _kill_process_tree(proc)
+            rest_out = b""
             try:
-                await asyncio.wait_for(proc.communicate(), timeout=2)
+                rest_out, _ = await asyncio.wait_for(proc.communicate(), timeout=2)
             except Exception:
                 pass
-            result = {"ok": False, "error": "opencode timed out.", "model": model, "seconds": round(time.time() - started, 2)}
+            timed_sid = session_id if _is_real_session(session_id) else ""
+            if not timed_sid and rest_out:
+                try:
+                    for line in rest_out.decode("utf-8", errors="replace").splitlines():
+                        line = line.strip()
+                        if not line.startswith("{"):
+                            continue
+                        evt = json.loads(line)
+                        candidate = str(evt.get("sessionID") or "")
+                        if _is_real_session(candidate):
+                            timed_sid = candidate
+                            break
+                except Exception:
+                    pass
+            result = {
+                "ok": False,
+                "error": "opencode timed out.",
+                "model": model,
+                "session_id": timed_sid,
+                "seconds": round(time.time() - started, 2),
+            }
             return result
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
@@ -1183,30 +1063,14 @@ def _reset_decider_session() -> None:
 
 
 async def ensure_decider_session() -> str:
-    """Prime the decider session with the hard-coded rules (boot-time, fire-and-forget)."""
+    """Return the decider session id; a session is created only when used."""
     global _DECIDER_PRIMED
     if _decider_version_changed():
         # Hard-coded rules/connections changed: refresh the saved rules file and
         # drop the old session so it adopts the new six-route brain cleanly.
         _reset_decider_session()
         _sync_decider_session_files()
-    sid = _decider_session_id()
-    if _DECIDER_PRIMED:
-        return sid
     _DECIDER_PRIMED = True
-    # The decider is driven by hard-coded rules only; the saved rules.md is
-    # kept in sync for visibility but never allowed to override them.
-    rules_text = _DECIDER_RULES
-    # Don't block startup on model responses — the decider session will be
-    # primed properly on first actual use.
-    asyncio.create_task(_run_opencode_prompt(
-        rules_text + "\n\nIf you understand, reply with only: READY",
-        cwd=str(config.ROOT.parent),
-        session_id=sid,
-        session_key=_DECIDER_SESSION_KEY,
-        continue_last=False,
-        timeout=60,
-    ))
     return _decider_session_id()
 
 
@@ -1254,10 +1118,11 @@ async def decide_route(text: str) -> str:
     if mapped:
         return mapped
 
-    # Fallback: if decider failed, ask once inline (no session) with rules included.
+    # Fallback: if decider failed, ask once inline using the same decider session.
     inline = await _run_opencode_prompt(
         rules_text + f"\n\nMessage: {msg}\n\nAnswer:",
         cwd=str(config.ROOT.parent),
+        session_key=_DECIDER_SESSION_KEY,
         continue_last=False,
         timeout=25,
         direct_fallback=True,
@@ -1298,6 +1163,9 @@ def reset_visual_session() -> str:
     return "visual-cleared"
 
 
+VISION_SESSION_KEY = "opencode_vision_session_id"
+
+
 async def vision_json(image_path: str, prompt: str, timeout: int = 150) -> dict[str, Any]:
     """Ask the vision-capable free models about an image and parse a JSON answer."""
     for attempt in range(2):
@@ -1305,6 +1173,7 @@ async def vision_json(image_path: str, prompt: str, timeout: int = 150) -> dict[
             prompt,
             cwd=str(config.ROOT.parent),
             timeout=timeout,
+            session_key=VISION_SESSION_KEY,
             extra_files=[image_path],
         )
         out = (result.get("output") or "").strip()
@@ -1406,7 +1275,6 @@ async def _visual_plan(prompt: str, gallery: list[dict[str, Any]], selected_id: 
 async def visual_generate(prompt: str, reset: bool = False,
                           gallery: list[dict[str, Any]] | None = None,
                           selected_id: str = "") -> dict[str, Any]:
-    global _LAST_OK_MODEL
     gallery = gallery or []
     if reset:
         reset_visual_session()
@@ -1416,65 +1284,47 @@ async def visual_generate(prompt: str, reset: bool = False,
     base_prompt = str((target or {}).get("prompt") or "")
     is_edit = plan.get("action") == "edit" and bool(prev_html)
     chain = _model_chain() or [""]
-    # Fast path: last-known-good model first, then cached available models.
-    fast_model = _LAST_OK_MODEL if _LAST_OK_MODEL in chain else ""
-    cache_key = ",".join(chain)
-    now = time.time()
-    cached_available: list[str] = []
-    if cache_key in _PING_CACHE:
-        cached_at, cached_order = _PING_CACHE[cache_key]
-        if now - cached_at < _PING_CACHE_TTL:
-            cached_available = cached_order
-    ordered_chain: list[str] = []
-    if fast_model:
-        ordered_chain.append(fast_model)
-    ordered_chain.extend(m for m in cached_available if m not in ordered_chain)
-    ordered_chain.extend(m for m in chain if m and m not in ordered_chain)
     last: dict[str, Any] = {"ok": False, "html": "", "session_id": "visual", "error": "No HTML returned"}
-    first = True
+    sid = (db.get_setting(VISUAL_SESSION_KEY, "") or "").strip()
+    if not _is_real_session(sid):
+        sid = ""
     tried: set[str] = set()
-
-    async def _try_visual(models: list[str], limit: int) -> dict[str, Any] | None:
-        nonlocal first, last
-        count = 0
-        for model in models:
-            if model in tried:
-                continue
-            if limit and count >= limit:
-                break
-            tried.add(model)
-            count += 1
-            result = await _visual_attempt(prompt, model=model, base_html=prev_html,
-                                           is_edit=is_edit, base_prompt=base_prompt, reset=reset and first)
-            first = False
-            if result.get("ok"):
-                _LAST_OK_MODEL = model
-                _note_model_ok(model)
-                result.update({"mode": plan.get("action", "new"), "target_id": plan.get("target_id", "")})
-                return result
-            last = result
-            detail = str(result.get("error") or "")
-            if detail and "opencode is not installed" in detail.lower():
-                return result
-            if model:
-                _mark_model_limited(model)
-                log.warning("visual model %s unavailable, switching to next model", model)
-        return None
-
-    res = await _try_visual(ordered_chain, limit=4)
-    if res:
-        return res
-    # Refresh availability in the background for next time without blocking.
-    try:
-        asyncio.create_task(_ping_all_models(chain, force=True))
-    except Exception:
-        pass
+    first = True
+    model = _active_model(chain)
+    while model and model not in tried:
+        tried.add(model)
+        result = await _visual_attempt(prompt, model=model, base_html=prev_html,
+                                       is_edit=is_edit, base_prompt=base_prompt,
+                                       reset=reset and first, session_id=sid)
+        first = False
+        rid = str(result.get("session_id") or "").strip()
+        if _is_real_session(rid):
+            sid = rid
+            _store_session(VISUAL_SESSION_KEY, rid)
+        if result.get("ok"):
+            _set_active_model(model)
+            _MODEL_COOLDOWN.pop(model, None)
+            result.update({"mode": plan.get("action", "new"), "target_id": plan.get("target_id", "")})
+            return result
+        last = result
+        detail = _opencode_error_detail(result)
+        if "opencode is not installed" in detail.lower():
+            break
+        _mark_model_failed(model)
+        nxt = _next_model(chain, model, tried)
+        if not nxt:
+            log.warning("all visual models failed; last model %s: %s", model, detail[:300] or "error")
+            break
+        log.warning("visual model %s failed (%s); rolling to %s in the same session",
+                    model, detail[:180] or "error", nxt)
+        _set_active_model(nxt)
+        model = nxt
     return last
 
 
 async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
                           is_edit: bool = False, base_prompt: str = "",
-                          reset: bool = False) -> dict[str, Any]:
+                          reset: bool = False, session_id: str = "") -> dict[str, Any]:
     if reset:
         reset_visual_session()
     # Run in an isolated temp dir so opencode doesn't scan the whole workspace.
@@ -1509,8 +1359,11 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     if not exe:
         return {"ok": False, "html": "", "session_id": "visual", "error": "opencode is not installed or not on PATH."}
     cmd = [exe, "run", "--format", "json", "--auto"]
+    if session_id and _is_real_session(session_id):
+        cmd += ["--session", session_id]
     if model:
         cmd += ["--model", model]
+    server_sid = session_id if _is_real_session(session_id) else ""
     # Pass the prompt via stdin so no temp prompt files are ever written to disk.
     started = time.time()
     proc = await asyncio.create_subprocess_exec(
@@ -1543,6 +1396,9 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
             except Exception:
                 out_lines.append(line); continue
             if isinstance(obj, dict):
+                sid_evt = str(obj.get("sessionID") or "").strip()
+                if not server_sid and _is_real_session(sid_evt):
+                    server_sid = sid_evt
                 if obj.get("type") == "text" and isinstance(obj.get("part"), dict):
                     t = (obj["part"].get("text") or "").strip()
                     if t: out_lines.append(t)
@@ -1574,7 +1430,7 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
                     except Exception: pass
                     html = _extract_html(txt)
                     _set_visual_html(html)
-                    return {"ok": True, "html": html, "session_id": "visual", "error": ""}
+                    return {"ok": True, "html": html, "session_id": server_sid or "visual", "error": ""}
         except Exception:
             pass
         # wait a bit or until process ends
@@ -1621,6 +1477,9 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
             except Exception:
                 out_lines.append(line); continue
             if isinstance(obj, dict):
+                sid_evt = str(obj.get("sessionID") or "").strip()
+                if not server_sid and _is_real_session(sid_evt):
+                    server_sid = sid_evt
                 if obj.get("type") == "text" and isinstance(obj.get("part"), dict):
                     t = (obj["part"].get("text") or "").strip()
                     if t: out_lines.append(t)
@@ -1645,9 +1504,9 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     if html and "<html" in html.lower():
         html = _extract_html(html)
         _set_visual_html(html)
-        return {"ok": True, "html": html, "session_id": "visual", "error": ""}
+        return {"ok": True, "html": html, "session_id": server_sid or "visual", "error": ""}
 
-    return {"ok": False, "html": "", "session_id": "visual", "error": (err or "No HTML returned")[:800]}
+    return {"ok": False, "html": "", "session_id": server_sid or "visual", "error": (err or "No HTML returned")[:800]}
 
 
 _PC_CONTROL_PATTERNS = [

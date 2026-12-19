@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+import { ApplicationRibbon } from "@/components/ApplicationRibbon";
+import { DirectoryTree } from "@/components/DirectoryTree";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -10,7 +12,7 @@ const geistSans = Geist({
 const geistMono = Geist_Mono({
   variable: "--font-geist-mono",
   subsets: ["latin"],
-});
+};
 
 export const metadata: Metadata = {
   title: "AR Map — Voice HUD Navigation",
@@ -26,12 +28,21 @@ export const viewport: Viewport = {
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
+  const handleNodeSelect = (node: any) => {
+    console.log('Directory node selected:', node);
+    // Could navigate or show path info
+  };
+
   return (
     <html
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col overflow-hidden">{children}</body>
+      <body className="min-h-full flex flex-col overflow-hidden relative">
+        {children}
+        <ApplicationRibbon onAppClick={() => {}} />
+        <DirectoryTree onNodeSelect={handleNodeSelect} />
+      </body>
     </html>
   );
 }

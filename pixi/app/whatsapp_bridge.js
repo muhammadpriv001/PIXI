@@ -6,8 +6,16 @@ const path = require('path');
 
 const WS_URL = process.env.WS_URL || 'ws://127.0.0.1:8766/?role=bridge';
 const GROUP_NAME = (process.env.WHATSAPP_GROUP || 'PIXI').trim() || 'PIXI';
-const GROUP_KEY = String(GROUP_NAME).replace(/\s+/g, ' ').trim().toLowerCase();
-const groupKey = (name) => String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+// Normalize group names so trailing spaces, non-breaking spaces and zero-width
+// characters in a WhatsApp group title never stop PIXI from listening.
+const groupKey = (name) => String(name || '')
+  .replace(/[\u200B-\u200D\uFEFF]/g, '')
+  .replace(/\u00A0/g, ' ')
+  .replace(/\s+/g, ' ')
+  .trim()
+  .toLowerCase();
+const GROUP_KEY = groupKey(GROUP_NAME);
+const ignoredGroups = new Set();
 const LOCK_PATH = path.join(__dirname, '..', 'data', 'whatsapp_bridge.lock');
 
 // Single-instance guard: PIXI starts this bridge automatically, so avoid a
@@ -278,50 +286,66 @@ function initClient() {
     wsSend({ type: 'ready' });
   });
 
-  client.on('message', async (msg) => {
-    // Only process messages from the PIXI group
-    const chat = await msg.getChat();
-    const isGroup = chat.isGroup;
-    const groupName = isGroup ? chat.name : null;
-
-    if (!isGroup || groupKey(groupName) !== GROUP_KEY) {
-      // Ignore messages not from the PIXI group (trimmed, case-insensitive).
-      return;
-    }
-
-    const text = (msg.body || '').trim();
-    if (!text) return;
-
-    // A solo group posts the owner's phone messages as `fromMe`, so we accept
-    // those while ignoring the replies PIXI itself just sent.
-    if (msg.fromMe) {
-      const sentAt = sentTexts.get(text);
-      if (sentAt && Date.now() - sentAt < 60000) {
-        return; // this is PIXI's own reply, never an input
+  const handleMessage = async (msg) => {
+    try {
+      // Only process messages from the PIXI group
+      const chat = await msg.getChat();
+      if (!chat || !chat.isGroup) return;
+      const groupName = chat.name || '';
+      if (groupKey(groupName) !== GROUP_KEY) {
+        // Log each ignored group once so a renamed/mistyped group is obvious.
+        const key = String(groupName || '(unnamed group)');
+        if (!ignoredGroups.has(key)) {
+          ignoredGroups.add(key);
+          console.log(`[bridge] Ignoring group "${key}" (listening for "${GROUP_NAME}")`);
+        }
+        return;
       }
-    }
 
-    // Drop old bookkeeping entries.
-    for (const [body, ts] of sentTexts) {
-      if (Date.now() - ts > 120000) sentTexts.delete(body);
-    }
+      const text = (msg.body || '').trim();
+      if (!text) return;
 
-    console.log(`[bridge] WhatsApp message from ${msg.author || msg.from}: ${text}`);
+      // PIXI's own replies are sent from this same account (fromMe=true). The
+      // user's own phone messages in the PIXI group are also fromMe=true, so we
+      // accept those and only drop texts that PIXI itself just sent.
+      if (msg.fromMe) {
+        const sentAt = sentTexts.get(text);
+        if (sentAt && Date.now() - sentAt < 60000) {
+          return; // this is PIXI's own reply, never an input
+        }
+      }
 
-    // Send to PIXI via WebSocket. Reply goes back to the group itself.
-    if (ws && ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
-        type: 'incoming_message',
-        from: chat.id._serialized,
-        author: msg.author,
-        text: text,
-        group: GROUP_NAME,
-        timestamp: msg.timestamp,
-      }));
-    } else {
-      console.error('[bridge] WebSocket not open, cannot forward message');
+      // Drop old bookkeeping entries.
+      for (const [body, ts] of sentTexts) {
+        if (Date.now() - ts > 120000) sentTexts.delete(body);
+      }
+
+      console.log(`[bridge] WhatsApp message from ${msg.author || msg.from} in "${groupName}": ${text}`);
+
+      // Send to PIXI via WebSocket. Reply goes back to the group itself.
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({
+          type: 'incoming_message',
+          from: chat.id._serialized,
+          author: msg.author,
+          fromMe: !!msg.fromMe,
+          text: text,
+          group: GROUP_NAME,
+          timestamp: msg.timestamp,
+        }));
+      } else {
+        console.error('[bridge] WebSocket not open, cannot forward message');
+      }
+    } catch (e) {
+      console.error('[bridge] message handler failed:', (e && (e.stack || e.message)) || e);
     }
-  });
+  };
+
+  // `message` only fires for messages from other people; messages the linked
+  // phone sends to the PIXI group are `fromMe` and only fire `message_create`.
+  // Listen to message_create so the owner's own messages are handled too (the
+  // fromMe guard above still drops PIXI's own replies).
+  client.on('message_create', handleMessage);
 
   client.on('auth_failure', (msg) => {
     console.error('[bridge] Auth failure:', msg);

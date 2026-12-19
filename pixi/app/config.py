@@ -58,7 +58,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 APP_NAME = "PIXI"
-VERSION = "0.1.0"
+VERSION = "4.1.0"
 PORT = int(os.environ.get("PIXI_PORT") or os.environ.get("AURA_PORT") or "8765")
 HOST = os.environ.get("PIXI_HOST") or os.environ.get("AURA_HOST") or "127.0.0.1"
 
