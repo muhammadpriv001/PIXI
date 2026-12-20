@@ -6,7 +6,7 @@
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
 <link rel="stylesheet" href="/static/style.css?v=20" />
 <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
-<link rel="stylesheet" href="/static/ar.css?v=5" />
+<link rel="stylesheet" href="/static/ar.css?v=8" />
 <link rel="icon" href="/static/favicon.png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" sizes="180x180" />
 </head>
@@ -969,6 +969,25 @@
   </div>
 
   <img class="ar-hud-frame" src="/static/hud.png" alt="" aria-hidden="true" draggable="false" />
+  <!-- Center navigation cue: directional chevrons rotate with device heading -->
+  <div class="ar-nav-cue" id="ar-nav-cue" aria-hidden="true">
+    <div class="ar-nav-cue-dial">
+      <div class="ar-nav-cue-ring"></div>
+      <svg class="ar-nav-cue-arrows" id="ar-nav-cue-arrows" viewBox="0 0 140 140">
+        <defs>
+          <linearGradient id="arNavCueGrad" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#ecfeff"/><stop offset="45%" stop-color="#67e8f9"/><stop offset="100%" stop-color="#0ea5e9"/>
+          </linearGradient>
+        </defs>
+        <g fill="none" stroke="url(#arNavCueGrad)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round">
+          <path class="ar-nav-chev lead" d="M28 40 70 2 112 40"/>
+          <path class="ar-nav-chev mid" d="M28 82 70 44 112 82"/>
+          <path class="ar-nav-chev tail" d="M28 124 70 86 112 124"/>
+        </g>
+      </svg>
+    </div>
+    <div class="ar-nav-cue-label"><b id="ar-nav-cue-dist">--</b><span id="ar-nav-cue-text">--</span></div>
+  </div>
 
   <!-- Top-left HUD panel: horizontal application-section carousel -->
   <nav class="ar-glass ar-menu-carousel" id="ar-menu-carousel" aria-label="Application sections">
@@ -1010,23 +1029,15 @@
     <div class="ar-metric-status"><i class="ar-route-dot" id="ar-route-status-dot"></i><span id="ar-route-status">Idle</span></div>
   </section>
 
-  <!-- Inner top-right HUD panel: active controls -->
-  <section class="ar-glass ar-mode-tools" id="ar-mode-tools" aria-label="Active controls">
-    <label class="ar-hardware-wrap" title="Choose the camera / visual source for AR">
-      <span class="ar-sr-only">Visual hardware source</span>
-      <span class="ar-select-shell">
-        <select id="ar-hardware" aria-label="Visual Hardware">
-          <option value="transparent">Completely transparent (smart glasses)</option>
-        </select>
-        <svg class="ar-select-arrow" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
-      </span>
-    </label>
+  <!-- Inner top-right HUD panel: currently selected menu option -->
+  <section class="ar-glass ar-mode-tools" id="ar-mode-tools" aria-label="Current section">
     <div class="ar-mode-actions" id="ar-mode-actions"></div>
   </section>
 
   <!-- Left body HUD panel: PIXI assistant conversation -->
   <section class="ar-chat" id="ar-chat" aria-label="PIXI assistant">
     <div class="ar-chat-log" id="ar-chat-log" role="log" aria-live="polite"></div>
+    <div class="ar-chat-places hidden" id="ar-chat-places" aria-label="Locations marked on the map"></div>
     <form class="ar-chat-form" id="ar-command-form" autocomplete="off">
       <button type="button" class="ar-mic" id="ar-mic" title="Hold to talk to PIXI" aria-label="Hold to talk to PIXI">
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7"/></svg>
@@ -1066,8 +1077,39 @@
     </div>
   </aside>
 
+  <!-- Bottom-center chin HUD: camera / visual-source picker (opens upward) -->
+  <div class="ar-camera-dock" id="ar-camera-dock">
+    <button type="button" class="ar-camera-trigger" id="ar-camera-trigger" aria-haspopup="listbox" aria-expanded="false" title="Choose the camera / visual source for AR">
+      <svg class="ar-camera-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h3l1.4-2h7.2L17 8.5h3v10.2H4Z"/><circle cx="12" cy="13.4" r="3.2"/></svg>
+      <span class="ar-camera-value" id="ar-camera-value">Completely transparent (smart glasses)</span>
+      <svg class="ar-camera-chevron" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 15 6-6 6 6"/></svg>
+    </button>
+    <div class="ar-camera-menu" id="ar-camera-menu" role="listbox" aria-label="Visual Hardware"></div>
+    <span class="ar-sr-only">
+      <select id="ar-hardware" aria-label="Visual Hardware" tabindex="-1">
+        <option value="transparent">Completely transparent (smart glasses)</option>
+      </select>
+    </span>
+  </div>
+
   <!-- Bottom-right HUD region: map + application interface -->
   <section class="ar-map-region" id="ar-map-region" aria-label="Map and applications">
+    <section class="ar-dest-panel" id="ar-dest-panel" aria-label="Destination search">
+      <div class="ar-dest-head">
+        <span class="ar-dest-kicker">ROUTE MODULE</span>
+        <b>Enter destination</b>
+      </div>
+      <form class="ar-search ar-dest-search" id="ar-dest-form" autocomplete="off">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>
+        <input id="ar-dest-input" type="search" placeholder="Search place or address..." aria-label="Search destination" />
+        <button type="submit" aria-label="Search destination" title="Search destination">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+        </button>
+      </form>
+      <div class="ar-dest-hint" id="ar-dest-hint">Type a place or address to see nearby suggestions.</div>
+      <div class="ar-dest-results" id="ar-dest-results" role="listbox" aria-label="Suggested destinations"></div>
+    </section>
+
     <section class="ar-map-card hidden" id="ar-map-card">
       <div id="ar-map"></div>
 
@@ -1173,8 +1215,8 @@
 <div class="toast-stack" id="toasts"></div>
 <script src="/static/vendor/leaflet/leaflet.js"></script>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.32"></script>
-<script src="/static/ar.js?v=5"></script>
+<script src="/static/app.js?v=7.34"></script>
+<script src="/static/ar.js?v=9"></script>
 </body>
 </html>
 

@@ -43,7 +43,256 @@ public static class PixiEmbed {
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref RECT rect, uint winIni);
 
-  [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+  [DllImport("user32.dll", SetLastError = true)] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+  /* --- scaled app preview (AR zoom-out) --- */
+  public delegate IntPtr WndProcDelegate(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct POINT { public int X; public int Y; }
+
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  public struct WNDCLASSEX {
+    public uint cbSize;
+    public uint style;
+    public IntPtr lpfnWndProc;
+    public int cbClsExtra;
+    public int cbWndExtra;
+    public IntPtr hInstance;
+    public IntPtr hIcon;
+    public IntPtr hCursor;
+    public IntPtr hbrBackground;
+    public string lpszMenuName;
+    public string lpszClassName;
+    public IntPtr hIconSm;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct DWM_THUMBNAIL_PROPERTIES {
+    public uint dwFlags;
+    public RECT rcDestination;
+    public RECT rcSource;
+    public byte opacity;
+    [MarshalAs(UnmanagedType.Bool)] public bool fVisible;
+    [MarshalAs(UnmanagedType.Bool)] public bool fSourceClientAreaOnly;
+  }
+
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern ushort RegisterClassEx(ref WNDCLASSEX lpwcx);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr CreateWindowEx(uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle, int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+  [DllImport("user32.dll")] public static extern bool DestroyWindow(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr DefWindowProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string lpModuleName);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
+  [DllImport("user32.dll")] public static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+  [DllImport("user32.dll")] public static extern IntPtr SetFocus(IntPtr hWnd);
+  [DllImport("dwmapi.dll")] public static extern int DwmRegisterThumbnail(IntPtr hwndDestination, IntPtr hwndSource, out IntPtr phThumbnailId);
+  [DllImport("dwmapi.dll")] public static extern int DwmUnregisterThumbnail(IntPtr hThumbnailId);
+  [DllImport("dwmapi.dll")] public static extern int DwmUpdateThumbnailProperties(IntPtr hThumbnailId, ref DWM_THUMBNAIL_PROPERTIES ptnProperties);
+
+  static WndProcDelegate _thumbProc;
+  static IntPtr _thumbHost = IntPtr.Zero;
+  static IntPtr _thumbSrc = IntPtr.Zero;
+  static IntPtr _thumbId = IntPtr.Zero;
+  static int _thumbW = 1;
+  static int _thumbH = 1;
+
+  static IntPtr ThumbHostProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) {
+    try {
+      if (msg == 0x0014) return new IntPtr(1); // WM_ERASEBKGND
+      if (msg == 0x0087) return new IntPtr(0x8F); // WM_GETDLGCODE
+      if (_thumbSrc == IntPtr.Zero) return DefWindowProc(hwnd, msg, wParam, lParam);
+      if (msg >= 0x0200 && msg <= 0x020E) {
+        if (msg == 0x0201 || msg == 0x0204 || msg == 0x0207) { try { SetFocus(hwnd); } catch {} }
+        RECT rc;
+        GetClientRect(hwnd, out rc);
+        int cw = Math.Max(1, rc.Right - rc.Left);
+        int ch = Math.Max(1, rc.Bottom - rc.Top);
+        if (msg == 0x020A) { // WM_MOUSEWHEEL: lParam is in screen coordinates
+          POINT p;
+          p.X = (short)(lParam.ToInt64() & 0xFFFF);
+          p.Y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+          ScreenToClient(hwnd, ref p);
+          int wxp = (int)Math.Round((double)p.X * _thumbW / cw);
+          int wyp = (int)Math.Round((double)p.Y * _thumbH / ch);
+          POINT sp;
+          sp.X = wxp; sp.Y = wyp;
+          ClientToScreen(_thumbSrc, ref sp);
+          IntPtr wlp = new IntPtr(((sp.Y & 0xFFFF) << 16) | (sp.X & 0xFFFF));
+          PostMessage(_thumbSrc, msg, wParam, wlp);
+          return IntPtr.Zero;
+        }
+        int x = (short)(lParam.ToInt64() & 0xFFFF);
+        int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+        int sx = (int)Math.Round((double)x * _thumbW / cw);
+        int sy = (int)Math.Round((double)y * _thumbH / ch);
+        if (sx < 0) sx = 0;
+        if (sy < 0) sy = 0;
+        if (sx >= _thumbW) sx = _thumbW - 1;
+        if (sy >= _thumbH) sy = _thumbH - 1;
+        IntPtr lp = new IntPtr((sy << 16) | (sx & 0xFFFF));
+        PostMessage(_thumbSrc, msg, wParam, lp);
+        return IntPtr.Zero;
+      }
+      if (msg >= 0x0100 && msg <= 0x0107) {
+        PostMessage(_thumbSrc, msg, wParam, lParam);
+        return IntPtr.Zero;
+      }
+    } catch {}
+    return DefWindowProc(hwnd, msg, wParam, lParam);
+  }
+
+  static void EnsureThumbClass() {
+    if (_thumbProc != null) return;
+    _thumbProc = new WndProcDelegate(ThumbHostProc);
+    WNDCLASSEX wc = new WNDCLASSEX();
+    wc.cbSize = (uint)Marshal.SizeOf(typeof(WNDCLASSEX));
+    wc.style = 0x0008; // CS_DBLCLKS
+    wc.lpfnWndProc = Marshal.GetFunctionPointerForDelegate(_thumbProc);
+    wc.hInstance = GetModuleHandle(null);
+    wc.hbrBackground = IntPtr.Zero;
+    wc.lpszClassName = "PixiAppViewport";
+    RegisterClassEx(ref wc);
+  }
+
+  static bool UpdateThumbProps(IntPtr id, int w, int h, int sw, int sh) {
+    DWM_THUMBNAIL_PROPERTIES p = new DWM_THUMBNAIL_PROPERTIES();
+    p.dwFlags = 0x1 | 0x2 | 0x4 | 0x8 | 0x10;
+    p.rcDestination.Left = 0;
+    p.rcDestination.Top = 0;
+    p.rcDestination.Right = w;
+    p.rcDestination.Bottom = h;
+    p.rcSource.Left = 0;
+    p.rcSource.Top = 0;
+    p.rcSource.Right = sw;
+    p.rcSource.Bottom = sh;
+    p.opacity = 255;
+    p.fVisible = true;
+    p.fSourceClientAreaOnly = true;
+    return DwmUpdateThumbnailProperties(id, ref p) == 0;
+  }
+
+  public static void DestroyThumb() {
+    if (_thumbId != IntPtr.Zero) {
+      try { DwmUnregisterThumbnail(_thumbId); } catch {}
+      _thumbId = IntPtr.Zero;
+    }
+    if (_thumbHost != IntPtr.Zero) {
+      try { DestroyWindow(_thumbHost); } catch {}
+      _thumbHost = IntPtr.Zero;
+    }
+    _thumbSrc = IntPtr.Zero;
+    _thumbW = 1;
+    _thumbH = 1;
+  }
+
+  public static IntPtr Thumbnail(IntPtr child, IntPtr parent, int x, int y, int w, int h, double scale, out long origStyle, out long origEx) {
+    origStyle = 0;
+    origEx = 0;
+    if (!IsWindow(child) || !IsWindow(parent) || w <= 0 || h <= 0) return IntPtr.Zero;
+    if (scale <= 0.05 || scale > 1.0) scale = 0.75;
+    DestroyThumb();
+    RECT pr;
+    GetWindowRect(parent, out pr);
+    int pw = Math.Max(1, pr.Right - pr.Left);
+    int ph = Math.Max(1, pr.Bottom - pr.Top);
+    int sw = (int)Math.Round(w / scale);
+    int sh = (int)Math.Round(h / scale);
+    if (sw < 1) sw = 1;
+    if (sh < 1) sh = 1;
+    if (sw > pw) sw = pw;
+    if (sh > ph) sh = ph;
+    origStyle = GetWindowLongPtr(child, -16).ToInt64();
+    origEx = GetWindowLongPtr(child, -20).ToInt64();
+    if (IsIconic(child)) ShowWindow(child, 9);
+    // Borderless top-level window kept directly behind the Electron window so
+    // DWM can render a live, scaled thumbnail of it inside the app box.
+    long style = 0x96000000L; // WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN
+    SetWindowLongPtr(child, -16, new IntPtr(style));
+    long ex = (origEx & ~0x00040000L & ~0x00000100L) | 0x00000080L; // tool window, borderless
+    SetWindowLongPtr(child, -20, new IntPtr(ex));
+    SetWindowPos(child, parent, pr.Left + 8, pr.Top + 8, sw, sh, 0x0010 | 0x0020);
+    ShowWindow(child, 4); // SW_SHOWNOACTIVATE
+    EnsureThumbClass();
+    POINT origin;
+    origin.X = 0;
+    origin.Y = 0;
+    ClientToScreen(parent, ref origin);
+    // DWM thumbnails require a top-level destination window, so use a
+    // borderless tool popup owned by the Electron window and positioned over
+    // the app box. Ownership keeps it above PIXI and out of the taskbar.
+    IntPtr host = CreateWindowEx(0x00000080U, "PixiAppViewport", "", 0x80000000U, origin.X + x, origin.Y + y, w, h, parent, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+    if (host == IntPtr.Zero) {
+      SetWindowLongPtr(child, -16, new IntPtr(origStyle));
+      SetWindowLongPtr(child, -20, new IntPtr(origEx));
+      return IntPtr.Zero;
+    }
+    _thumbHost = host;
+    _thumbSrc = child;
+    _thumbW = sw;
+    _thumbH = sh;
+    IntPtr id;
+    int hr = DwmRegisterThumbnail(host, child, out id);
+    if (hr != 0) {
+      DestroyThumb();
+      SetWindowLongPtr(child, -16, new IntPtr(origStyle));
+      SetWindowLongPtr(child, -20, new IntPtr(origEx));
+      return IntPtr.Zero;
+    }
+    _thumbId = id;
+    UpdateThumbProps(id, w, h, sw, sh);
+    ShowWindow(host, 4); // SW_SHOWNOACTIVATE
+    try { SetFocus(host); } catch {}
+    return host;
+  }
+
+  public static bool LayoutThumb(IntPtr source, IntPtr host, IntPtr parent, int x, int y, int w, int h, bool visible, double scale) {
+    if (!IsWindow(source) || !IsWindow(host) || !IsWindow(parent)) return false;
+    if (!visible || w <= 0 || h <= 0) {
+      ShowWindow(host, 0);
+      ShowWindow(source, 0);
+      return true;
+    }
+    if (scale <= 0.05 || scale > 1.0) scale = 0.75;
+    RECT pr;
+    GetWindowRect(parent, out pr);
+    int pw = Math.Max(1, pr.Right - pr.Left);
+    int ph = Math.Max(1, pr.Bottom - pr.Top);
+    int sw = (int)Math.Round(w / scale);
+    int sh = (int)Math.Round(h / scale);
+    if (sw < 1) sw = 1;
+    if (sh < 1) sh = 1;
+    if (sw > pw) sw = pw;
+    if (sh > ph) sh = ph;
+    POINT origin;
+    origin.X = 0;
+    origin.Y = 0;
+    ClientToScreen(parent, ref origin);
+    // Move the owned thumbnail popup over the app box and keep the source
+    // window behind PIXI at the larger virtual resolution.
+    ShowWindow(source, 4);
+    SetWindowPos(source, parent, pr.Left + 8, pr.Top + 8, sw, sh, 0x0010 | 0x0020);
+    SetWindowPos(host, IntPtr.Zero, origin.X + x, origin.Y + y, w, h, 0x0010 | 0x0004 | 0x0020);
+    ShowWindow(host, 4);
+    _thumbHost = host;
+    _thumbSrc = source;
+    _thumbW = sw;
+    _thumbH = sh;
+    if (_thumbId != IntPtr.Zero) UpdateThumbProps(_thumbId, w, h, sw, sh);
+    return true;
+  }
+
+  public static bool DetachThumbnail(IntPtr child, long origStyle, long origEx) {
+    DestroyThumb();
+    if (!IsWindow(child)) return false;
+    SetWindowLongPtr(child, -16, new IntPtr(origStyle));
+    SetWindowLongPtr(child, -20, new IntPtr(origEx));
+    SetWindowPos(child, IntPtr.Zero, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
+    ShowWindow(child, 3);
+    SetForegroundWindow(child);
+    BringWindowToTop(child);
+    return true;
+  }
 
   public static void ApplyAlpha(IntPtr child, int alpha) {
     if (!IsWindow(child)) return;
@@ -306,6 +555,7 @@ function Close-Embedded {
   if (-not $script:embedded) { return @{ ok = $true } }
   $e = $script:embedded
   $script:embedded = $null
+  if ($e.mode -eq 'thumbnail') { try { [PixiEmbed]::DestroyThumb() } catch {} }
   $h = [IntPtr][long]$e.hwnd
   $still = [PixiEmbed]::IsWindow($h)
   if ($still) {
@@ -378,6 +628,7 @@ function Recover-Embedded {
     origStyle = $origStyle
     origEx = $origEx
     embedded = $true
+    mode = 'embedded'
     matchExe = [string]$e.matchExe
     name = [string]$e.name
     parent = [long]$e.parent
@@ -443,6 +694,32 @@ function Open-App($req) {
   $origEx = [int64]0
   $alpha = 255
   if ($req.alpha -ne $null) { try { $alpha = [int]$req.alpha } catch { $alpha = 255 } }
+  $useThumb = ($req.thumbnail -eq $true)
+  $scale = 0.75
+  if ($req.scale -ne $null) { try { $scale = [double]$req.scale } catch { $scale = 0.75 } }
+  if ($useThumb) {
+    $hostHwnd = [PixiEmbed]::Thumbnail($hwnd, $parent, $x, $y, $w, $h, $scale, [ref]$origStyle, [ref]$origEx)
+    if ($hostHwnd -ne [IntPtr]::Zero) {
+      $winPid = [int][PixiEmbed]::PidOf($hwnd)
+      $title = [PixiEmbed]::Text($hwnd)
+      $script:embedded = @{
+        hwnd = $hwnd.ToInt64()
+        windowPid = $winPid
+        launchedPid = $launchedPid
+        origStyle = $origStyle
+        origEx = $origEx
+        embedded = $true
+        mode = 'thumbnail'
+        hostHwnd = $hostHwnd.ToInt64()
+        scale = $scale
+        matchExe = $matchExe
+        name = $name
+        parent = $parent.ToInt64()
+      }
+      try { [void][PixiEmbed]::SetForegroundWindow($parent) } catch {}
+      return @{ ok = $true; hwnd = $hwnd.ToInt64(); pid = $winPid; title = $title; scaled = $true }
+    }
+  }
   $err = [PixiEmbed]::Embed($hwnd, $parent, $x, $y, $w, $h, [ref]$origStyle, [ref]$origEx, $alpha)
   $nextPid = [int][PixiEmbed]::PidOf($hwnd)
   if ($err -ne 0) {
@@ -459,6 +736,7 @@ function Open-App($req) {
     origStyle = $origStyle
     origEx = $origEx
     embedded = $true
+    mode = 'embedded'
     matchExe = $matchExe
     name = $name
     parent = $parent.ToInt64()
@@ -481,6 +759,11 @@ function Invoke-PixiEmbedCommand($req) {
       if (-not [PixiEmbed]::IsWindow($eh)) {
         # The embedded window closed itself (e.g. a splash screen or a modal
         # dialog that was answered). Adopt the real app window if it appeared.
+        if ($script:embedded.mode -eq 'thumbnail') {
+          try { [PixiEmbed]::DestroyThumb() } catch {}
+          $script:embedded = $null
+          return @{ ok = $true; embedded = $false }
+        }
         if ($visible -and (Recover-Embedded -x $x -y $y -w $w -h $h)) {
           return @{ ok = $true; embedded = $true }
         }
@@ -489,6 +772,13 @@ function Invoke-PixiEmbedCommand($req) {
       }
       $alpha = 255
       if ($req.alpha -ne $null) { try { $alpha = [int]$req.alpha } catch { $alpha = 255 } }
+      if ($script:embedded.mode -eq 'thumbnail') {
+        $hostHwnd = [IntPtr][long]$script:embedded.hostHwnd
+        $parentHwnd = [IntPtr][long]$script:embedded.parent
+        $scale = [double]$script:embedded.scale
+        $null = [PixiEmbed]::LayoutThumb($eh, $hostHwnd, $parentHwnd, $x, $y, $w, $h, $visible, $scale)
+        return @{ ok = $true; embedded = $true }
+      }
       $null = [PixiEmbed]::Layout($eh, $x, $y, $w, $h, $visible, $alpha)
       return @{ ok = $true; embedded = $true }
     }
@@ -498,6 +788,11 @@ function Invoke-PixiEmbedCommand($req) {
       $script:embedded = $null
       $eh = [IntPtr][long]$e.hwnd
       if (-not [PixiEmbed]::IsWindow($eh)) { return @{ ok = $false; error = 'Application window is no longer available.' } }
+      if ($e.mode -eq 'thumbnail') {
+        $done = [PixiEmbed]::DetachThumbnail($eh, [int64]$e.origStyle, [int64]$e.origEx)
+        if (-not $done) { return @{ ok = $false; error = 'Could not open application window.' } }
+        return @{ ok = $true }
+      }
       $done = [PixiEmbed]::DetachMaximize($eh, [int64]$e.origStyle, [int64]$e.origEx)
       if (-not $done) { return @{ ok = $false; error = 'Could not open application window.' } }
       return @{ ok = $true }

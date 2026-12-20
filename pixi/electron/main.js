@@ -755,6 +755,8 @@ async function openEmbeddedApp(payload) {
     width: Math.max(1, rect.width),
     height: Math.max(1, rect.height),
     alpha,
+    thumbnail: !!info.thumbnail,
+    scale: Number(info.scale) || 1,
   }, 40000);
   if (res && res.ok) {
     embeddedWindow = {
@@ -762,8 +764,9 @@ async function openEmbeddedApp(payload) {
       pid: res.pid,
       appId: String(appRecord.appId || ''),
       name: String(appRecord.name || ''),
+      scaled: !!res.scaled,
     };
-    return { ok: true, hwnd: res.hwnd, title: res.title || appRecord.name || '' };
+    return { ok: true, hwnd: res.hwnd, title: res.title || appRecord.name || '', scaled: !!res.scaled };
   }
   if (res && res.standalone) {
     let bounds = null;
@@ -808,6 +811,7 @@ async function layoutEmbeddedApp(rect) {
     height: visible ? r.height : 0,
     visible,
     alpha: sanitizeAlpha(rect && rect.alpha),
+    scaled: !!embeddedWindow.scaled,
   }, 6000);
   if (res && res.embedded === false) {
     embeddedWindow = null;
