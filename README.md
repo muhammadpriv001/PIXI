@@ -28,13 +28,14 @@
 4. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
 5. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
 6. [Features](#features)
-7. [Install & run on Windows](#install--run-on-windows)
-8. [Configuration](#configuration)
-9. [First run](#first-run)
-10. [Useful commands](#useful-commands)
-11. [Troubleshooting](#troubleshooting)
-12. [Project layout](#project-layout)
-13. [Version](#version)
+7. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+8. [Install & run on Windows](#install--run-on-windows)
+9. [Configuration](#configuration)
+10. [First run](#first-run)
+11. [Useful commands](#useful-commands)
+12. [Troubleshooting](#troubleshooting)
+13. [Project layout](#project-layout)
+14. [Version](#version)
 
 ---
 
@@ -51,17 +52,43 @@ routing brain, a manager, and isolated worker brains.
   own persistent OpenCode session.
 - **A routing decider.** A dedicated decider brain classifies every input (WhatsApp,
   Spotify, PC control, task, chat, visual) before anything runs.
-- **A manager that delegates.** The manager character decides whether to reply itself
-  or hand an action task to the best available character worker.
+- **Manager that shares teammate results.** Manager character decides whether to reply
+  itself or hand an action task to the best available character worker. Every worker's
+  task output is shown to you and saved into the manager's shared context as a teammate
+  result, so follow-ups like "summarize what Atlas found" work naturally.
 - **Real desktop presence.** The Electron shell opens inside a native Windows window,
-  embeds launched apps inside the "Your World" panel, and drives the whole PC through
-  Agent S3 / Freefall.
+  embeds launched apps inside the "Your World" panel, and drives the PC with
+  [Freefall](https://github.com/walidboulanouar/freefall) (MIT) — desktop automation
+  created by the Freefall authors and contributors. Agent S3 remains as a legacy
+  fallback when Freefall is unavailable.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
 
 ---
 
 ## What's new in Version 4.1.0
+
+### 🖱️ Freefall desktop automation inside opened app windows
+- PC-control tasks now run through [Freefall](https://github.com/walidboulanouar/freefall)
+  (MIT) — an open-source computer-use agent created by the Freefall authors and
+  contributors. PIXI integrates it as its desktop-automation runtime with credit to the
+  original project.
+- Before automating, PIXI opens the target app from its **applicationRibbon** entry.
+  If the app is embeddable, it opens inside the PIXI **app box**; otherwise (for example
+  UWP/MSIX apps) it opens as a standalone window, with Freefall input confined to that
+  window above the taskbar.
+- Freefall's mouse movement and clicks are clamped to the opened app window only,
+  intersected with the desktop work area. The cursor is pulled back if it escapes.
+- Agent S3 is kept only as a legacy fallback when Freefall is not installed or
+  unavailable.
+
+### 🧠 Manager shares teammate task outputs
+- When a character worker finishes a task, its output is shown to you and recorded as a
+  `team` turn in the manager's conversation history.
+- The manager's director and reply prompts now include recent teammate outputs, so
+  follow-up questions can refer back to work done by other characters without losing
+  context.
+- Team history is labelled **Teammate task output** in the manager's transcript.
 
 ### 🧠 Session-per-character brain architecture
 - Every role and every character now runs in its **own isolated OpenCode session**:
@@ -160,11 +187,11 @@ flowchart TD
     ROUTER --> S3
     ROUTER --> S4
 
-    W1 --> RT["Worker runtime<br/>OpenCode tools · Spotify · WhatsApp · Agent S3 / Freefall"]:::gateway
+    W1 --> RT["Worker runtime<br/>OpenCode tools · Spotify · WhatsApp · Freefall desktop control (Agent S3 legacy fallback)"]:::gateway
     W2 --> RT
     W3 --> RT
     W4 --> RT
-    RT --> OUT["Task progress + final result<br/>streamed to the PIXI UI"]:::reply
+    RT --> OUT["Task progress + final result<br/>streamed to the PIXI UI<br/>and shared with the manager as teammate context"]:::reply
 ```
 
 ### At a glance
@@ -196,7 +223,7 @@ Decider Brain ── OpenCode session: decider
                     Worker lane: one active task + queue
                               │
                               ▼
-                OpenCode tools · Agent S3 / Freefall · WhatsApp · Spotify
+                OpenCode tools · Freefall desktop control · WhatsApp · Spotify
 ```
 
 ### The rules of the brain
@@ -209,6 +236,8 @@ Decider Brain ── OpenCode session: decider
 | **The manager does not do delegated work.** | The Director prompt (`_director_decide`) returns `{action, target, task, reply}`. For `assign`, the manager picks a teammate and enqueues the task. |
 | **One worker lane per character.** | `_CHAR_BUSY[pid]` claims a character immediately; concurrent assignments go to `_CHAR_QUEUES[pid]` so two tasks never race on the same session. |
 | **Workers report back.** | `_run_character_task` streams steps/progress through `_task_heartbeat` and returns a final reply; the result is shown in the PIXI task panel. |
+| **Task outputs are shared with the manager.** | `_record_team_result` stores each worker's task output as a `team` turn in the manager's history; `_manager_team_context` injects recent teammate outputs into the director and manager reply prompts as **Teammate task output**. |
+| **Desktop tasks use Freefall first.** | PC-control tasks open the target app from the ribbon, then run Freefall inside that app window; Agent S3 is only a legacy fallback when Freefall is unavailable. |
 | **Sessions are isolated.** | Every role uses a different OpenCode session key and its own `rules.md` / `context.md` folder. |
 
 ---
@@ -311,6 +340,9 @@ The connections are deliberately one-way:
 - Each **character worker only sees its own session** plus the assigned task and
   who requested it. That is what keeps characters in character and prevents
   cross-talk between branches.
+- When a worker finishes, its task output is copied into the **manager's** shared
+  history as a `team` turn (not into the worker's private rules), so the manager can
+  answer follow-ups about what a teammate did.
 
 ### Resetting sessions
 
@@ -358,17 +390,21 @@ sequenceDiagram
         W->>W: perform task with tools
         W-->>UI: live progress steps
         W-->>UI: final reply in character voice
+        W->>M: store output as shared teammate context
     end
 
     rect rgb(220, 252, 231)
-        Note over U,W: Example 3 — PC control ("Open Notepad and type ...")
+        Note over U,W: Example 3 — PC control ("Open Calculator and calculate 1 + 1")
         U->>UI: message
         UI->>D: POST /api/route
         D-->>UI: PC_CONTROL
         UI->>M: POST /api/chat (route = pc_control)
         M->>W: assign to best free worker
-        W->>W: Agent S3 / Freefall drives mouse + keyboard
+        W->>UI: open Calculator from applicationRibbon
+        UI-->>W: app box embedded (or standalone fallback) + window bounds
+        W->>W: Freefall drives mouse + keyboard inside app window
         W-->>UI: progress overlay + result
+        W->>M: store output as shared teammate context
     end
 ```
 
@@ -386,14 +422,54 @@ sequenceDiagram
 | --- | --- |
 | **Characters** | Create characters from a brief or a photo; each gets generated poses, profile art, voice, greeting lines, mood-aware replies, and its own session. |
 | **Decider routing** | Six routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with hard-coded connections and model fallback. |
-| **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. |
-| **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" panel; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. |
-| **Whole-PC control** | Agent S3 / Freefall runtime drives mouse, keyboard, and apps, with a breathing screen border + Drop cursor overlay. |
+| **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. Worker outputs are shown to the user and recorded in the manager's shared `team` context so follow-ups keep the teammate's result. |
+| **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry and embeds them in the app box when possible. |
+| **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
 | **WhatsApp** | Listen to the `PIXI` group, send messages/contacts, schedule messages, and receive replies back in the group. |
 | **Spotify** | Playback, playlists, loop/shuffle and implicit music commands via the Spotify Web API. |
 | **Visuals** | Vega generates interactive HTML visuals in a dedicated visual session. |
 | **Voice & face** | Optional microphone, speaker voiceprint gate, voice mood detection, and face enrollment. |
 | **Local data** | SQLite database for personas, turns, memories, schedules, user profile, perceptions and relationships. |
+
+---
+
+## Desktop automation with Freefall
+
+PIXI's PC-control tasks are powered by **[Freefall](https://github.com/walidboulanouar/freefall)**,
+an open-source, model-agnostic computer-use agent released under the **MIT License**.
+PIXI credits and thanks the **original Freefall creators and contributors** for their
+work; Freefall is an upstream project, not a PIXI component.
+
+How PIXI uses Freefall:
+
+1. **Pick and open the app from the ribbon first.** The task text is matched against the
+   application ribbon catalogue (stored from the UI in `pixi/data/app_catalog.json`;
+   a small LLM fallback helps with ambiguous names). PIXI then asks the Electron UI to
+   open that app via the `automation.app.open` WebSocket event and waits for
+   `/api/automation/app-ready`.
+2. **Embed in the app box when possible.** Embeddable apps open inside the "Your World"
+   app box using the native `SetParent` + window-region clipping helper. Apps that
+   cannot be embedded (for example UWP/MSIX apps) fall back to a standalone window;
+   PIXI still learns that window's bounds, HWND and PID from `embed_app.ps1`.
+3. **Run Freefall in its own virtualenv.** The runner
+   (`pixi/app/freefall_runner.py`) executes inside `pixi/freefall_runtime/.venv`
+   against PIXI's loopback OpenAI-compatible planner bridge (`/v1/chat/completions`,
+   model `pixi-planner`). Screenshots are capped at 1280 px on the longest edge at
+   3 FPS, and Freefall maps screenshot coordinates back to physical pixels.
+4. **Constrain input to the app window.** Every mouse move, click and drag is clamped
+   to the opened app window intersected with the desktop work area, so automation never
+   touches the taskbar or other applications. An escaped cursor is pulled back inside
+   the bounds. The opened app is brought to the foreground for the task so keyboard
+   input reaches it.
+5. **Report the result and share it.** Progress and the final result are streamed to the
+   PIXI task panel. Only a Freefall result with status `done` counts as success;
+   `max_turns`, `stopped`, `asked` or timeout are reported as failures. Completed or
+   failed worker outputs are stored as `team` turns in the manager's context so you can
+   ask follow-up questions about them.
+
+If the Freefall runtime is missing or unavailable, PIXI falls back to the legacy
+Agent S3 runtime (if installed); otherwise it reports that desktop automation is not
+available. The Freefall runtime directory `pixi/freefall_runtime/.venv` is git-ignored.
 
 ---
 
@@ -421,6 +497,9 @@ sequenceDiagram
 - **Microphone / webcam** — for voice and face features.
 - **WhatsApp account** — for the `PIXI` group input channel.
 - **Google account** — optional Gmail/Calendar/Contacts integration.
+- **Freefall runtime** — optional desktop-automation engine (installed separately into
+  `pixi/freefall_runtime/.venv`; see below). Without it, PIXI falls back to legacy
+  Agent S3 if available.
 
 ### 2) Get the project
 
@@ -469,6 +548,32 @@ cd pixi
 npm start
 ```
 
+### 5) Optional: Freefall desktop automation runtime
+
+Desktop control uses **[Freefall](https://github.com/walidboulanouar/freefall)** (MIT),
+created by the Freefall authors and contributors. PIXI expects it in its own
+git-ignored virtualenv so it does not share dependencies with the PIXI backend:
+
+```powershell
+cd pixi
+
+# 1. Create the Freefall runtime virtualenv
+py -3.12 -m venv freefall_runtime\.venv
+
+# 2. Install upstream Freefall (credit: https://github.com/walidboulanouar/freefall)
+freefall_runtime\.venv\Scripts\python.exe -m pip install --upgrade pip
+freefall_runtime\.venv\Scripts\python.exe -m pip install "git+https://github.com/walidboulanouar/freefall.git"
+
+# 3. Verify
+freefall_runtime\.venv\Scripts\freefall.exe --version
+```
+
+PIXI talks to Freefall through its own loopback OpenAI-compatible planner bridge, so
+Freefall's model is set to PIXI's `pixi-planner` bridge model rather than a direct
+provider key. Make sure a vision-capable model is connected in OpenCode/PIXI. When
+configured, `GET http://127.0.0.1:8765/api/control/state` reports Freefall as
+available.
+
 ---
 
 ## Configuration
@@ -516,10 +621,24 @@ OPENCODE_MODEL_COOLDOWN=1800
 ### Whole-PC control (Freefall)
 
 ```env
-FREEFALL_PROVIDER=openrouter:google/gemini-3.1-flash-lite
-FREEFALL_MAX_TURNS=10
-FREEFALL_TIMEOUT=360
+# Planner model exposed through PIXI's loopback /v1/chat/completions bridge
+FREEFALL_MODEL=pixi-planner
+
+# Maximum Freefall agent turns before the task fails
+FREEFALL_MAX_TURNS=12
+
+# Per-task timeout in seconds
+FREEFALL_TIMEOUT=240
 ```
+
+Freefall runs from `pixi/freefall_runtime/.venv` with `--decider local`,
+`FREEFALL_COORDINATE_SPACE=pixels`, `FREEFALL_MAX_EDGE=1280` (the vision model
+receives 1280 px screenshots and Freefall maps them back to physical pixels) and
+`FREEFALL_FPS=3`. Images and run logs are kept under `pixi/data/freefall` and
+`pixi/data/freefall_runs`.
+
+The legacy Agent S3 fallback still reads its own `AGENT_S_*` settings from
+`pixi/.env.example`; it is only used when Freefall is unavailable.
 
 ---
 
@@ -535,11 +654,19 @@ When PIXI opens:
    linking, messages you send in the WhatsApp group named `PIXI` are handled by PIXI
    and answered in the same group.
 5. Use the **Character Workspace** to watch characters and tasks work.
+6. Ask for a desktop task (for example "open Calculator and add 12 + 30"). PIXI opens
+   the app from the ribbon, embeds it in the app box when possible, runs Freefall inside
+   that app window, and shows the result in the task panel. Ask the manager a follow-up
+   like "what did you just calculate?" — it remembers the teammate's output.
 
 Notes:
 - Voice/face features are optional and depend on your local hardware.
 - UWP/MSIX apps cannot be reparented into another window on Windows, so PIXI opens
-  them as a normal window instead.
+  them as a normal standalone window instead. Freefall's mouse bounds still follow that
+  window and stay above the taskbar.
+- Desktop automation requires the optional Freefall runtime (see
+  [Install & run on Windows](#install--run-on-windows)); without it PIXI falls back to
+  legacy Agent S3 if available.
 
 ---
 
@@ -579,6 +706,7 @@ PIXI's supervisor restarts it automatically and reuses the saved login.
 ```powershell
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/health
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/whatsapp/status
+Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/control/state
 ```
 
 ---
@@ -628,6 +756,20 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8766
   `[bridge] WhatsApp message from ... in "PIXI": ...`.
 - Restart the PIXI server after changing `pixi/.env`.
 
+### Desktop automation says Freefall is unavailable
+- Install the optional runtime into `pixi/freefall_runtime/.venv` as shown in
+  [Install & run on Windows](#install--run-on-windows), and make sure
+  `pixi/freefall_runtime/.venv/Scripts/python.exe` exists.
+- Check `http://127.0.0.1:8765/api/control/state` for Freefall availability and confirm
+  a vision-capable planner model is connected through OpenCode/PIXI's loopback bridge.
+- If Freefall is not installed, PIXI tries legacy Agent S3 and otherwise reports that
+  desktop automation is unavailable.
+
+### Automation opens an app as a standalone window instead of the app box
+UWP/MSIX apps and some apps that refuse reparenting cannot be embedded on Windows, so
+PIXI opens them as normal windows. Freefall still clamps mouse input to that window's
+bounds intersected with the desktop work area.
+
 ### Weather shows `--°`
 The topbar weather needs internet access to fetch a coarse location and the forecast.
 Check `pixi/data/logs/electron_server.log` for `geolocation lookup failed` lines.
@@ -654,24 +796,28 @@ PIXI/
    │  ├─ whatsapp_bridge.py        ← Python supervisor for the Node bridge
    │  ├─ whatsapp_worker.py        ← legacy screen-based worker (not the WS channel)
    │  ├─ spotify.py                ← Spotify Web API control
-   │  ├─ agent_s.py / overlay.py   ← whole-PC control + screen overlay
-   │  ├─ freefall.py               ← Freefall computer-use runner
+   │  ├─ agent_s.py / overlay.py   ← legacy Agent S3 fallback + screen overlay
+   │  ├─ freefall.py               ← Freefall supervisor, ribbon app catalogue, app-box open handshake, window bounds
+   │  ├─ freefall_runner.py        ← Freefall runner inside freefall_runtime/.venv with app-window mouse clamping
    │  ├─ voice.py / face.py / mood.py
    │  ├─ media.py / google.py / grok.py
    │  └─ config.py                 ← paths, env settings, VERSION
    ├─ electron/                    ← desktop shell
    │  ├─ main.js                   ← window lifecycle, IPC, app list, embed helper, weather location
    │  ├─ preload.js                ← safe renderer bridge (window.pixiDesktop)
-   │  ├─ embed_app.ps1             ← native SetParent embedding + window region clipping
+   │  ├─ embed_app.ps1             ← native SetParent embedding, clipping, window bounds/work area
    │  └─ list_apps.ps1             ← Start-menu app enumeration + ribbon filters
    ├─ static/                      ← UI (no build step)
    │  ├─ index.html
    │  ├─ style.css                 ← layout, morph animation, app overlay
    │  ├─ app.js                    ← UI, world app embedding, weather, ribbon, tasks
    │  └─ pixi_profile.png          ← PIXI logo
-   ├─ freefall_runtime/            ← vendored Freefall runtime (git-ignored)
+   ├─ freefall_runtime/            ← upstream Freefall virtualenv (git-ignored)
    ├─ scripts/                     ← helper scripts
    ├─ data/                        ← local runtime data (git-ignored)
+   │  ├─ app_catalog.json          ← application ribbon catalogue for automation app selection
+   │  ├─ freefall/                 ← Freefall app data + screenshots
+   │  ├─ freefall_runs/            ← Freefall run logs and artifacts
    │  └─ session_context/<key>/    ← generated rules.md + context.md per brain session
    ├─ requirements.txt
    ├─ package.json                 ← Electron + WhatsApp bridge dependencies
