@@ -26,6 +26,9 @@
     results: [],
     resultsSeq: 0,
     resultsAt: 0,
+    focusedResult: -1,
+    resultMarkers: [],
+    autoFitResults: false,
     sessionId: "",
     history: [],
     map: null,
@@ -42,6 +45,10 @@
     heading: 0,
     headingAt: 0,
     headingSource: "none",
+    arrowAngle: null,
+    destTimer: 0,
+    destSeq: 0,
+    destResults: [],
     devices: [],
     hardware: "transparent",
     hardwareTouched: false,
@@ -75,6 +82,7 @@
   };
 
   const EMPTY_RESULTS = "Search, speak, or tap a category. Results are matched to the closest places from your connected device's location.";
+  const MAP_ZOOM = 17;
 
   /* ------------------------------------------------------------------ */
   /* math helpers                                                        */
@@ -139,6 +147,96 @@
     }
     log.innerHTML = html;
     if (nearBottom) log.scrollTop = log.scrollHeight;
+    renderChatPlaces();
+  }
+  function renderChatPlaces() {
+    const box = $("#ar-chat-places");
+    if (!box) return;
+    const list = (!AR.route && Array.isArray(AR.results))
+      ? AR.results.map((p, idx) => ({ p, idx }))
+        .filter((x) => x.p && x.p.location && validCoords(x.p.location.lat, x.p.location.lng))
+        .slice(0, 10)
+      : [];
+    if (!list.length) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = '<span class="ar-chat-places-label">Marked ' + list.length + '</span>' + list.map(({ p, idx }) => {
+      const dist = p.distanceText ? `<em>${esc(p.distanceText)}</em>` : "";
+      const active = idx === AR.focusedResult ? " active" : "";
+      return `<button type="button" class="ar-place-pill${active}" data-place-idx="${idx}" title="Show ${esc(p.name)} on the map"><i></i>${esc(shortText(p.name, 30))}${dist}</button>`;
+    }).join("");
+  }
+  function applyResultFocusUI() {
+    if (!AR.mapReady || !AR.map) return;
+    const idx = (!AR.route && AR.focusedResult >= 0) ? AR.focusedResult : -1;
+    AR.resultMarkers.forEach((m, i) => {
+      const el = m && typeof m.getElement === "function" ? m.getElement() : null;
+      if (el) el.classList.toggle("ar-pin-active", i === idx);
+      if (i === idx && typeof m.openTooltip === "function") {
+        try { m.openTooltip(); } catch { /* ignore */ }
+      }
+    });
+    document.querySelectorAll("#ar-results .ar-result").forEach((el) => {
+      const on = Number(el.dataset.idx) === idx;
+      el.classList.toggle("active", on);
+      if (on && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "nearest" });
+    });
+  }
+  function fitSearchResults() {
+    if (!AR.mapReady || !AR.map || AR.route || !AR.results.length || AR.focusedResult >= 0) return;
+    const pts = [];
+    if (validCoords(AR.loc.lat, AR.loc.lng)) pts.push([AR.loc.lat, AR.loc.lng]);
+    // Fit around the user and the nearest few results so the map stays at a
+    // readable neighbourhood scale; far results stay marked and clickable as
+    // pills in the chat box.
+    AR.results.slice(0, 4).forEach((p) => {
+      if (p && p.location && validCoords(p.location.lat, p.location.lng)) {
+        pts.push([Number(p.location.lat), Number(p.location.lng)]);
+      }
+    });
+    if (!pts.length) return;
+    try {
+      if (pts.length === 1) {
+        AR.map.setView(pts[0], MAP_ZOOM, { animate: false });
+      } else {
+        const bounds = window.L.latLngBounds(pts);
+        AR.map.fitBounds(bounds, { padding: [32, 32], maxZoom: MAP_ZOOM, animate: false });
+        if ((AR.map.getZoom() || MAP_ZOOM) < 14) {
+          AR.map.setView(bounds.getCenter(), 14, { animate: false });
+        }
+      }
+    } catch { /* ignore */ }
+  }
+  async function focusPlaceOnMap(place) {
+    if (!place || !place.location || !validCoords(place.location.lat, place.location.lng)) return;
+    const idx = AR.results.indexOf(place);
+    AR.focusedResult = idx;
+    AR.autoFitResults = false;
+    try {
+      if ($("#ar-map-card")?.classList.contains("has-app") && typeof window.closeWorldApp === "function") {
+        await window.closeWorldApp();
+      }
+    } catch { /* ignore */ }
+    AR.tool = "location";
+    AR.section = "location";
+    renderSectionUI();
+    AR.mapUserMoved = false;
+    showMap(true);
+    const ll = [Number(place.location.lat), Number(place.location.lng)];
+    const move = () => {
+      if (!AR.mapReady || !AR.map) return;
+      try {
+        if (AR.focusedResult === idx) {
+          AR.map.setView(ll, Math.max(AR.map.getZoom() || MAP_ZOOM, MAP_ZOOM), { animate: true });
+        }
+        applyResultFocusUI();
+      } catch { /* ignore */ }
+    };
+    setTimeout(move, 60);
+    renderChatPlaces();
   }
   function showReply(badge, text, ms) {
     AR.liveReply = { badge: badge || "PIXI", text: String(text == null ? "" : text) };
@@ -352,6 +450,26 @@
     if (v) { try { v.pause(); } catch { /* ignore */ } v.srcObject = null; v.classList.remove("on"); }
   }
 
+  function renderCameraPicker(options) {
+    const menu = $("#ar-camera-menu"), value = $("#ar-camera-value");
+    if (!menu) return;
+    const list = options || Array.from($("#ar-hardware")?.options || []).map((o) => ({
+      value: o.value, label: o.textContent, disabled: !!o.disabled,
+    }));
+    menu.innerHTML = list.map((o) => {
+      const active = o.value === AR.hardware;
+      return `<button type="button" class="ar-camera-option${active ? " active" : ""}" role="option" aria-selected="${active ? "true" : "false"}" data-value="${esc(o.value)}"${o.disabled ? " disabled" : ""}>${esc(o.label)}</button>`;
+    }).join("");
+    const selected = list.find((o) => o.value === AR.hardware) || list.find((o) => !o.disabled);
+    if (value) value.textContent = selected ? selected.label : "Select visual source";
+  }
+
+  function closeCameraPicker() {
+    const dock = $("#ar-camera-dock"), trigger = $("#ar-camera-trigger");
+    if (dock) dock.classList.remove("open");
+    if (trigger) trigger.setAttribute("aria-expanded", "false");
+  }
+
   function rebuildHardwareOptions(desired) {
     const sel = $("#ar-hardware");
     if (!sel) return;
@@ -374,6 +492,7 @@
     ).join("");
     if (exists) sel.value = want;
     else { sel.value = fallback; AR.hardware = fallback; }
+    renderCameraPicker(options);
   }
 
   async function refreshDevices(forcePick) {
@@ -440,7 +559,10 @@
     AR.applying = true;
     try {
       const sel = $("#ar-hardware");
-      if (sel && sel.value !== AR.hardware && Array.from(sel.options).some((o) => o.value === AR.hardware)) sel.value = AR.hardware;
+      if (sel && sel.value !== AR.hardware && Array.from(sel.options).some((o) => o.value === AR.hardware)) {
+        sel.value = AR.hardware;
+        renderCameraPicker();
+      }
       const mode = AR.hardware;
       const mobileFrame = $("#ar-mobile-frame");
       if (mode === "transparent") {
@@ -491,6 +613,7 @@
     AR.hardware = value;
     const sel = $("#ar-hardware");
     if (sel) sel.value = value;
+    renderCameraPicker();
     await applyHardwareSource();
   }
 
@@ -520,13 +643,13 @@
         worldCopyJump: true,
       });
       AR.map = map;
-      map.setView(center, 14);
+      map.setView(center, MAP_ZOOM);
       AR.mapTile = window.L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
         maxZoom: 19,
         attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
       });
       AR.mapTile.addTo(AR.map);
-      AR.map.on("dragstart", () => { AR.mapUserMoved = true; });
+      AR.map.on("dragstart", () => { AR.mapUserMoved = true; AR.autoFitResults = false; });
       const mapHeader = document.querySelector("#ar-map-card header span");
       AR.mapTile.on("tileerror", () => { if (mapHeader) mapHeader.textContent = "NEARBY MAP · TILES OFFLINE"; });
       AR.mapTile.on("tileload", () => { if (mapHeader) mapHeader.textContent = "NEARBY MAP"; });
@@ -556,8 +679,22 @@
     try {
       if (!AR.youMarker) AR.youMarker = window.L.marker(ll, { icon: mapIcon("you"), interactive: false, zIndexOffset: 600 }).addTo(AR.map);
       else AR.youMarker.setLatLng(ll);
+      if (!AR.route && AR.focusedResult >= 0) {
+        const focused = AR.results[AR.focusedResult];
+        if (focused && focused.location && validCoords(focused.location.lat, focused.location.lng)) {
+          if (recenter || !AR.mapUserMoved) {
+            const fl = [Number(focused.location.lat), Number(focused.location.lng)];
+            AR.map.setView(fl, Math.max(AR.map.getZoom() || MAP_ZOOM, MAP_ZOOM), { animate: false });
+          }
+          return;
+        }
+      }
+      if (!AR.route && AR.autoFitResults && AR.results.length) {
+        fitSearchResults();
+        return;
+      }
       if (recenter || (!AR.route && !AR.mapUserMoved)) {
-        const zoom = Math.max(AR.map.getZoom() || 14, 14);
+        const zoom = Math.max(AR.map.getZoom() || MAP_ZOOM, MAP_ZOOM);
         AR.map.setView(ll, zoom, { animate: false });
       }
     } catch { /* ignore */ }
@@ -567,16 +704,20 @@
     if (!AR.mapReady || !AR.map) return;
     try {
       if (AR.searchLayer) { AR.map.removeLayer(AR.searchLayer); AR.searchLayer = null; }
-      if (AR.route || !AR.results.length) return;
+      AR.resultMarkers = [];
+      if (AR.route || !AR.results.length) { renderChatPlaces(); return; }
       const group = window.L.layerGroup();
-      AR.results.slice(0, 10).forEach((p) => {
+      AR.results.slice(0, 10).forEach((p, i) => {
         if (!p.location) return;
         const marker = window.L.marker([p.location.lat, p.location.lng], { icon: mapIcon("result") });
         marker.bindTooltip(esc(p.name), { direction: "top", offset: [0, -18], opacity: 0.9 });
         marker.on("click", () => navigateToPlace(p));
+        AR.resultMarkers[i] = marker;
         group.addLayer(marker);
       });
       AR.searchLayer = group.addTo(AR.map);
+      applyResultFocusUI();
+      renderChatPlaces();
     } catch { /* ignore */ }
   }
 
@@ -600,7 +741,7 @@
       AR.destMarker.bindTooltip(esc(AR.route.name || "Destination"), { direction: "top", offset: [0, -14] });
       const bounds = window.L.latLngBounds(latlngs);
       if (validCoords(AR.loc.lat, AR.loc.lng)) bounds.extend([AR.loc.lat, AR.loc.lng]);
-      AR.map.fitBounds(bounds, { padding: [28, 28], maxZoom: 16, animate: false });
+      AR.map.fitBounds(bounds, { padding: [28, 28], maxZoom: MAP_ZOOM, animate: false });
       AR.mapUserMoved = false;
     } catch (err) { console.warn("AR route draw failed:", err); }
   }
@@ -629,6 +770,89 @@
     }
   }
   function toggleMap() { showMap(!AR.mapVisible); }
+
+  /* ------------------------------------------------------------------ */
+  /* destination entry when Navigation is open without a route           */
+  /* ------------------------------------------------------------------ */
+  function resetDestSearch(clearInput) {
+    clearTimeout(AR.destTimer);
+    AR.destSeq++;
+    AR.destResults = [];
+    const results = $("#ar-dest-results"), hint = $("#ar-dest-hint"), input = $("#ar-dest-input");
+    if (results) { results.classList.remove("show"); results.innerHTML = ""; }
+    if (hint) {
+      hint.classList.remove("hidden");
+      hint.textContent = "Type a place or address to see nearby suggestions.";
+    }
+    if (clearInput && input) input.value = "";
+  }
+
+  function renderDestResults(list, loading, message) {
+    const results = $("#ar-dest-results"), hint = $("#ar-dest-hint");
+    if (!results) return;
+    if (loading) {
+      results.classList.remove("show");
+      results.innerHTML = "";
+      if (hint) {
+        hint.classList.remove("hidden");
+        hint.textContent = "Searching nearby places…";
+      }
+      return;
+    }
+    if (!list || !list.length) {
+      results.innerHTML = `<div class="ar-empty">${esc(message || "No nearby destinations matched.")}</div>`;
+      results.classList.add("show");
+      if (hint) hint.classList.add("hidden");
+      return;
+    }
+    results.innerHTML = list.map((p, i) => {
+      const addr = p.address ? esc(shortText(p.address, 74)) : "Nearby place";
+      const dist = p.distanceText ? esc(p.distanceText) : (typeof p.distanceMeters === "number" ? esc(formatDist(p.distanceMeters)) : "");
+      const dir = (typeof p.bearing === "number") ? `${esc(compassPoint(p.bearing))} · ${Math.round(p.bearing)}°` : "";
+      return `<button type="button" class="ar-result ar-dest-result" role="option" data-idx="${i}" title="Navigate to ${esc(p.name)}">
+        <span class="ar-result-pin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11Z"/><circle cx="12" cy="10" r="2.5"/></svg></span>
+        <span class="ar-result-main"><span class="ar-result-name">${esc(p.name)}</span><span class="ar-result-addr">${addr}</span></span>
+        <span class="ar-result-right"><b class="ar-result-dist">${dist}</b><span class="ar-result-bearing">${dir}</span></span>
+        <span class="ar-result-go">GO</span>
+      </button>`;
+    }).join("");
+    results.classList.add("show");
+    if (hint) hint.classList.add("hidden");
+    results.querySelectorAll(".ar-dest-result").forEach((btn) => {
+      btn.onclick = () => {
+        const p = AR.destResults[Number(btn.dataset.idx)];
+        if (p) chooseDestination(p);
+      };
+    });
+  }
+
+  async function searchDestinations(q, seq) {
+    const query = String(q || "").trim();
+    if (query.length < 2) return;
+    const params = new URLSearchParams({ q: query });
+    if (validCoords(AR.loc.lat, AR.loc.lng)) {
+      params.set("lat", String(AR.loc.lat));
+      params.set("lng", String(AR.loc.lng));
+    }
+    try {
+      const res = await fetch(`/api/ar/places?${params.toString()}`);
+      const data = await res.json();
+      if (seq !== AR.destSeq) return;
+      const list = Array.isArray(data) ? data : [];
+      AR.destResults = list;
+      renderDestResults(list, false, `No nearby destinations matched “${query}”.`);
+    } catch (err) {
+      if (seq !== AR.destSeq) return;
+      AR.destResults = [];
+      renderDestResults([], false, "Destination search failed: " + ((err && err.message) || "network error"));
+    }
+  }
+
+  async function chooseDestination(place) {
+    if (!place) return;
+    resetDestSearch(true);
+    await navigateToPlace(place);
+  }
 
   /* ------------------------------------------------------------------ */
   /* place search (nearest match from the connected device location)     */
@@ -698,11 +922,18 @@
       if (seq !== AR.resultsSeq) return []; /* a newer search superseded this one */
       const list = Array.isArray(data) ? data : [];
       AR.results = list;
+      AR.focusedResult = -1;
+      AR.autoFitResults = !!list.length;
+      AR.mapUserMoved = false;
       AR.resultsAt = Date.now();
       if (opts.render !== false) {
         AR.resultsQuery = query;
         renderResults(list, false, `No places matched “${query}” near you.`);
+        if (!AR.mapVisible) showMap(true);
         drawSearchMarkers();
+        fitSearchResults();
+      } else {
+        renderChatPlaces();
       }
       return list;
     } catch (err) {
@@ -752,27 +983,64 @@
     return (cur && cur.location) || AR.route.dest;
   }
 
+  function relativeTurnCue(rel) {
+    const r = norm360(rel);
+    if (r < 22.5 || r >= 337.5) return "Straight ahead";
+    if (r < 67.5) return "Bear right";
+    if (r < 112.5) return "Turn right";
+    if (r < 157.5) return "Sharp right";
+    if (r < 202.5) return "Turn around";
+    if (r < 247.5) return "Sharp left";
+    if (r < 292.5) return "Turn left";
+    return "Bear left";
+  }
+
   function updateArrow() {
     const wrap = $("#ar-arrow-wrap"), arrow = $("#ar-arrow"), guide = $("#ar-guidance");
+    const cue = $("#ar-nav-cue"), cueArrows = $("#ar-nav-cue-arrows");
+    const cueDist = $("#ar-nav-cue-dist"), cueText = $("#ar-nav-cue-text");
+    const setVisible = (mapArrow, centerCue) => {
+      if (wrap) wrap.classList.toggle("on", !!mapArrow);
+      if (cue) cue.classList.toggle("on", !!centerCue);
+      if (!mapArrow && !centerCue) {
+        if (guide) guide.textContent = "";
+        if (cueDist) cueDist.textContent = "--";
+        if (cueText) cueText.textContent = "--";
+        AR.arrowAngle = null;
+      }
+    };
     if (!wrap || !arrow) return;
     const target = routeTarget();
-    if (!target) {
-      wrap.classList.remove("on");
-      if (guide) guide.textContent = "";
+    const arrived = !!(AR.route && AR.route.arrived);
+    if (!target || arrived) {
+      setVisible(false, false);
       return;
     }
     const here = validCoords(AR.loc.lat, AR.loc.lng) ? AR.loc : (AR.route && AR.route.origin) || null;
-    if (!here) return;
+    if (!here) {
+      setVisible(false, false);
+      return;
+    }
     const br = bearing(here, target);
     const rel = norm360(br - (AR.heading || 0));
     arrow.style.transform = `rotate(${rel.toFixed(1)}deg)`;
-    wrap.classList.add("on");
+    if (cueArrows) {
+      /* Accumulate the shortest rotation so 359 -> 1 turns 2 degrees, not 358. */
+      const prev = Number.isFinite(AR.arrowAngle) ? AR.arrowAngle : rel;
+      const delta = ((rel - norm360(prev) + 540) % 360) - 180;
+      AR.arrowAngle = prev + delta;
+      cueArrows.style.transform = `rotate(${AR.arrowAngle.toFixed(1)}deg)`;
+    }
+    const centerCue = !!(AR.active && AR.route && (AR.section || "map") === "navigation");
+    setVisible(true, centerCue);
+    const steps = AR.route.steps || [];
+    const cur = steps[Math.min(AR.routeStepIdx || 0, steps.length - 1)];
     if (guide) {
-      const steps = AR.route.steps || [];
-      const cur = steps[Math.min(AR.routeStepIdx || 0, steps.length - 1)];
-      if (cur && cur.instruction) guide.textContent = shortText(cur.instruction, 72) + " · " + compassPoint(br);
+      if (cur && cur.instruction) guide.textContent = shortText(cur.instruction, 72) + " \u00b7 " + compassPoint(br);
       else guide.textContent = "Continue toward " + (AR.route.name || "destination");
     }
+    if (cueDist) cueDist.textContent = formatDist(haversine(here, target));
+    if (cueText) cueText.textContent = relativeTurnCue(rel) + " \u00b7 " + compassPoint(br);
   }
 
   function formatEtaClock(ms) {
@@ -872,6 +1140,7 @@
     updateRouteProgress();
     renderRoute();
     showTool("navigation");
+    showMap(true);
     drawRouteOnMap();
   }
 
@@ -882,6 +1151,7 @@
     drawRouteOnMap();
     updateMapPosition(true);
     updateArrow();
+    renderSectionUI();
     if (!quiet) showReply("PIXI", "Navigation ended.", 3200);
   }
 
@@ -890,6 +1160,9 @@
     if (!(await ensureLocation())) {
       showReply("PIXI", "I need your device location before I can navigate.");
       return;
+    }
+    if ($("#ar-map-card")?.classList.contains("has-app") && typeof window.closeWorldApp === "function") {
+      try { await window.closeWorldApp(); } catch { /* ignore */ }
     }
     showReply("ROUTING", `Finding the best bike route to ${place.name}…`, 6000);
     const data = await fetchDirections(place);
@@ -945,7 +1218,13 @@
   }
 
   function arHistorySnapshot() {
-    return (AR.history || []).slice(-12).map((h) => ({ ...h }));
+    return (AR.history || []).slice(-12).map((h) => ({
+      role: h.role,
+      text: String(h.text || "").slice(0, 2000),
+      action: h.action,
+      query: h.query,
+      badge: h.badge,
+    }));
   }
 
   function arBrainPayload() {
@@ -957,9 +1236,9 @@
   }
 
   function pushArHistory(role, text, meta) {
-    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    const clean = String(text || "").replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
     if (!clean) return;
-    const entry = { role: role === "assistant" ? "assistant" : "user", text: clean.slice(0, 1200) };
+    const entry = { role: role === "assistant" ? "assistant" : "user", text: clean };
     if (meta && meta.action) entry.action = String(meta.action);
     if (meta && meta.query) entry.query = String(meta.query).slice(0, 200);
     if (meta && meta.badge) entry.badge = String(meta.badge).slice(0, 24);
@@ -979,7 +1258,7 @@
     if (!shown) return;
     const badge = live.badge || badgeFor(data || {});
     pushArHistory("assistant", shown, { action: data && data.action, query: data && data.query, badge });
-    if (AR.liveReply && String(AR.liveReply.text || "").trim() === shown) {
+    if (AR.liveReply && String(AR.liveReply.text || "").trim() === shown && AR.liveReply === live) {
       clearTimeout(AR.replyTimer);
       AR.replyOpen = false;
       AR.liveReply = null;
@@ -1012,7 +1291,10 @@
       return;
     }
     if (action === "recenter") {
+      AR.focusedResult = -1;
+      AR.autoFitResults = false;
       AR.mapUserMoved = false;
+      renderChatPlaces();
       showMap(true);
       updateMapPosition(true);
       showReply(badge, reply || "Recentered on your location.", 4500);
@@ -1578,43 +1860,43 @@
     return '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6l-6 6 6 6"/></svg>';
   }
 
+  function sectionMenuMeta(section) {
+    if (section === "location") {
+      return {
+        label: "Location",
+        icon: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11Z"/><circle cx="12" cy="10" r="2.4"/></svg>',
+      };
+    }
+    if (section === "navigation") {
+      return {
+        label: "Navigation",
+        icon: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3 3 10.4l7.8 2.8L13.6 21 21 3Z"/></svg>',
+      };
+    }
+    if (section === "apps") {
+      return {
+        label: "Applications",
+        icon: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+      };
+    }
+    if (section === "phone") {
+      return {
+        label: "Phone",
+        icon: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.4"/><path d="M10.5 18.5h3"/></svg>',
+      };
+    }
+    return {
+      label: "Map",
+      icon: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 6-2 6 2 6-2v14l-6 2-6-2-6 2V6Zm6-2v14m6-12v14"/></svg>',
+    };
+  }
+
   function renderModeTools() {
     const actionsEl = $("#ar-mode-actions");
     if (!actionsEl) return;
     const section = AR.section || "map";
-    const actions = [];
-    if (section === "navigation") {
-      if (AR.route) actions.push({ action: "end-route", label: "End route" });
-      actions.push({ action: "recenter", label: "Recenter map" });
-      actions.push({ action: "map", label: "Show map" });
-      actions.push({ action: "phone", label: "Connect Mobile Device", mobile: true });
-      actions.push({ action: "exit", label: "Exit AR view" });
-    } else if (section === "location") {
-      actions.push({ action: "recenter", label: "Recenter map" });
-      actions.push({ action: "map", label: "Show map" });
-      actions.push({ action: "phone", label: "Connect Mobile Device", mobile: true });
-      actions.push({ action: "exit", label: "Exit AR view" });
-    } else if (section === "apps") {
-      actions.push({ action: "apps", label: "Applications", active: true });
-      actions.push({ action: "map", label: "Show map" });
-      actions.push({ action: "phone", label: "Connect Mobile Device", mobile: true });
-      actions.push({ action: "exit", label: "Exit AR view" });
-    } else if (section === "phone") {
-      actions.push({ action: "phone", label: "Connect Mobile Device", mobile: true, active: true });
-      actions.push({ action: "map", label: "Show map" });
-      actions.push({ action: "apps", label: "Applications" });
-      actions.push({ action: "exit", label: "Exit AR view" });
-    } else {
-      actions.push({ action: "recenter", label: "Recenter map" });
-      actions.push({ action: "apps", label: "Applications" });
-      actions.push({ action: "phone", label: "Connect Mobile Device", mobile: true });
-      actions.push({ action: "exit", label: "Exit AR view" });
-    }
-    actionsEl.innerHTML = actions.map((a) => {
-      const idAttr = a.mobile ? ' id="ar-mobile-btn"' : "";
-      const dot = a.mobile ? '<i class="ar-mobile-dot" id="ar-mobile-dot"></i><span id="ar-mobile-btn-text" class="ar-sr-only">Connect Phone</span>' : "";
-      return `<button type="button" class="ar-mode-btn${a.active ? " active" : ""}" data-action="${a.action}"${idAttr} title="${esc(a.label)}" aria-label="${esc(a.label)}">${modeActionIcon(a.action)}${dot}</button>`;
-    }).join("");
+    const meta = sectionMenuMeta(section);
+    actionsEl.innerHTML = `<div class="ar-mode-current" data-section="${esc(section)}">${meta.icon}<span>${esc(meta.label)}</span></div>`;
     mobileStatusUI();
   }
 
@@ -1626,13 +1908,23 @@
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
     const region = $("#ar-map-region");
-    if (region) region.classList.toggle("show-location", section === "location");
+    if (region) {
+      region.classList.toggle("show-location", section === "location");
+      const wasDest = region.classList.contains("nav-dest");
+      const showDest = section === "navigation" && !AR.route && !AR.dockOpen;
+      region.classList.toggle("nav-dest", showDest);
+      if (!showDest && wasDest) resetDestSearch(true);
+    }
     renderModeTools();
+    updateArrow();
   }
 
   function handleModeAction(action) {
     if (action === "recenter") {
+      AR.focusedResult = -1;
+      AR.autoFitResults = false;
       AR.mapUserMoved = false;
+      renderChatPlaces();
       showMap(true);
       updateMapPosition(true);
       showReply("MAP", "Recentered on your location.", 4000);
@@ -1665,6 +1957,9 @@
     if (name === "navigation") renderRoute();
     if (name === "location") setTimeout(() => { try { $("#ar-search-input")?.focus({ preventScroll: true }); } catch { /* ignore */ } }, 40);
     renderSectionUI();
+    if (name === "navigation" && !AR.route) {
+      setTimeout(() => { try { $("#ar-dest-input")?.focus({ preventScroll: true }); } catch { /* ignore */ } }, 60);
+    }
   }
 
   function triggerTool(name) {
@@ -1817,6 +2112,7 @@
     renderHeading();
     AR.tool = "menu";
     AR.section = "map";
+    AR.focusedResult = -1;
     renderChat();
     renderSectionUI();
     if (AR.dockOpen) closeAppDock();
@@ -1860,6 +2156,7 @@
     if (AR.mobile.modalOpen) AR.mobile.modalOpen = false;
     AR.tool = "menu";
     AR.section = "map";
+    AR.focusedResult = -1;
     renderSectionUI();
   }
 
@@ -1890,6 +2187,28 @@
 
     on("#ar-hardware", "change", (e) => { selectHardware(e.target.value, true); });
 
+    on("#ar-camera-trigger", "click", (e) => {
+      e.stopPropagation();
+      const dock = $("#ar-camera-dock"), trigger = $("#ar-camera-trigger");
+      if (!dock) return;
+      const open = !dock.classList.contains("open");
+      dock.classList.toggle("open", open);
+      if (trigger) trigger.setAttribute("aria-expanded", open ? "true" : "false");
+    });
+    const cameraMenu = $("#ar-camera-menu");
+    if (cameraMenu) {
+      cameraMenu.addEventListener("click", (e) => {
+        const opt = e.target.closest("button[data-value]");
+        if (!opt || opt.disabled) return;
+        closeCameraPicker();
+        selectHardware(opt.dataset.value, true);
+      });
+    }
+    document.addEventListener("click", (e) => {
+      const dock = $("#ar-camera-dock");
+      if (dock && dock.classList.contains("open") && !dock.contains(e.target)) closeCameraPicker();
+    });
+
     on("#ar-mobile-close", "click", closeMobileModal);
     on("#ar-mobile-modal", "click", (e) => { if (e.target && e.target.id === "ar-mobile-modal") closeMobileModal(); });
     on("#ar-mobile-refresh", "click", () => { createMobileSession(); });
@@ -1911,10 +2230,43 @@
     });
 
     on("#ar-app-dock-close", "click", closeAppDock);
+    const chatPlaces = $("#ar-chat-places");
+    if (chatPlaces) {
+      chatPlaces.addEventListener("click", (e) => {
+        const btn = e.target.closest("button[data-place-idx]");
+        if (!btn) return;
+        const place = AR.results[Number(btn.dataset.placeIdx)];
+        if (place) focusPlaceOnMap(place);
+      });
+    }
     on("#ar-map-toggle", "click", toggleMap);
     on("#ar-map-close", "click", () => showMap(false));
     on("#ar-route-map-btn", "click", () => showMap(true));
     on("#ar-route-cancel-btn", "click", () => endRoute(false));
+
+    on("#ar-dest-form", "submit", (e) => {
+      e.preventDefault();
+      const inp = $("#ar-dest-input");
+      const q = inp ? inp.value.trim() : "";
+      if (q.length < 2) return;
+      clearTimeout(AR.destTimer);
+      const seq = ++AR.destSeq;
+      AR.destResults = [];
+      renderDestResults([], true);
+      searchDestinations(q, seq);
+    });
+    on("#ar-dest-input", "input", (e) => {
+      const q = String(e.target.value || "").trim();
+      clearTimeout(AR.destTimer);
+      if (q.length < 2) {
+        resetDestSearch(false);
+        return;
+      }
+      const seq = ++AR.destSeq;
+      AR.destResults = [];
+      renderDestResults([], true);
+      AR.destTimer = setTimeout(() => searchDestinations(q, seq), 320);
+    });
 
     on("#ar-search-input", "focus", () => {
       if (AR.section !== "location") {
@@ -1989,9 +2341,11 @@
     window.addEventListener("keydown", (e) => {
       if (!AR.active) return;
       if (e.key !== "Escape") return;
+      const cameraDock = $("#ar-camera-dock");
+      if (cameraDock && cameraDock.classList.contains("open")) { closeCameraPicker(); return; }
       if (AR.mobile.modalOpen) { closeMobileModal(); return; }
       if (AR.dockOpen) { closeAppDock(); return; }
-      if (AR.resultsQuery) { AR.resultsQuery = ""; AR.results = []; renderResults([], false); drawSearchMarkers(); const i = $("#ar-search-input"); if (i) i.value = ""; return; }
+      if (AR.resultsQuery) { AR.resultsQuery = ""; AR.results = []; AR.focusedResult = -1; AR.autoFitResults = false; renderResults([], false); drawSearchMarkers(); const i = $("#ar-search-input"); if (i) i.value = ""; return; }
     });
 
     if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {

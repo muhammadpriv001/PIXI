@@ -6683,6 +6683,8 @@ async function openAppInWorldPanel(app) {
         visible: rect.visible !== false,
         alpha: (typeof rect.alpha === "number") ? rect.alpha : 255,
       },
+      thumbnail: arModeActive(),
+      scale: arModeActive() ? 0.72 : 1,
     });
     if (res && res.ok) {
       WORLD_APP.app = app;
