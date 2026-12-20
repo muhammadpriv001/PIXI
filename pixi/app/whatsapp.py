@@ -437,6 +437,33 @@ async def send_message(target: str, text: str, timeout: float = 40.0) -> dict[st
     return {"ok": True, "to": res.get("target") or target, "message_id": res.get("message_id") or ""}
 
 
+async def send_media(target: str, path: str, caption: str = "", timeout: float = 90.0) -> dict[str, Any]:
+    """Send an image/file to a WhatsApp chat through the Node bridge."""
+    target = str(target or "").strip()
+    path = str(path or "").strip()
+    caption = str(caption or "").strip()
+    if not target:
+        return {"ok": False, "error": "No WhatsApp target."}
+    if not path:
+        return {"ok": False, "error": "No media path supplied."}
+    from . import whatsapp_ws_server
+
+    if not whatsapp_ws_server.is_bridge_ready():
+        return {
+            "ok": False,
+            "error": "WhatsApp is not connected right now. Link your phone from Connect Mobile Device, then try again.",
+        }
+    try:
+        res = await whatsapp_ws_server.bridge_request(
+            {"type": "send_media", "to": target, "path": path, "caption": caption}, timeout=timeout
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+    if not res.get("ok"):
+        return {"ok": False, "error": str(res.get("error") or "WhatsApp media send failed.")}
+    return {"ok": True, "to": res.get("target") or target, "message_id": res.get("message_id") or ""}
+
+
 def _format_local(ts: float) -> str:
     return datetime.fromtimestamp(ts).astimezone().strftime("%a %d %b %Y, %I:%M %p").replace(" 0", " ")
 

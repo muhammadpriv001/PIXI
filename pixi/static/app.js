@@ -3684,6 +3684,7 @@ function connectWs() {
   S.ws.onmessage = (ev) => {
     let data = {};
     try { data = JSON.parse(ev.data); } catch { return; }
+    try { window.ARView?.handleWsEvent?.(data); } catch (err) { console.warn("AR event hook failed:", err); }
     if (data.type === "character.task") {
       handleCharacterTask(data);
     } else if (data.type === "automation.app.open") {
@@ -5197,17 +5198,29 @@ function setTtsUi() {
   btn.classList.toggle("on", S.tts);
 }
 
-function setMode(classic) {
+function setMode(mode) {
+  if (typeof mode === "boolean") mode = mode ? "classic" : "new";
+  if (mode !== "new" && mode !== "classic" && mode !== "ar") mode = "new";
+  const classic = mode === "classic";
+  const arMode = mode === "ar";
   document.body.classList.toggle("classic", classic);
+  document.body.classList.toggle("ar-mode", arMode);
   $("#mode-toggle").textContent = classic ? "Character Workspace" : "New mode";
   $("#mode-toggle").title = classic ? "Back to the new bridge" : "Open the Character Workspace office";
-  $("#seg-new").classList.toggle("active", !classic);
-  $("#seg-classic").classList.toggle("active", classic);
+  const segNew = $("#seg-new"), segClassic = $("#seg-classic"), segAr = $("#seg-ar");
+  if (segNew) segNew.classList.toggle("active", mode === "new");
+  if (segClassic) segClassic.classList.toggle("active", classic);
+  if (segAr) segAr.classList.toggle("active", arMode);
   const hint = $("#stage-hint");
-  if (hint) hint.textContent = classic
-    ? "Click any character in the office to chat with them"
-    : 'Hold the orb or the mic " or double-press Space " to speak';
+  if (hint) hint.textContent = arMode
+    ? "AR view active"
+    : classic
+      ? "Click any character in the office to chat with them"
+      : 'Hold the orb or the mic " or double-press Space " to speak';
   if (classic) { renderWorkspace(); wsStartWalkTick(); }
+  try { window.ARView?.onModeChange?.(mode); } catch (err) { console.warn("AR mode sync failed:", err); }
+  mountWorldAppHostForMode();
+  if (WORLD_APP.app) scheduleWorldAppLayout();
   /* visual is iframe now */
 }
 
@@ -5366,8 +5379,10 @@ function bind() {
   window.addEventListener("resize", () => syncPersonaStripNav());
   $("#character-new").onclick = () => openPersonaEditor();
   $("#mode-toggle").onclick = () => setMode(!document.body.classList.contains("classic"));
-  $("#seg-new").onclick = () => setMode(false);
-  $("#seg-classic").onclick = () => setMode(true);
+  $("#seg-new").onclick = () => setMode("new");
+  $("#seg-classic").onclick = () => setMode("classic");
+  const segArBtn = $("#seg-ar");
+  if (segArBtn) segArBtn.onclick = () => setMode("ar");
   /* floating toggle removed: default floating layout */
   $("#awareness-toggle").onclick = toggleAwareness;
 
@@ -6414,6 +6429,37 @@ function embeddedAppsAvailable() {
     && typeof d.closeEmbeddedApp === "function");
 }
 
+function arModeActive() {
+  return document.body.classList.contains("ar-mode");
+}
+
+/* In AR mode the embedded-app host lives inside the map card itself (no
+   separate app box). Everywhere else it returns to the Your World panel.
+   The DOM node (and the native window it tracks) is reused, never recreated. */
+function mountWorldAppHostForMode() {
+  const host = $("#world-app-host");
+  if (!host) return;
+  const card = $("#ar-map-card");
+  const panel = document.querySelector(".world-panel");
+  const hostShown = !host.classList.contains("hidden");
+  if (arModeActive() && card) {
+    if (host.parentElement !== card) card.appendChild(host);
+    const cardHasApp = hostShown && (!!WORLD_APP.app || WORLD_APP.opening);
+    const wasApp = card.classList.contains("has-app");
+    card.classList.toggle("has-app", cardHasApp);
+    document.body.classList.toggle("ar-app-open", cardHasApp);
+    if (cardHasApp) {
+      card.classList.remove("hidden");
+    } else if (wasApp) {
+      try { window.ARView?.showMap?.(true); } catch { /* ignore */ }
+    }
+  } else {
+    if (panel && host.parentElement !== panel) panel.appendChild(host);
+    if (card) card.classList.remove("has-app");
+    document.body.classList.remove("ar-app-open");
+  }
+}
+
 function measureWorldAppViewport() {
   const host = $("#world-app-host");
   const viewport = $("#world-app-viewport");
@@ -6426,16 +6472,23 @@ function measureWorldAppViewport() {
     && !(appRoot && appRoot.classList.contains("hidden"))
     && !blockingOverlay
     && document.visibilityState !== "hidden";
-  if (!viewport) return { x: 0, y: 0, width: 0, height: 0, visible: false };
+  if (!viewport) return { x: 0, y: 0, width: 0, height: 0, visible: false, alpha: 255 };
   const r = viewport.getBoundingClientRect();
   if (!(r.width > 1 && r.height > 1)) visible = false;
   const scale = window.devicePixelRatio || 1;
+  let alpha = 255;
+  try {
+    const arAlpha = window.ARView?.embeddedAlpha?.();
+    if (typeof arAlpha === "number") alpha = arAlpha;
+    else if (arModeActive()) alpha = 210;
+  } catch { if (arModeActive()) alpha = 210; }
   return {
     x: Math.round(r.left * scale),
     y: Math.round(r.top * scale),
     width: Math.round(r.width * scale),
     height: Math.round(r.height * scale),
     visible,
+    alpha,
   };
 }
 
@@ -6545,6 +6598,8 @@ function clearWorldAppUi() {
   document.body.classList.remove("app-opened");
   const host = $("#world-app-host");
   if (host) host.classList.add("hidden");
+  mountWorldAppHostForMode();
+  if (WORLD_APP.app) scheduleWorldAppLayout();
   setWorldAppButtonsDisabled(false);
 }
 
@@ -6603,6 +6658,7 @@ async function openAppInWorldPanel(app) {
   setWorldAppLoading(true, "Opening " + (app.name || "application") + "...");
   setWorldAppButtonsDisabled(true);
   host.classList.remove("hidden");
+  mountWorldAppHostForMode();
   bindWorldAppWatchers();
 
   // Wait for the morph transition to settle so the embedded app is sized to
@@ -6622,13 +6678,18 @@ async function openAppInWorldPanel(app) {
         targetExe: app.targetExe || "",
         name: app.name || "",
       },
-      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+      rect: {
+        x: rect.x, y: rect.y, width: rect.width, height: rect.height,
+        visible: rect.visible !== false,
+        alpha: (typeof rect.alpha === "number") ? rect.alpha : 255,
+      },
     });
     if (res && res.ok) {
       WORLD_APP.app = app;
       WORLD_APP.opening = false;
       setWorldAppLoading(false);
       setWorldAppButtonsDisabled(false);
+      mountWorldAppHostForMode();
       attachWorldAppObserver();
       scheduleWorldAppLayout();
       // Detect an embedded window that closed or crashed on its own.
@@ -6753,6 +6814,7 @@ async function initApplicationRibbon() {
     const apps = await desktop.listInstalledApps();
     S.installedApps = Array.isArray(apps) ? apps : [];
     renderApplicationRibbon(apps);
+    try { window.ARView?.setApps?.(S.installedApps); } catch (_) {}
     try {
       await fetch("/api/apps/catalog", {
         method: "POST",

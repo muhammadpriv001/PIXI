@@ -80,6 +80,8 @@ function connectWS() {
       const msg = JSON.parse(data);
       if (msg.type === 'send_message' && msg.to && msg.text) {
         sendWhatsAppMessage(msg.to, msg.text, msg.request_id || '');
+      } else if (msg.type === 'send_media' && msg.to && msg.path) {
+        sendWhatsAppMedia(msg.to, msg.path, msg.caption || '', msg.request_id || '');
       } else if (msg.type === 'get_contacts') {
         sendContactsAndGroups(msg.request_id || '');
       } else if (msg.type === 'set_group_icon') {
@@ -140,6 +142,56 @@ async function sendWhatsAppMessage(to, text, requestId) {
     reply(true, { message_id: sent && sent.id ? sent.id._serialized : '', target });
   } catch (e) {
     console.error('[bridge] Failed to send WhatsApp message:', e.message);
+    reply(false, { error: String((e && e.message) || e) });
+  }
+}
+
+async function sendWhatsAppMedia(to, mediaPath, caption, requestId) {
+  const reply = (ok, extra) => {
+    if (!requestId) return;
+    wsSend(Object.assign({ type: 'send_result', request_id: requestId, ok, to }, extra || {}));
+  };
+  if (!client || !clientReady) {
+    reply(false, { error: 'WhatsApp is not connected yet. Link your phone from the Connect Mobile Device button.' });
+    return;
+  }
+  try {
+    const filePath = String(mediaPath || '').trim();
+    if (!filePath || !fs.existsSync(filePath)) {
+      reply(false, { error: 'Media file not found: ' + filePath });
+      return;
+    }
+    let target = String(to).trim();
+    if (!target.includes('@')) {
+      const digits = target.replace(/[^\d]/g, '');
+      const numberId = await client.getNumberId(digits);
+      if (!numberId) {
+        reply(false, { error: `The phone number +${digits} is not registered on WhatsApp.` });
+        return;
+      }
+      target = numberId._serialized;
+    }
+    const media = MessageMedia.fromFilePath(filePath);
+    const opts = {};
+    const sentKey = String(caption || '').trim();
+    if (sentKey) {
+      opts.caption = sentKey;
+      // Record BEFORE sending: the caption arrives as a fromMe message_create
+      // event and must be recognized as PIXI's own outgoing media, not as a
+      // new user input routed back through the agent.
+      sentTexts.set(sentKey, Date.now());
+    }
+    let sent;
+    try {
+      sent = await client.sendMessage(target, media, opts);
+    } catch (e) {
+      if (sentKey) sentTexts.delete(sentKey);
+      throw e;
+    }
+    console.log('[bridge] Sent media via WhatsApp to', target, '(' + path.basename(filePath) + ')');
+    reply(true, { message_id: sent && sent.id ? sent.id._serialized : '', target });
+  } catch (e) {
+    console.error('[bridge] Failed to send WhatsApp media:', e.message);
     reply(false, { error: String((e && e.message) || e) });
   }
 }

@@ -443,6 +443,26 @@ function registerIpc() {
   ipcMain.handle('pixi:launch-app', (_event, payload) => launchInstalledApp(payload));
 
   ipcMain.handle('pixi:embed-app-open', (_event, payload) => openEmbeddedApp(payload));
+
+  ipcMain.handle('pixi:qr-data-url', async (_event, text) => {
+    try {
+      const QR = require('qrcode');
+      return { ok: true, dataUrl: await QR.toDataURL(String(text || ''), { margin: 1, width: 240, errorCorrectionLevel: 'M' }) };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  });
+
+  ipcMain.handle('pixi:set-overlay-background', (_event, enabled) => {
+    try {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.setBackgroundColor(enabled ? '#00000000' : '#06070b');
+      }
+      return { ok: true, transparent: !!enabled };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  });
   ipcMain.handle('pixi:embed-app-layout', (_event, rect) => layoutEmbeddedApp(rect));
   ipcMain.handle('pixi:embed-app-maximize', () => maximizeEmbeddedApp());
   ipcMain.handle('pixi:embed-app-close', () => closeEmbeddedApp());
@@ -709,10 +729,17 @@ function sanitizeRect(rect) {
   };
 }
 
+function sanitizeAlpha(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return 255;
+  return Math.max(40, Math.min(255, Math.round(n)));
+}
+
 async function openEmbeddedApp(payload) {
   const info = (payload && typeof payload === 'object') ? payload : {};
   const appRecord = (info.app && typeof info.app === 'object') ? info.app : {};
   const rect = sanitizeRect(info.rect);
+  const alpha = sanitizeAlpha(info.alpha);
   const hwnd = nativeWindowHandle();
   if (!hwnd) return { ok: false, error: 'PIXI window is not ready.' };
   embeddedWindow = null;
@@ -727,6 +754,7 @@ async function openEmbeddedApp(payload) {
     y: rect.y,
     width: Math.max(1, rect.width),
     height: Math.max(1, rect.height),
+    alpha,
   }, 40000);
   if (res && res.ok) {
     embeddedWindow = {
@@ -779,6 +807,7 @@ async function layoutEmbeddedApp(rect) {
     width: visible ? r.width : 0,
     height: visible ? r.height : 0,
     visible,
+    alpha: sanitizeAlpha(rect && rect.alpha),
   }, 6000);
   if (res && res.embedded === false) {
     embeddedWindow = null;

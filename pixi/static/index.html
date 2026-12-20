@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
 <link rel="stylesheet" href="/static/style.css?v=20" />
+<link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
+<link rel="stylesheet" href="/static/ar.css?v=5" />
 <link rel="icon" href="/static/favicon.png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" sizes="180x180" />
 </head>
@@ -378,6 +380,10 @@
       <div class="stage-toolbar">
         <button class="seg active" id="seg-new">New</button>
         <button class="seg" id="seg-classic">Character Workspace</button>
+        <button class="seg seg-ar" id="seg-ar" title="Switch to AR / VR view">
+          <svg class="seg-ar-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5 12 4l9 5.5v5L12 20l-9-5.5v-5Z"/><path d="M3 9.5 12 15l9-5.5M12 15v5"/><circle cx="8.2" cy="10.7" r="1.35" fill="currentColor" stroke="none"/><circle cx="15.8" cy="10.7" r="1.35" fill="currentColor" stroke="none"/></svg>
+          <span>AR</span>
+        </button>
         <span class="stage-spacer"></span>
         <span class="muted small" id="stage-hint">Hold the orb or the mic " or double-press Space " to speak</span>
       </div>
@@ -956,10 +962,219 @@
   </div>
 </div>
 
+<div id="ar-view" class="ar-view hidden" aria-label="PIXI AR view">
+  <div class="ar-backdrop" id="ar-backdrop">
+    <video id="ar-camera" class="ar-camera" playsinline muted autoplay></video>
+    <img id="ar-mobile-frame" class="ar-mobile-frame" alt="" />
+  </div>
+
+  <img class="ar-hud-frame" src="/static/hud.png" alt="" aria-hidden="true" draggable="false" />
+
+  <!-- Top-left HUD panel: horizontal application-section carousel -->
+  <nav class="ar-glass ar-menu-carousel" id="ar-menu-carousel" aria-label="Application sections">
+    <button type="button" class="ar-menu-item" data-tool="location" title="Places &amp; Location" aria-label="Places and location">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11Z"/><circle cx="12" cy="10" r="2.4"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item" data-tool="navigation" title="Route Guidance" aria-label="Route guidance">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3 3 10.4l7.8 2.8L13.6 21 21 3Z"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item" data-tool="map" title="Map" aria-label="Map">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 6-2 6 2 6-2v14l-6 2-6-2-6 2V6Zm6-2v14m6-12v14"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item" data-tool="apps" title="PC Applications" aria-label="PC applications">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item" data-tool="phone" title="Connect Mobile Device" aria-label="Connect Mobile Device">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.4"/><path d="M10.5 18.5h3"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item" data-tool="exit" title="Exit AR view" aria-label="Exit AR view">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6l-6 6 6 6"/></svg>
+    </button>
+  </nav>
+
+  <!-- Top-center HUD panel: PIXI clock + weather -->
+  <div class="ar-clock-weather" title="Local time and weather from PIXI">
+    <span class="ar-clock-weather-pill">
+      <span id="ar-clock-text">--:--</span>
+      <span class="cw-divider" aria-hidden="true"></span>
+      <svg class="cw-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8.5" r="3"/><path d="M8 2.8v1.4M8 12.8v1.4M2.3 8.5h1.4M12.3 8.5h1.4M3.9 4.4l1 1M11.1 11.6l1 1M3.9 12.6l1-1M11.1 5.4l1-1"/><path d="M9.4 19.2a3.1 3.1 0 0 1 .3-6.2 4.1 4.1 0 0 1 7.8 1.2 2.7 2.7 0 0 1-.6 5h-7.5Z"/></svg>
+      <span id="ar-weather-text">--°</span>
+    </span>
+  </div>
+
+  <!-- Far top-right HUD panel: routing metrics only -->
+  <section class="ar-glass ar-route-metrics" id="ar-route-metrics" aria-label="Route metrics">
+    <div class="ar-metric"><span>Distance</span><b id="ar-route-dist">—</b></div>
+    <div class="ar-metric"><span>ETA</span><b id="ar-route-eta">—</b></div>
+    <div class="ar-metric"><span>Duration</span><b id="ar-route-duration">—</b></div>
+    <div class="ar-metric-status"><i class="ar-route-dot" id="ar-route-status-dot"></i><span id="ar-route-status">Idle</span></div>
+  </section>
+
+  <!-- Inner top-right HUD panel: active controls -->
+  <section class="ar-glass ar-mode-tools" id="ar-mode-tools" aria-label="Active controls">
+    <label class="ar-hardware-wrap" title="Choose the camera / visual source for AR">
+      <span class="ar-sr-only">Visual hardware source</span>
+      <span class="ar-select-shell">
+        <select id="ar-hardware" aria-label="Visual Hardware">
+          <option value="transparent">Completely transparent (smart glasses)</option>
+        </select>
+        <svg class="ar-select-arrow" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>
+      </span>
+    </label>
+    <div class="ar-mode-actions" id="ar-mode-actions"></div>
+  </section>
+
+  <!-- Left body HUD panel: PIXI assistant conversation -->
+  <section class="ar-chat" id="ar-chat" aria-label="PIXI assistant">
+    <div class="ar-chat-log" id="ar-chat-log" role="log" aria-live="polite"></div>
+    <form class="ar-chat-form" id="ar-command-form" autocomplete="off">
+      <button type="button" class="ar-mic" id="ar-mic" title="Hold to talk to PIXI" aria-label="Hold to talk to PIXI">
+        <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3M8.5 21h7"/></svg>
+      </button>
+      <div class="ar-chat-input-wrap">
+        <input id="ar-command-input" type="text" placeholder="Ask PIXI anything..." aria-label="AR command" />
+        <button type="submit" class="ar-command-send">Send</button>
+      </div>
+    </form>
+    <span class="ar-voice-status" id="ar-voice-status">Hold mic to talk · same OpenCode brain as PIXI</span>
+  </section>
+
+  <!-- Bottom-left HUD pocket: circular compass -->
+  <aside class="ar-compass" id="ar-compass" aria-label="Compass">
+    <svg class="ar-compass-svg" viewBox="0 0 200 200" aria-hidden="true">
+      <circle class="ar-compass-ring" cx="100" cy="100" r="96"></circle>
+      <circle class="ar-compass-ring inner" cx="100" cy="100" r="58"></circle>
+      <g id="ar-compass-needle" class="ar-compass-needle">
+        <path class="south" d="M100 166 L108 132 L100 138 L92 132 Z"></path>
+        <path class="north" d="M100 34 L112 100 L100 88 L88 100 Z"></path>
+      </g>
+      <g id="ar-compass-dial">
+        <text class="ar-compass-dir n" data-deg="0" x="100" y="17">N</text>
+        <text class="ar-compass-dir minor" data-deg="45" x="159" y="42">NE</text>
+        <text class="ar-compass-dir" data-deg="90" x="183" y="101">E</text>
+        <text class="ar-compass-dir minor" data-deg="135" x="159" y="160">SE</text>
+        <text class="ar-compass-dir" data-deg="180" x="100" y="184">S</text>
+        <text class="ar-compass-dir minor" data-deg="225" x="41" y="160">SW</text>
+        <text class="ar-compass-dir" data-deg="270" x="17" y="101">W</text>
+        <text class="ar-compass-dir minor" data-deg="315" x="41" y="42">NW</text>
+      </g>
+      <circle class="ar-compass-hub" cx="100" cy="100" r="48"></circle>
+    </svg>
+    <div class="ar-compass-readout">
+      <b id="ar-compass-heading">0°</b>
+      <span id="ar-compass-point">N</span>
+    </div>
+  </aside>
+
+  <!-- Bottom-right HUD region: map + application interface -->
+  <section class="ar-map-region" id="ar-map-region" aria-label="Map and applications">
+    <section class="ar-map-card hidden" id="ar-map-card">
+      <div id="ar-map"></div>
+
+      <div class="ar-map-ui">
+        <form class="ar-search" id="ar-search-form" autocomplete="off">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>
+          <input id="ar-search-input" type="search" placeholder="Search places near you..." aria-label="Search places near your location" />
+          <button type="submit" aria-label="Search" title="Search nearest matches">
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+          </button>
+        </form>
+        <div class="ar-chips" id="ar-chips">
+          <button type="button" data-q="coffee">Coffee</button>
+          <button type="button" data-q="restaurants">Food</button>
+          <button type="button" data-q="fuel">Fuel</button>
+          <button type="button" data-q="pharmacy">Pharmacy</button>
+          <button type="button" data-q="supermarket">Groceries</button>
+          <button type="button" data-q="parks">Parks</button>
+          <button type="button" data-q="ATMs">ATMs</button>
+          <button type="button" data-q="hotels">Hotels</button>
+        </div>
+        <div class="ar-results" id="ar-results">
+          <div class="ar-empty">Search, speak, or tap a category. Results are matched to the closest places from your connected device's location.</div>
+        </div>
+      </div>
+
+      <div class="ar-route-overlay">
+        <div class="ar-route-detail hidden" id="ar-route-card">
+          <div class="ar-route-head">
+            <div>
+              <b id="ar-route-name">Destination</b>
+              <span id="ar-route-meta">--</span>
+            </div>
+          </div>
+          <div class="ar-route-step" id="ar-route-step">Head out...</div>
+          <div class="ar-route-next" id="ar-route-next"></div>
+          <div class="ar-route-actions">
+            <button type="button" class="ar-btn ar-btn-primary ar-btn-small" id="ar-route-map-btn">Show map</button>
+            <button type="button" class="ar-btn ar-btn-small" id="ar-route-cancel-btn">End route</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="ar-arrow-wrap" id="ar-arrow-wrap">
+        <div class="ar-arrow-ring"></div>
+        <svg class="ar-arrow" id="ar-arrow" viewBox="0 0 120 120" aria-hidden="true">
+          <defs>
+            <linearGradient id="arArrowGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color="#a5f3fc"/><stop offset="55%" stop-color="#22d3ee"/><stop offset="100%" stop-color="#0ea5e9"/>
+            </linearGradient>
+          </defs>
+          <path d="M60 12 102 98 60 82 18 98Z" fill="url(#arArrowGrad)" stroke="#d9fbff" stroke-width="3" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div class="ar-guidance" id="ar-guidance"></div>
+    </section>
+
+    <section class="ar-app-dock hidden" id="ar-app-dock" aria-label="Applications">
+      <div class="ar-app-dock-head">
+        <button type="button" id="ar-app-dock-close" aria-label="Close applications" title="Close applications">×</button>
+      </div>
+      <div class="ar-app-dock-list" id="ar-app-dock-list"><div class="ar-empty">Loading installed applications...</div></div>
+    </section>
+  </section>
+</div>
+
+<!-- ========================= AR MOBILE PAIRING ========================= -->
+<div class="modal hidden" id="ar-mobile-modal" role="dialog" aria-modal="true" aria-labelledby="ar-mobile-title">
+  <div class="modal-card ar-mobile-card">
+    <header class="ar-mobile-head">
+      <div>
+        <span class="ar-card-kicker"><i></i> PHONE HARDWARE LINK</span>
+        <h3 id="ar-mobile-title">Connect Mobile Device</h3>
+      </div>
+      <button type="button" class="icon-btn" id="ar-mobile-close" aria-label="Close">×</button>
+    </header>
+    <div class="ar-mobile-grid">
+      <div class="ar-mobile-qr-wrap">
+        <img id="ar-mobile-qr" alt="QR code to open the PIXI phone link" />
+        <div class="ar-mobile-code" id="ar-mobile-code">------</div>
+        <div class="ar-mobile-url" id="ar-mobile-url">Creating secure pairing session...</div>
+        <button type="button" class="ar-btn ar-btn-small" id="ar-mobile-copy">Copy link</button>
+      </div>
+      <div class="ar-mobile-steps">
+        <ol>
+          <li>Make sure your phone is on the <b>same Wi-Fi</b> as this PC.</li>
+          <li>Scan the QR code with your phone camera, or open the link above.</li>
+          <li>Tap <b>Start AR Link</b> and allow camera, location and motion access.</li>
+          <li>Your phone streams GPS, compass heading and live camera frames into this AR view.</li>
+        </ol>
+        <div class="ar-mobile-status"><i class="ar-pip" id="ar-mobile-modal-pip"></i><span id="ar-mobile-modal-status">Waiting for your phone to connect...</span></div>
+        <div class="ar-mobile-hint">The link runs only on your local network. If your phone blocks sensors on HTTP, the phone page offers approximate location and a manual aim dial.</div>
+        <div class="ar-mobile-actions">
+          <button type="button" class="ar-btn ar-btn-small" id="ar-mobile-refresh">New QR</button>
+          <button type="button" class="ar-btn ar-btn-small ar-btn-danger" id="ar-mobile-disconnect">Disconnect</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
 <div class="approval-stack" id="approvals"></div>
 <div class="toast-stack" id="toasts"></div>
+<script src="/static/vendor/leaflet/leaflet.js"></script>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.30"></script>
+<script src="/static/app.js?v=7.32"></script>
+<script src="/static/ar.js?v=5"></script>
 </body>
 </html>
 

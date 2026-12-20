@@ -28,7 +28,9 @@ contextBridge.exposeInMainWorld(
     layoutEmbeddedApp: (rect) => ipcRenderer.invoke('pixi:embed-app-layout', rect && typeof rect === 'object' ? rect : {}),
     maximizeEmbeddedApp: () => ipcRenderer.invoke('pixi:embed-app-maximize'),
     closeEmbeddedApp: () => ipcRenderer.invoke('pixi:embed-app-close'),
-getLocation: () => ipcRenderer.invoke('pixi:get-location'),
+    qrDataUrl: (text) => ipcRenderer.invoke('pixi:qr-data-url', String(text || '')),
+    setOverlayBackground: (enabled) => ipcRenderer.invoke('pixi:set-overlay-background', !!enabled),
+    getLocation: () => ipcRenderer.invoke('pixi:get-location'),
     launchApp: (app) => ipcRenderer.invoke(
       'pixi:launch-app',
       app && typeof app === 'object'

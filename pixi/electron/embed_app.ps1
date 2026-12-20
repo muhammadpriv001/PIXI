@@ -43,6 +43,23 @@ public static class PixiEmbed {
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref RECT rect, uint winIni);
 
+  [DllImport("user32.dll")] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+
+  public static void ApplyAlpha(IntPtr child, int alpha) {
+    if (!IsWindow(child)) return;
+    try {
+      int a = Math.Max(40, Math.Min(255, alpha));
+      long ex = GetWindowLongPtr(child, -20).ToInt64();
+      if (a < 255) {
+        SetWindowLongPtr(child, -20, new IntPtr(ex | 0x80000L));
+        SetLayeredWindowAttributes(child, 0, (byte)a, 0x2);
+      } else {
+        SetLayeredWindowAttributes(child, 0, 255, 0x2);
+        SetWindowLongPtr(child, -20, new IntPtr(ex & ~0x80000L));
+      }
+    } catch {}
+  }
+
   public static int[] WorkArea() {
     RECT r = new RECT();
     try {
@@ -134,7 +151,7 @@ public static class PixiEmbed {
     return list;
   }
 
-  public static int Embed(IntPtr child, IntPtr parent, int x, int y, int w, int h, out long origStyle, out long origEx) {
+  public static int Embed(IntPtr child, IntPtr parent, int x, int y, int w, int h, out long origStyle, out long origEx, int alpha = 255) {
     origStyle = GetWindowLongPtr(child, -16).ToInt64();
     origEx = GetWindowLongPtr(child, -20).ToInt64();
     if (IsIconic(child)) ShowWindow(child, 9);
@@ -147,10 +164,11 @@ public static class PixiEmbed {
     SetWindowLongPtr(child, -20, new IntPtr(ex));
     SetWindowPos(child, IntPtr.Zero, x, y, w, h, 0x0010 | 0x0020 | 0x0040);
     ClipTo(child, w, h);
+    ApplyAlpha(child, alpha);
     ShowWindow(child, 5);
     return 0;
   }
-  public static bool Layout(IntPtr child, int x, int y, int w, int h, bool visible) {
+  public static bool Layout(IntPtr child, int x, int y, int w, int h, bool visible, int alpha = 255) {
     if (!IsWindow(child)) return false;
     if (!visible || w <= 0 || h <= 0) {
       ShowWindow(child, 0);
@@ -158,6 +176,7 @@ public static class PixiEmbed {
     }
     ShowWindow(child, 8);
     bool ok = SetWindowPos(child, IntPtr.Zero, x, y, w, h, 0x0010 | 0x0040);
+    ApplyAlpha(child, alpha);
     // Clip after resizing: Office/Chromium apps can reset their own window
     // region while handling WM_SIZE, so force ours again (and once more after
     // a short settle) to guarantee the app stays inside its box.
@@ -422,7 +441,9 @@ function Open-App($req) {
 
   $origStyle = [int64]0
   $origEx = [int64]0
-  $err = [PixiEmbed]::Embed($hwnd, $parent, $x, $y, $w, $h, [ref]$origStyle, [ref]$origEx)
+  $alpha = 255
+  if ($req.alpha -ne $null) { try { $alpha = [int]$req.alpha } catch { $alpha = 255 } }
+  $err = [PixiEmbed]::Embed($hwnd, $parent, $x, $y, $w, $h, [ref]$origStyle, [ref]$origEx, $alpha)
   $nextPid = [int][PixiEmbed]::PidOf($hwnd)
   if ($err -ne 0) {
     try { [void][PixiEmbed]::ShowWindow($hwnd, 9); [void][PixiEmbed]::SetForegroundWindow($hwnd) } catch {}
@@ -466,7 +487,9 @@ function Invoke-PixiEmbedCommand($req) {
         $script:embedded = $null
         return @{ ok = $true; embedded = $false }
       }
-      $null = [PixiEmbed]::Layout($eh, $x, $y, $w, $h, $visible)
+      $alpha = 255
+      if ($req.alpha -ne $null) { try { $alpha = [int]$req.alpha } catch { $alpha = 255 } }
+      $null = [PixiEmbed]::Layout($eh, $x, $y, $w, $h, $visible, $alpha)
       return @{ ok = $true; embedded = $true }
     }
     'maximize' {
