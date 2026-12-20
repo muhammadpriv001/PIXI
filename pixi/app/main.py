@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -330,6 +330,11 @@ async def _shutdown() -> None:
     except Exception:
         pass
     try:
+        if freefall.is_active():
+            await freefall.stop()
+    except Exception:
+        pass
+    try:
         await whatsapp.stop_scheduler()
     except Exception:
         pass
@@ -358,7 +363,41 @@ class ControlIn(BaseModel):
 @app.get("/api/control/state")
 def control_state() -> dict[str, Any]:
     """State polled by the desktop overlay and the UI (no auth: localhost only)."""
-    return {"ok": True, **agent_s.get_state(), "available": agent_s.available()}
+    return {"ok": True, **agent_s.get_state(), "available": agent_s.available(),
+            "freefall": freefall.get_state(), "freefall_available": freefall.available()}
+
+
+@app.post("/api/apps/catalog")
+async def apps_catalog(request: Request) -> dict[str, Any]:
+    """Electron posts the applicationRibbon catalogue so automation can open
+    the exact same app ids the ribbon uses."""
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Loopback only.")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    apps = body.get("apps") if isinstance(body, dict) else body
+    count = freefall.store_catalog(apps)
+    return {"ok": count > 0, "count": count}
+
+
+@app.post("/api/automation/app-ready")
+async def automation_app_ready(request: Request) -> dict[str, Any]:
+    """The UI reports that the automation app opened/embedded (or fell back to
+    its standalone window) with the physical-pixel bounds Freefall must respect."""
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Loopback only.")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Invalid payload.")
+    accepted = freefall.resolve_app_ready(body)
+    return {"ok": True, "accepted": accepted}
 
 
 @app.post("/api/control/start")
@@ -380,7 +419,9 @@ async def control_start(body: ControlIn, token: str = Header("", alias="X-Pixi-T
 async def control_stop(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
     await agent_s.stop()
-    return {"ok": True, **agent_s.get_state()}
+    if freefall.is_active():
+        await freefall.stop()
+    return {"ok": True, **agent_s.get_state(), "freefall": freefall.get_state()}
 
 
 # Loopback OpenAI-compatible endpoint used by the local Agent S3 runtime for

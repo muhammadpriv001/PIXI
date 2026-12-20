@@ -3639,6 +3639,41 @@ function handleCharacterTask(data) {
   }
 }
 
+async function handleAutomationAppOpen(data) {
+  const requestId = String((data && data.request_id) || "");
+  const rawApp = (data && data.app && typeof data.app === "object") ? data.app : {};
+  const local = (S.installedApps || []).find((a) => a && (a.id === rawApp.id || (a.appId && a.appId === rawApp.appId)));
+  const app = { ...rawApp, ...(local || {}) };
+  const report = {
+    request_id: requestId, ok: false, embedded: false, fallback: false,
+    bounds: null, hwnd: 0, pid: 0, app, error: "",
+  };
+  try {
+    const res = await openAppInWorldPanel(app);
+    if (res && res.ok) {
+      report.ok = true;
+      report.embedded = !!res.embedded;
+      report.fallback = !!res.fallback;
+      report.bounds = res.bounds || null;
+      report.hwnd = Number(res.hwnd || 0);
+      report.pid = Number(res.pid || 0);
+    } else {
+      report.error = (res && res.error) || "Could not open application.";
+    }
+  } catch (err) {
+    report.error = (err && err.message) ? err.message : String(err);
+  }
+  try {
+    await fetch("/api/automation/app-ready", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Pixi-Token": S.token || "" },
+      body: JSON.stringify(report),
+    });
+  } catch (err) {
+    console.warn("automation app-ready report failed:", err);
+  }
+}
+
 function connectWs() {
   if (S.ws && S.ws.readyState <= 1) return;
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -3651,6 +3686,8 @@ function connectWs() {
     try { data = JSON.parse(ev.data); } catch { return; }
     if (data.type === "character.task") {
       handleCharacterTask(data);
+    } else if (data.type === "automation.app.open") {
+      handleAutomationAppOpen(data);
     } else if (data.type === "monitor.alert") {
       const name = data.persona_name || "System Monitor";
       const full = String(data.text || "Critical issue detected.");
@@ -6543,12 +6580,14 @@ async function openAppInWorldPanel(app) {
       if (res && res.ok === false) {
         if (typeof toast === "function") toast(res.error || "Could not open app", "bad");
         else console.warn("launch failed:", res.error);
+        return { ok: false, fallback: false, error: res.error || "Could not open app" };
       }
+      return { ok: true, fallback: true, embedded: false, bounds: null, hwnd: 0, pid: 0 };
     } catch (err) {
       if (typeof toast === "function") toast("Could not open app: " + err.message, "bad");
       else console.warn("launch failed:", err);
+      return { ok: false, fallback: false, error: err && err.message ? err.message : String(err) };
     }
-    return;
   }
 
   if (WORLD_APP.opening) return;
@@ -6596,7 +6635,11 @@ async function openAppInWorldPanel(app) {
       if (!WORLD_APP.watchTimer) {
         WORLD_APP.watchTimer = setInterval(scheduleWorldAppLayout, 900);
       }
-      return;
+      return {
+        ok: true, embedded: true, fallback: false,
+        bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        hwnd: Number(res.hwnd || 0), pid: Number(res.pid || 0),
+      };
     }
     const fellBack = !!(res && res.fallback);
     clearWorldAppUi();
@@ -6605,9 +6648,17 @@ async function openAppInWorldPanel(app) {
     } else {
       toast((res && res.error) || ("Could not open " + (app.name || "application")), "bad");
     }
+    if (fellBack && res && res.bounds) {
+      return {
+        ok: true, embedded: false, fallback: true, bounds: res.bounds,
+        hwnd: Number(res.hwnd || 0), pid: Number(res.pid || 0),
+      };
+    }
+    return { ok: false, fallback: fellBack, embedded: false, error: (res && res.error) || "", bounds: (res && res.bounds) || null };
   } catch (err) {
     clearWorldAppUi();
     toast("Could not open " + (app.name || "application") + ": " + (err && err.message ? err.message : err), "bad");
+    return { ok: false, fallback: false, embedded: false, error: err && err.message ? err.message : String(err) };
   }
 }
 
@@ -6700,7 +6751,20 @@ async function initApplicationRibbon() {
   }
   try {
     const apps = await desktop.listInstalledApps();
+    S.installedApps = Array.isArray(apps) ? apps : [];
     renderApplicationRibbon(apps);
+    try {
+      await fetch("/api/apps/catalog", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          apps: (Array.isArray(apps) ? apps : []).map((a) => ({
+            id: a.id, name: a.name, appId: a.appId, kind: a.kind,
+            launch: a.launch, exe: a.exe, targetExe: a.targetExe || "",
+          })),
+        }),
+      });
+    } catch (_) { /* backend can still read the ribbon list directly */ }
   } catch (err) {
     console.warn("application ribbon failed to load apps:", err);
     renderApplicationRibbon([]);

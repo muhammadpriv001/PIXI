@@ -373,7 +373,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pc_control",
-            "description": "Control the whole Windows PC through Agent S3 desktop control: see the real screen, move/click the mouse, type, press keys, open apps and operate windows. Shows PIXI's breathing teal control border and cursor highlight while active. Do NOT use this to send WhatsApp messages — use whatsapp_send / whatsapp_schedule instead.",
+            "description": "Open an installed application from the app ribbon and interact with it using Freefall desktop automation: Freefall sees the screen, clicks/types/scrolls, and works inside the opened application window. The app is opened from its applicationRibbon entry and embedded in the PIXI app box when possible; mouse actions are restricted to that app window above the taskbar. Do NOT use this to send WhatsApp messages - use whatsapp_send / whatsapp_schedule instead.",
             "parameters": {
                 "type": "object",
                 "properties": {"task": {"type": "string", "description": "Complete natural-language instruction for what to do on the PC."}},
@@ -580,6 +580,18 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
     if name == "system_info":
         return await asyncio.to_thread(_system_info)
     if name == "pc_control":
+        from . import freefall
+
+        if freefall.available():
+            res = await freefall.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}")
+            return {
+                "ok": bool(res.get("ok")),
+                "result": res.get("result", ""),
+                "error": res.get("error", ""),
+                "steps": res.get("steps", []),
+                "provider": res.get("model", "freefall"),
+                "engine": "freefall",
+            }
         from . import agent_s
 
         res = await agent_s.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}")
@@ -589,6 +601,7 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
             "error": res.get("error", ""),
             "steps": res.get("steps", []),
             "provider": res.get("provider", ""),
+            "engine": "agent_s3",
         }
     if name == "run_opencode":
         return await _run_opencode(args)

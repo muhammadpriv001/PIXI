@@ -41,6 +41,33 @@ public static class PixiEmbed {
   [DllImport("user32.dll")] static extern IntPtr SetProcessDpiAwarenessContext(IntPtr ctx);
   [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int awareness);
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+  [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref RECT rect, uint winIni);
+
+  public static int[] WorkArea() {
+    RECT r = new RECT();
+    try {
+      if (SystemParametersInfo(0x0030, 0, ref r, 0)) {
+        return new int[] { r.Left, r.Top, r.Right, r.Bottom };
+      }
+    } catch {}
+    return new int[] { 0, 0, 4096, 4096 };
+  }
+
+  // Visible intersection of a window with the desktop work area (above the
+  // taskbar). Used to keep automation input inside the opened app window.
+  public static int[] SafeBounds(IntPtr h) {
+    int[] r = RectOf(h);
+    int[] w = WorkArea();
+    int l = Math.Max(r[0], w[0]);
+    int t = Math.Max(r[1], w[1]);
+    int rr = Math.Min(r[2], w[2]);
+    int b = Math.Min(r[3], w[3]);
+    if (rr <= l || b <= t) {
+      l = Math.Max(r[0], w[0]); t = Math.Max(r[1], w[1]);
+      rr = Math.Max(l + 1, r[2]); b = Math.Max(t + 1, r[3]);
+    }
+    return new int[] { l, t, rr, b };
+  }
 
   public static void EnableDpiAwareness() {
     // Work in real physical pixels so reparented windows line up with the
@@ -378,7 +405,7 @@ function Open-App($req) {
 
   $hwnd = Find-AppWindow -Before $before -Launch $launch -MatchExe $matchExe -LaunchedPid $launchedPid -Name $name -TimeoutSec 22
   if ($hwnd -eq [IntPtr]::Zero) {
-    return @{ ok = $false; error = 'Could not find the application window.'; standalone = $true }
+    return @{ ok = $false; error = 'Could not find the application window.'; standalone = $true; hwnd = 0; pid = 0 }
   }
 
   # UWP / MSIX (Windows Store) applications host their UI in a shared frame
@@ -390,15 +417,16 @@ function Open-App($req) {
   $prePath = ([string]$preInfo.path).ToLowerInvariant()
   if ($preCls -eq 'ApplicationFrameWindow' -or $prePath.Contains('\windowsapps\')) {
     try { [void][PixiEmbed]::ShowWindow($hwnd, 9); [void][PixiEmbed]::SetForegroundWindow($hwnd) } catch {}
-    return @{ ok = $false; error = 'This application does not support embedding; it opened in its own window.'; standalone = $true }
+    return @{ ok = $false; error = 'This application does not support embedding; it opened in its own window.'; standalone = $true; hwnd = $hwnd.ToInt64(); pid = $preWinPid }
   }
 
   $origStyle = [int64]0
   $origEx = [int64]0
   $err = [PixiEmbed]::Embed($hwnd, $parent, $x, $y, $w, $h, [ref]$origStyle, [ref]$origEx)
+  $nextPid = [int][PixiEmbed]::PidOf($hwnd)
   if ($err -ne 0) {
-    try { [void][PixiEmbed]::SetForegroundWindow($hwnd) } catch {}
-    return @{ ok = $false; error = ("Could not embed application window (error $err)."); standalone = $true }
+    try { [void][PixiEmbed]::ShowWindow($hwnd, 9); [void][PixiEmbed]::SetForegroundWindow($hwnd) } catch {}
+    return @{ ok = $false; error = ("Could not embed application window (error $err)."); standalone = $true; hwnd = $hwnd.ToInt64(); pid = $nextPid }
   }
 
   $winPid = [int][PixiEmbed]::PidOf($hwnd)
@@ -452,6 +480,16 @@ function Invoke-PixiEmbedCommand($req) {
       return @{ ok = $true }
     }
     'close' { return Close-Embedded }
+    'bounds' {
+      $h = [IntPtr]::Zero
+      if ($req.hwnd) { try { $h = [IntPtr][long]$req.hwnd } catch { $h = [IntPtr]::Zero } }
+      if ($h -eq [IntPtr]::Zero -and $script:embedded) { $h = [IntPtr][long]$script:embedded.hwnd }
+      if ($h -eq [IntPtr]::Zero -or -not [PixiEmbed]::IsWindow($h)) { return @{ ok = $false; error = 'Application window is not available.' } }
+      $b = [PixiEmbed]::SafeBounds($h)
+      $w = [Math]::Max(1, $b[2] - $b[0]); $hgt = [Math]::Max(1, $b[3] - $b[1])
+      $wp = [int][PixiEmbed]::PidOf($h)
+      return @{ ok = $true; x = $b[0]; y = $b[1]; width = $w; height = $hgt; hwnd = $h.ToInt64(); pid = $wp }
+    }
     default { return @{ ok = $false; error = ('Unknown command: ' + [string]$req.cmd) } }
   }
 }
