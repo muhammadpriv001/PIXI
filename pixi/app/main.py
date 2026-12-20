@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -319,6 +319,11 @@ async def _startup() -> None:
     # Scheduled WhatsApp messages are sent by this loop when they come due.
     try:
         whatsapp.start_scheduler()
+    except Exception:
+        pass
+    # AR phone hardware relay (LAN side server on port 8767).
+    try:
+        ar.start_mobile_relay()
     except Exception:
         pass
 
@@ -2921,6 +2926,7 @@ def character_profile(char_id: str):
 # --------------------------------------------------------------------------- #
 # static UI
 # --------------------------------------------------------------------------- #
+app.include_router(ar.router)
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
 

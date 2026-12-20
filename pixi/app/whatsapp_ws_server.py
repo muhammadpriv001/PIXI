@@ -111,6 +111,8 @@ async def _handle_ui(websocket) -> None:
                 await _forward_to_bridge({"type": "get_qr"})
             elif kind == "send_message":
                 await _forward_to_bridge(data)
+            elif kind == "send_media":
+                await _forward_to_bridge(data)
             elif kind == "set_group_icon":
                 await _forward_to_bridge(data)
     except ConnectionClosed:
