@@ -13,7 +13,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import agent_s, config, db, events, google, grok, memory, spotify, tools, whatsapp
+from . import agent_s, config, db, events, freefall, google, grok, memory, spotify, tools, whatsapp
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -950,6 +950,50 @@ def is_manager(persona_ref: str | dict[str, Any] | None) -> bool:
     return bool(pid) and pid == manager_persona_id()
 
 
+async def _record_team_result(rec: dict[str, Any]) -> None:
+    """Share a teammate's finished task output with the manager's context."""
+    try:
+        pid = str(rec.get("target_id") or "").strip()
+        mgr = manager_persona_id()
+        if not pid or pid == mgr or rec.get("_team_recorded"):
+            return
+        rec["_team_recorded"] = True
+        reply = str(rec.get("reply") or "").strip()
+        if not reply:
+            return
+        ok = str(rec.get("status") or "") == "done"
+        name = str(rec.get("target_name") or pid)
+        task = str(rec.get("task") or "").strip()
+        asked = str(rec.get("origin_name") or rec.get("requested_by") or "the user")
+        text = (
+            f"Teammate task output — {name} {'completed' if ok else 'failed'} a task "
+            f"from {asked}: {task[:240]}\nOutput from {name}: {reply[:1800]}"
+        )
+        await _add("team", text, mgr)
+    except Exception:
+        log.debug("failed to add teammate output to manager context", exc_info=True)
+
+
+def _manager_team_context(limit: int = 5) -> str:
+    """Recent task outputs from other characters, shared with the manager."""
+    try:
+        mgr = manager_persona_id()
+        rows = [t for t in memory.history(mgr, limit=60) if str(t.get("role")) == "team"]
+        rows = rows[-max(1, int(limit)):]
+        if not rows:
+            return ""
+        lines = []
+        for t in rows:
+            body = " ".join(str(t.get("text") or "").split())
+            if body:
+                lines.append(f"- {body[:900]}")
+        if not lines:
+            return ""
+        return "Recent teammate task outputs (you already received these; use them as context for follow-ups):\n" + "\n".join(lines) + "\n\n"
+    except Exception:
+        return ""
+
+
 def _task_step(rec: dict[str, Any], text: str, status: str | None = None) -> None:
     text = (text or "").strip()
     if not text:
@@ -965,6 +1009,8 @@ def _task_step(rec: dict[str, Any], text: str, status: str | None = None) -> Non
 
 
 async def _emit_task(rec: dict[str, Any], event: str) -> None:
+    if event == "done":
+        await _record_team_result(rec)
     try:
         await events.broadcast({"type": "character.task", "event": event, "task": _task_snapshot(rec)})
     except Exception:
@@ -1510,8 +1556,73 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     return {"ok": False, "html": "", "session_id": server_sid or "visual", "error": (err or "No HTML returned")[:800]}
 
 
+async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
+    """Run a desktop-interaction task through Freefall inside the target app window."""
+    provider = "Freefall (PIXI vision planner, app-window click bounds)"
+    rec["engine"] = "freefall"
+    rec["model"] = provider
+    _task_step(rec, f"{name} is opening the target application from the ribbon for Freefall...", "running")
+
+    async def on_update(ev: dict[str, Any]) -> None:
+        kind = str(ev.get("kind") or "")
+        text = str(ev.get("text") or "").strip()
+        if not text:
+            return
+        if kind == "step":
+            _task_step(rec, f"{name}: {text[:280]}", "running")
+            await _emit_task(rec, "progress")
+        elif kind == "say":
+            rec["message"] = f"{name}: {text[:240]}"
+            rec["updated_at"] = _task_now()
+            _save_task(rec)
+            await _emit_task(rec, "progress")
+
+    res = await freefall.run_task(
+        task, task_id=str(rec.get("id") or ""), on_update=on_update,
+    )
+    ok = bool(res.get("ok"))
+    result = str(res.get("result") or "").strip()
+    error = str(res.get("error") or "").strip()
+    steps = [str(s) for s in (res.get("steps") or []) if str(s).strip()]
+    app_name = str((res.get("app") or {}).get("name") or "").strip()
+    if ok:
+        summary = result
+        if summary.lower().startswith("result:"):
+            summary = summary[7:].strip()
+        reply = str(res.get("reply") or "").strip()
+        if not reply:
+            reply = f"Done - I completed the task in {app_name or 'the opened application'}."
+        if steps:
+            shown = steps[-10:]
+            reply += "\n\nActions:\n" + "\n".join(f"- {s}" for s in shown)
+    else:
+        detail = error or result or "unknown error"
+        reply = f"I couldn't finish the task with Freefall: {detail[:500]}"
+        if steps:
+            shown = steps[-6:]
+            reply += "\n\nLast actions:\n" + "\n".join(f"- {s}" for s in shown)
+    return {
+        "ok": ok,
+        "reply": reply,
+        "model": provider,
+        "error": "" if ok else (error or result or "Freefall failed.")[:500],
+        "result": result,
+        "steps": steps,
+        "engine": "freefall",
+        "app": res.get("app") or {},
+        "bounds": res.get("bounds") or {},
+    }
+
+
 async def _run_pc_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
-    """Run a task through Agent S3 desktop control, streaming steps into rec."""
+    """Run a task through Freefall (preferred) or Agent S3 desktop control."""
+    if freefall.available():
+        return await _run_freefall_control(rec, task, name)
+    if not agent_s.available():
+        return {
+            "ok": False, "reply": f"I couldn't run desktop automation: neither Freefall nor Agent S3 is installed.",
+            "model": "", "error": "No desktop automation runtime is available.",
+        }
     provider = "pixi-gui (Copilot GPT-4.1 / Groq Qwen fallback)"
     rec["engine"] = "agent_s3"
     rec["model"] = provider
@@ -1685,8 +1796,8 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     if sp_probe is not None:
         await _run_character_task_spotify(rec, task, name, requested_by, sp_probe)
         return
-    if route_hint == "pc_control" and agent_s.available():
-        # Whole-PC GUI tasks go through the Agent S3 desktop-control runtime.
+    if route_hint == "pc_control" and (freefall.available() or agent_s.available()):
+        # Desktop automation goes through Freefall (Agent S3 only as legacy fallback).
         await _run_character_task_pc_control(rec, task, name, requested_by)
         return
     sid = _opencode_session_id(pid)
@@ -1826,7 +1937,7 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
     pid = str(rec.get("target_id") or "pixi")
     rec["status"] = "running"
     rec["started_at"] = _task_now()
-    rec["engine"] = "agent_s3"
+    rec["engine"] = "freefall" if freefall.available() else "agent_s3"
     ok = False
     try:
         await _emit_task(rec, "started")
@@ -1849,6 +1960,8 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
         try:
             if agent_s.is_active():
                 await agent_s.stop()
+            if freefall.is_active():
+                await freefall.stop()
         except Exception:
             pass
         # Delete any screenshots captured during this task so they don't clutter disk.
@@ -1864,7 +1977,8 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
             except Exception:
                 log.warning("failed to store character task reply", exc_info=True)
         db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
-                                             "status": rec.get("status"), "ok": ok, "engine": "agent_s3"})
+                                             "status": rec.get("status"), "ok": ok,
+                                             "engine": rec.get("engine") or "agent_s3"})
         await _emit_task(rec, "done")
         await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         q = _CHAR_QUEUES.get(pid)
@@ -2031,18 +2145,21 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
     roster_txt = "\n".join(roster_lines)
     dir_key = f"opencode_director_session_{main.get('id') or 'pixi'}"
     dir_bundle = load_session_bundle(f"director:{main.get('id') or 'pixi'}")
+    team_txt = _manager_team_context()
     prompt = (
         (f"Session rules/context (from saved session files):\n{dir_bundle}\n\n" if dir_bundle else "")
         + f"You are {main.get('name','Pixi')}, the manager character in PIXI. "
         "You direct/assign action tasks to the most suitable free character on your team. "
         "You do NOT do delegated action tasks yourself. "
         "If the user is just chatting/asking a normal question, reply yourself briefly. "
+        "If the user refers back to a teammate's earlier task output, use the shared teammate task outputs below as context. "
         "If the user requests an action/task, assign it to the best character based on skillset and availability. "
         "If a specific character is explicitly requested by name, assign to that character. "
         "WhatsApp (including implicit messages like 'tell Ali I'll be late'), Spotify playback, "
-        "and Agent S3 PC control are handled by PIXI's own connections; never route WhatsApp to a browser or screen control. "
+        "and PC desktop control are handled by PIXI's own connections; never route WhatsApp to a browser or screen control. "
         "Return ONLY JSON with keys: action ('reply' or 'assign'), target (character id or empty), task (short task text), reply (short user-facing message). "
         "For assign, reply must clearly say which character is doing the task. Keep reply concise.\n\n"
+        f"{team_txt}"
         f"{_PIXI_CONNECTIONS}\n\n"
         f"Team (available workers, not you):\n{roster_txt}\n\n"
         f"User message: {text}\n"
@@ -2085,13 +2202,16 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
         hist = memory.history(pid, limit=6)
         hist_lines = []
         for t in hist:
-            role = "User" if str(t.get("role")) == "user" else name
+            role = "User" if str(t.get("role")) == "user" else (
+                "Teammate task output" if str(t.get("role")) == "team" else name
+            )
             body = " ".join(str(t.get("text") or "").split())
             if body:
                 hist_lines.append(f"{role}: {body[:300]}")
         history_txt = ("Recent conversation:\n" + "\n".join(hist_lines[-6:]) + "\n\n") if hist_lines else ""
     except Exception:
         history_txt = ""
+    team_txt = _manager_team_context()
     if manager_chat:
         prompt = (
             f"You are {name}, the manager character in PIXI on the user's Windows PC.\n"
@@ -2099,8 +2219,9 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
             f"Persona: {main.get('system_prompt','')}\n"
             f"Skillset: {main.get('skillset','')}\n\n"
             "Reply to the user naturally and concisely in your own voice and persona. "
+            "If the user refers back to something a teammate did or reported, use the teammate task outputs below as context; do not invent results. "
             "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
-            f"{history_txt}User message: {text}\n[Context: {ctx}]"
+            f"{team_txt}{history_txt}User message: {text}\n[Context: {ctx}]"
         )
     else:
         prompt = (
@@ -2131,7 +2252,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     }
     _save_task(rec)
     await _emit_task(rec, "started")
-    use_pc_control = str(route or "").strip().lower() == "pc_control" and agent_s.available()
+    use_pc_control = str(route or "").strip().lower() == "pc_control" and (freefall.available() or agent_s.available())
     heartbeat = None if use_pc_control else asyncio.create_task(_task_heartbeat(rec))
     error = ""
     try:
@@ -2168,11 +2289,17 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
                 await heartbeat
             except Exception:
                 pass
-        if use_pc_control and agent_s.is_active():
-            try:
-                await agent_s.stop()
-            except Exception:
-                pass
+        if use_pc_control:
+            if agent_s.is_active():
+                try:
+                    await agent_s.stop()
+                except Exception:
+                    pass
+            if freefall.is_active():
+                try:
+                    await freefall.stop()
+                except Exception:
+                    pass
         # Delete any screenshots captured during this reply so they don't clutter disk.
         tools.cleanup_screenshots()
 

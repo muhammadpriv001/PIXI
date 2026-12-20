@@ -2,6 +2,7 @@
 pixi/.venv/
 pixi/venv/
 pixi/agent_s_runtime/.venv/
+pixi/freefall_runtime/.venv/
 pixi/data/agent_s_runs/
 pixi/data/
 pixi/models/

@@ -738,7 +738,33 @@ async function openEmbeddedApp(payload) {
     return { ok: true, hwnd: res.hwnd, title: res.title || appRecord.name || '' };
   }
   if (res && res.standalone) {
-    return { ok: false, fallback: true, error: res.error || 'Could not embed application window.' };
+    let bounds = null;
+    let hwnd = 0;
+    let pid = 0;
+    try {
+      hwnd = Number(res.hwnd || 0);
+      pid = Number(res.pid || 0);
+      if (hwnd) {
+        const b = await embedHelperCall('bounds', { hwnd }, 4000);
+        if (b && b.ok) {
+          bounds = {
+            x: Number(b.x) || 0,
+            y: Number(b.y) || 0,
+            width: Math.max(1, Number(b.width) || 1),
+            height: Math.max(1, Number(b.height) || 1),
+          };
+          if (Number(b.pid)) pid = Number(b.pid);
+        }
+      }
+    } catch { /* bounds are best-effort */ }
+    return {
+      ok: false,
+      fallback: true,
+      error: res.error || 'Could not embed application window.',
+      bounds,
+      hwnd,
+      pid,
+    };
   }
   return { ok: false, error: (res && res.error) || 'Could not open application.' };
 }

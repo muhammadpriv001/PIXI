@@ -140,6 +140,14 @@ AGENT_S_MAX_STEPS = int(os.environ.get("AGENT_S_MAX_STEPS", "15") or "15")
 AGENT_S_MAX_TRAJECTORY = int(os.environ.get("AGENT_S_MAX_TRAJECTORY", "8") or "8")
 AGENT_S_TIMEOUT = int(os.environ.get("AGENT_S_TIMEOUT", "360") or "360")
 AGENT_S_TESSERACT = os.environ.get("AGENT_S_TESSERACT", "").strip()
+# Freefall (https://github.com/walidboulanouar/freefall) desktop interaction
+# runtime.  It runs in its own virtualenv under freefall_runtime/.venv and uses
+# PIXI's loopback OpenAI-compatible bridge.  Every mouse action is clamped to
+# the opened application window.
+FREEFALL_DIR = ROOT / "freefall_runtime"
+FREEFALL_MODEL = os.environ.get("FREEFALL_MODEL", "pixi-planner").strip()
+FREEFALL_MAX_TURNS = int(os.environ.get("FREEFALL_MAX_TURNS", "12") or "12")
+FREEFALL_TIMEOUT = int(os.environ.get("FREEFALL_TIMEOUT", "240") or "240")
 # WhatsApp contact number (with country code) that receives PIXI updates.
 WHATSAPP_NUMBER = os.environ.get("WHATSAPP_NUMBER", "").strip()
 
