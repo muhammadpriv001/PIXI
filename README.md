@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-4.1.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.0.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -23,19 +23,20 @@
 ## Table of Contents
 
 1. [What is PIXI?](#what-is-pixi)
-2. [What's new in Version 4.1.0](#whats-new-in-version-410)
+2. [What's new in Version 5.0.0](#whats-new-in-version-500)
 3. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
 4. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
 5. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
 6. [Features](#features)
-7. [Desktop automation with Freefall](#desktop-automation-with-freefall)
-8. [Install & run on Windows](#install--run-on-windows)
-9. [Configuration](#configuration)
-10. [First run](#first-run)
-11. [Useful commands](#useful-commands)
-12. [Troubleshooting](#troubleshooting)
-13. [Project layout](#project-layout)
-14. [Version](#version)
+7. [AR / VR HUD mode](#ar--vr-hud-mode)
+8. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+9. [Install & run on Windows](#install--run-on-windows)
+10. [Configuration](#configuration)
+11. [First run](#first-run)
+12. [Useful commands](#useful-commands)
+13. [Troubleshooting](#troubleshooting)
+14. [Project layout](#project-layout)
+15. [Version](#version)
 
 ---
 
@@ -66,65 +67,108 @@ routing brain, a manager, and isolated worker brains.
 
 ---
 
-## What's new in Version 4.1.0
+## What's new in Version 5.0.0
 
-### 🖱️ Freefall desktop automation inside opened app windows
-- PC-control tasks now run through [Freefall](https://github.com/walidboulanouar/freefall)
-  (MIT) — an open-source computer-use agent created by the Freefall authors and
-  contributors. PIXI integrates it as its desktop-automation runtime with credit to the
-  original project.
-- Before automating, PIXI opens the target app from its **applicationRibbon** entry.
-  If the app is embeddable, it opens inside the PIXI **app box**; otherwise (for example
-  UWP/MSIX apps) it opens as a standalone window, with Freefall input confined to that
-  window above the taskbar.
-- Freefall's mouse movement and clicks are clamped to the opened app window only,
-  intersected with the desktop work area. The cursor is pulled back if it escapes.
-- Agent S3 is kept only as a legacy fallback when Freefall is not installed or
-  unavailable.
+Version 5.0.0 adds a complete **AR / VR HUD mode** to PIXI — a full-window,
+camera-backed augmented-reality cockpit with navigation, map search, live compass,
+voice commands, phone hardware pairing, and PC application launching — while keeping
+every existing desktop, character, WhatsApp, Spotify, Freefall and visual feature.
 
-### 🧠 Manager shares teammate task outputs
-- When a character worker finishes a task, its output is shown to you and recorded as a
-  `team` turn in the manager's conversation history.
-- The manager's director and reply prompts now include recent teammate outputs, so
-  follow-up questions can refer back to work done by other characters without losing
-  context.
-- Team history is labelled **Teammate task output** in the manager's transcript.
+### 🥽 AR / VR HUD mode (frontend)
+- **Full-screen AR view** toggled from the workspace toolbar (`AR` segment). It renders
+  a live camera feed or optional **completely transparent** smart-glasses backdrop
+  behind a sci-fi HUD frame (`hud.png`).
+- **Top-left application menu** with six slots: Places & Location, Navigation, Map,
+  PC Applications, Connect Mobile Device, and a gold-accented Exit AR button. The menu
+  is borderless, tilted (takedown slant), and keyboard/click accessible.
+- **Top-center clock + weather** pulled from PIXI's local data, styled as a large
+  borderless overlay.
+- **Inner top-right status** shows the currently selected section with a larger icon
+  and label on a takeoff slant; **far top-right route metrics** show distance, ETA,
+  duration and route status in the same slanted, borderless treatment.
+- **Left AR chat panel** connected to the same OpenCode brain as PIXI. It streams full
+  assistant replies without truncation, preserves paragraphs/newlines, shows history,
+  and renders clickable **location pills** for map-marked results (top nearby matches);
+  tapping a pill focuses that marker on the map.
+- **Map / application box** (bottom-right region): zoomed-in interactive Leaflet map
+  with dark tiles, user marker, route polyline and turn-by-turn steps, search box,
+  category chips (Coffee, Food, Fuel, Pharmacy, Groceries, Parks, ATMs, Hotels), and
+  result pins. Search auto-fits the closest matches.
+- **Navigation without a route** replaces the map/app box with an explicit
+  **destination panel**. Typing a place or address runs live type-ahead search against
+  `/api/ar/places` and shows nearby suggestions; choosing one starts routing.
+- **Center navigation cue**: a compact, raised chevron dial that rotates toward the
+  active route target relative to device heading, with distance and the next maneuver
+  ("Bear left", "Sharp left", etc.). It updates when orientation or location changes.
+- **Bottom-left compass** with rotating dial, needle, numeric heading and cardinal
+  readout; supports device orientation, phone sensors, and manual aim.
+- **Chin camera / visual-source dropup**: a centered, upward-opening AR-styled picker
+  for "Completely transparent (smart glasses)", connected webcams, and the paired
+  phone. It drives the existing hardware stream logic while replacing the native
+  select visually.
+- **PC Applications dock** inside the map/app box to browse and launch installed apps
+  from the AR view.
+- **Voice input**: hold the mic in the AR chat to record; audio is sent to
+  `/api/ar/voice` (Groq Whisper) and routed through the AR command brain, with browser
+  speech-recognition fallback.
+- **Phone pairing modal** with QR code, link copy, connection status, regenerate and
+  disconnect controls.
 
-### 🧠 Session-per-character brain architecture
-- Every role and every character now runs in its **own isolated OpenCode session**:
-  decider, visual, manager director, and one worker session per character.
-- Each session gets generated `rules.md` and `context.md` files under
-  `pixi/data/session_context/<session-key>/`.
-- Manager delegates action tasks to character workers; workers keep a queue so two
-  tasks never race on the same character session.
+### 🧭 AR backend (`/api/ar`)
+- **`GET /api/ar/location`** — returns the current/fallback device location;
+  **`GET /api/ar/geo-ip`** — coarse IP-based location fallback via multiple providers.
+- **`GET /api/ar/places`** — nearby place search ordered by real distance. Uses
+  category-aware Nominatim/Overpass queries plus Photon and MapTiler, deduplicates
+  and merges results, and caches by query/rounded location. Handles named places,
+  addresses and category keywords (coffee, fuel, pharmacy, supermarkets, etc.).
+- **`GET /api/ar/directions`** — bicycle routing through OSRM with decoded polyline,
+  distance, duration and turn-by-turn maneuver steps with human-readable instructions.
+- **`POST /api/ar/command`** — OpenCode-backed AR command interpreter. It receives the
+  live AR state (location, clock, nearby places, active route), merges bounded recent
+  conversation history per session, and classifies into `navigate`, `eta`, `search`,
+  `cancel`, `recenter`, `pc` or `chat`. Navigation/search intents are resolved against
+  the current result list (including ordinal references like "the second cafe");
+  `pc` and `chat` hand off to the same PIXI agent/manager/worker pipeline as the main
+  app.
+- **`POST /api/ar/voice`** — audio upload transcription (Groq Whisper) that feeds the
+  command brain.
+- **Phone hardware relay** — a local-network WebSocket server (default port `8767`)
+  with pairing sessions (`POST /api/ar/mobile/session`, `GET /api/ar/mobile/status`,
+  `POST /api/ar/mobile/disconnect`), QR/mobile page, sensor streaming (location,
+  compass, camera frames) and live status broadcast to the desktop UI. Nothing leaves
+  the local network.
+- **Shared WebSocket integration** — phone events (`ar.mobile.status`,
+  `ar.mobile.sensor`) flow into the AR UI through PIXI's existing event socket, and AR
+  routing is mounted on the main FastAPI app.
 
-### 🖥️ Embedded app ribbon in "Your World"
-- Launching an app from the new application ribbon embeds it inside the world panel.
-- The world panel smoothly morphs to half-screen width while the app opens; the orb
-  hides and the media player stays visible.
-- Embedded windows are clipped to exactly the app box with a native `SetWindowRgn`
-  region, even for apps that enforce minimum sizes (Office, Steam, Chromium apps).
-- Maximize / Close overlay toolbar; UWP/MSIX apps gracefully fall back to a normal
-  window.
-- Ribbon cleaned up: terminals, command prompts, PowerShell consoles, duplicate
-  Outlook/Skype entries, Spotify, Snipping Tool and other clutter removed. PIXI
-  handles shell/terminal work itself through OpenCode.
+### 🪟 Embedded app box enhancements
+- Embedded apps opened while AR mode is active now **scale down to 72%** and render
+  inside the HUD app box using a **DWM live thumbnail** (`thumbnail` mode in
+  `embed_app.ps1`) instead of reparenting at full size, so full applications fit
+  inside the reduced HUD region.
+- The Electron IPC payload now forwards `thumbnail` and `scale`; the helper reports
+  `scaled` in its layout result, and max/close/region behavior remains intact.
+- Non-AR embedding, native clipping, UWP/MSIX fallback and automation app-opening keep
+  using the existing `SetParent`/window-region path.
 
-### 🌤️ Weather widget fixed in the Electron app
-- Main-process geolocation fallback (three IP providers, 1-hour cache) so the topbar
-  weather works even when renderer geolocation is unavailable.
-- Cached temperature renders at boot and is kept on transient network failures.
-
-### ⚡ Leaner model handling
-- Removed startup/background model pings and pre-warming. The active OpenCode model
-  only rolls to the next model in the chain on a real failure.
-
-### 💬 WhatsApp group listener fixed
-- Bridge now listens on WhatsApp's `message_create` event, so messages you send from
-  your own linked phone in the `PIXI` group are handled (they are `fromMe` and never
-  fire `message`).
-- PIXI's own replies are still filtered out, and ignored group names are logged once
-  to make misnamed groups easy to spot.
+### 🔁 Carried forward from Version 4.1.0
+- **Freefall desktop automation** — PC-control tasks open the target app from the
+  ribbon and run [Freefall](https://github.com/walidboulanouar/freefall) (MIT) inside
+  that app window, with mouse/keyboard clamped to the window. Agent S3 stays as a
+  legacy fallback.
+- **Manager shares teammate outputs** — worker task outputs are stored as `team` turns
+  in manager context and labelled **Teammate task output** for follow-ups.
+- **Session-per-character brains** — isolated OpenCode sessions for decider, visual,
+  manager director, and every character worker, each with generated `rules.md` and
+  `context.md`.
+- **Managed app ribbon & embedding** — curated app list, half-screen world morph,
+  native window clipping, maximize/close toolbar and UWP fallback.
+- **Weather resilience** — main-process IP geolocation fallback with cached
+  temperature for the topbar widget.
+- **Lean model handling** — no startup/background pings; the active model rotates
+  only on real failure.
+- **WhatsApp `PIXI` group listener** — handles `message_create` for messages sent from
+  your linked phone and ignores unrelated groups.
 
 ---
 
@@ -425,11 +469,65 @@ sequenceDiagram
 | **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. Worker outputs are shown to the user and recorded in the manager's shared `team` context so follow-ups keep the teammate's result. |
 | **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry and embeds them in the app box when possible. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
+| **AR / VR HUD** | Full-window camera-backed AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, zoomed map search, destination type-ahead, center navigation cue, compass, chin camera dropup, PC app dock, voice command, and phone sensor/camera pairing. |
+| **AR navigation backend** | Distance-ordered nearby search (Photon, MapTiler, Nominatim, Overpass), OSRM bicycle routing with turn steps, IP location fallback, OpenCode command brain with session history and nearby-place resolution, Whisper voice transcription, and a local LAN phone relay on port `8767`. |
+| **Embedded app scaling** | In AR mode, apps inside the HUD app box use a DWM live thumbnail scaled to 72% so full windows fit the reduced panel; regular mode keeps native `SetParent` embedding. |
 | **WhatsApp** | Listen to the `PIXI` group, send messages/contacts, schedule messages, and receive replies back in the group. |
 | **Spotify** | Playback, playlists, loop/shuffle and implicit music commands via the Spotify Web API. |
 | **Visuals** | Vega generates interactive HTML visuals in a dedicated visual session. |
 | **Voice & face** | Optional microphone, speaker voiceprint gate, voice mood detection, and face enrollment. |
 | **Local data** | SQLite database for personas, turns, memories, schedules, user profile, perceptions and relationships. |
+
+---
+
+## AR / VR HUD mode
+
+Open the **AR** segment in the workspace toolbar to enter the AR view. The view is
+designed both for a desktop webcam and for smart glasses or a phone link.
+
+### Layout and controls
+
+| Region | What it does |
+| --- | --- |
+| **Top-left menu** | Places & Location, Navigation, Map, PC Applications, Connect Mobile Device and gold Exit AR. Tilted, borderless takeoff/takedown styling. |
+| **Top-center** | Local time and weather from PIXI's clock/weather data. |
+| **Top-right** | Current-section badge (icon + label) and far-right route metrics: distance, ETA, duration, status. |
+| **Left chat panel** | Same PIXI/OpenCode brain; full untruncated multi-paragraph replies, history, location pills that focus map pins, text input and hold-to-talk mic. |
+| **Bottom-left compass** | Rotating compass dial, needle, heading degrees and cardinal direction driven by device orientation, phone compass or manual aim. |
+| **Bottom-center chin** | Upward-opening camera/visual-source dropup: transparent (smart glasses), webcams, or paired phone. |
+| **Bottom-right map/app box** | Zoomed map with search, category chips, result markers, route drawing and turn steps — or the destination panel when Navigation is selected without a route, or the applications dock. |
+| **Center** | Compact navigation cue with three chevrons rotating toward the active route target, plus distance and next maneuver. |
+
+### AR brain actions
+
+`POST /api/ar/command` accepts live AR context (location, clock, nearby places,
+active route, recent history) and returns one resolved action:
+
+- **`navigate`** — start routing to a place, category, or ordinal/pronoun reference such
+  as "take me to the second cafe" or "go there".
+- **`eta`** — answer distance/time questions for a named or previously listed place.
+- **`search`** — find nearby places without starting a route.
+- **`cancel`** — stop the active route.
+- **`recenter`** — recenter the map on the user.
+- **`pc`** — hand off to PIXI's desktop-control pipeline (Freefall/Agent S3).
+- **`chat`** — general conversation through the same PIXI agent stack.
+
+### Phone hardware link
+
+Choosing **Connect Mobile Device** creates a pairing session and shows a QR code and
+LAN URL (`http://<lan-ip>:8767/m?code=...`). The phone page streams GPS, compass
+heading and camera frames to the desktop over the local WebSocket relay. If phone
+browsers block sensors on plain HTTP, the page offers approximate IP location and a
+manual aim dial. Nothing is sent outside your local network.
+
+### Map and data providers
+
+- **Place search:** Photon, MapTiler (optional `MAPTILER_KEY` /
+  `NEXT_PUBLIC_MAPTILER_KEY`), Nominatim (rate-limited) and Overpass mirrors.
+- **Routing:** OSRM bicycle profile with polyline decoding and maneuver instructions.
+- **Basemap tiles:** loaded by the Leaflet map in `ar.js`.
+- **Location fallback:** browser geolocation first, then IP-based coarse location.
+- **Voice:** `/api/ar/voice` uses the same Groq Whisper credentials as the main app.
 
 ---
 
@@ -601,6 +699,20 @@ WHATSAPP_GROUP=PIXI
 WHATSAPP_WS_PORT=8766
 ```
 
+### AR mode (optional)
+
+```env
+# Optional MapTiler geocoding key (Photon/Nominatim/Overpass work without it)
+MAPTILER_KEY=
+
+# Local phone hardware relay (defaults shown; LAN-only, no cloud relay)
+PIXI_AR_MOBILE_HOST=0.0.0.0
+PIXI_AR_MOBILE_PORT=8767
+```
+
+If Windows Firewall prompts, allow the relay port on private networks so your phone
+can reach the QR link. The phone page and relay stay on your local network.
+
 ### OpenCode model chain
 
 ```env
@@ -658,6 +770,8 @@ When PIXI opens:
    the app from the ribbon, embeds it in the app box when possible, runs Freefall inside
    that app window, and shows the result in the task panel. Ask the manager a follow-up
    like "what did you just calculate?" — it remembers the teammate's output.
+7. Click the **AR** segment in the workspace toolbar to open the AR / VR HUD. Search
+   nearby places, start navigation, talk to PIXI, or connect a phone from the menu.
 
 Notes:
 - Voice/face features are optional and depend on your local hardware.
@@ -799,18 +913,22 @@ PIXI/
    │  ├─ agent_s.py / overlay.py   ← legacy Agent S3 fallback + screen overlay
    │  ├─ freefall.py               ← Freefall supervisor, ribbon app catalogue, app-box open handshake, window bounds
    │  ├─ freefall_runner.py        ← Freefall runner inside freefall_runtime/.venv with app-window mouse clamping
+   │  ├─ ar.py                     ← AR backend: /api/ar places, directions, command brain, voice, mobile pairing relay (port 8767)
    │  ├─ voice.py / face.py / mood.py
    │  ├─ media.py / google.py / grok.py
    │  └─ config.py                 ← paths, env settings, VERSION
    ├─ electron/                    ← desktop shell
    │  ├─ main.js                   ← window lifecycle, IPC, app list, embed helper, weather location
    │  ├─ preload.js                ← safe renderer bridge (window.pixiDesktop)
-   │  ├─ embed_app.ps1             ← native SetParent embedding, clipping, window bounds/work area
+   │  ├─ embed_app.ps1             ← native SetParent embedding, clipping, window bounds/work area, AR DWM thumbnail scaling
    │  └─ list_apps.ps1             ← Start-menu app enumeration + ribbon filters
    ├─ static/                      ← UI (no build step)
-   │  ├─ index.html
+   │  ├─ index.html                ← PIXI shell + AR HUD markup, mobile pairing modal, cache-busted assets
    │  ├─ style.css                 ← layout, morph animation, app overlay
-   │  ├─ app.js                    ← UI, world app embedding, weather, ribbon, tasks
+   │  ├─ app.js                    ← UI, world app embedding, weather, ribbon, tasks, AR mode hooks
+   │  ├─ ar.css                    ← AR HUD styling: frame, menu, panels, chat, compass, cue, camera dock, map/app box
+   │  ├─ ar.js                     ← AR view: camera, compass, map, search, routing, nav cue, command brain, voice, phone link
+   │  ├─ hud.png                   ← AR HUD visor/chin frame overlay
    │  └─ pixi_profile.png          ← PIXI logo
    ├─ freefall_runtime/            ← upstream Freefall virtualenv (git-ignored)
    ├─ scripts/                     ← helper scripts
@@ -829,7 +947,9 @@ PIXI/
 
 ## Version
 
-**PIXI Version: 4.1.0**
+**PIXI Version: 5.0.0**
 
 - Local-first desktop AI companion for Windows
+- Full AR / VR HUD mode with navigation, map search, compass, voice, phone sensors
+  and embedded app box
 - License: MIT (see `LICENSE`)
