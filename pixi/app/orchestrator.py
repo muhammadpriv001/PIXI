@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import copy
+import json
 import logging
 import re
 import time
@@ -103,6 +104,7 @@ CAPABLE_CATEGORIES = {
 
 _TASKS: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
 _TASKS_MAX = 200
+_TASKS_TABLE = "orchestrator_tasks"
 
 # Guard against re-entering AR classification when ar.execute_command hands a
 # non-AR command back to agent.respond().
@@ -172,6 +174,70 @@ def task_snapshot(task: dict[str, Any] | None) -> dict[str, Any] | None:
     return out
 
 
+def _persist_task(task: dict[str, Any]) -> None:
+    """Best-effort snapshot persistence; orchestration keeps working if the DB
+    is unavailable."""
+    try:
+        snap = task_snapshot(task)
+        if not snap or not snap.get("id"):
+            return
+        payload = json.dumps(snap, ensure_ascii=False, default=str)
+        created = float(snap.get("created_at") or _now())
+        updated = float(snap.get("updated_at") or created)
+        with db.connect() as conn:
+            conn.execute(
+                f"""insert into {_TASKS_TABLE}(id, data, created_at, updated_at)
+                    values(?,?,?,?)
+                    on conflict(id) do update set
+                        data = excluded.data,
+                        created_at = excluded.created_at,
+                        updated_at = excluded.updated_at""",
+                (str(snap["id"]), payload, created, updated),
+            )
+            conn.execute(
+                f"""delete from {_TASKS_TABLE}
+                    where id not in (select id from {_TASKS_TABLE}
+                                     order by created_at desc limit ?)""",
+                (_TASKS_MAX,),
+            )
+    except Exception:
+        log.debug("orchestrator task persistence failed", exc_info=True)
+
+
+def restore_tasks() -> int:
+    """Load persisted task snapshots into the in-memory registry.
+
+    Called at startup so recent tasks survive a restart; safe to call again.
+    """
+    try:
+        with db.connect() as conn:
+            rows = conn.execute(
+                f"""select data from {_TASKS_TABLE}
+                    order by created_at asc, updated_at asc limit ?""",
+                (_TASKS_MAX,),
+            ).fetchall()
+    except Exception:
+        log.debug("orchestrator task restore skipped (no table?)", exc_info=True)
+        return 0
+    loaded = 0
+    for row in rows:
+        try:
+            task = json.loads(row["data"])
+        except Exception:
+            continue
+        if not isinstance(task, dict) or not task.get("id"):
+            continue
+        tid = str(task["id"])
+        if tid in _TASKS:
+            _TASKS[tid].update(task)
+        else:
+            _TASKS[tid] = task
+        loaded += 1
+    while len(_TASKS) > _TASKS_MAX:
+        _TASKS.popitem(last=False)
+    return loaded
+
+
 def get_task(task_id: str) -> dict[str, Any] | None:
     return _TASKS.get(str(task_id or ""))
 
@@ -223,12 +289,14 @@ def _create_task(text: str, persona_id: str | None, route_hint: str = "",
     _TASKS[task["id"]] = task
     while len(_TASKS) > _TASKS_MAX:
         _TASKS.popitem(last=False)
+    _persist_task(task)
     return task
 
 
 def _update_task(task: dict[str, Any], **fields: Any) -> dict[str, Any]:
     task.update(fields)
     task["updated_at"] = _now()
+    _persist_task(task)
     return task
 
 
@@ -1302,6 +1370,7 @@ def _mark_step(task: dict[str, Any], action_or_id: str | int, status: str,
                 step["result"] = result
             break
     task["updated_at"] = _now()
+    _persist_task(task)
 
 
 def _cancelled_response(task: dict[str, Any]) -> dict[str, Any]:

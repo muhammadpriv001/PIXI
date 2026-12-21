@@ -39,7 +39,7 @@ from . import audio as audio_mod
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="PIXI", version="5.2.1")
+app = FastAPI(title="PIXI", version="5.2.2")
 
 
 # --------------------------------------------------------------------------- #
@@ -244,6 +244,10 @@ async def _monitor_loop() -> None:
 @app.on_event("startup")
 async def _startup() -> None:
     db.init()
+    try:
+        orchestrator.restore_tasks()
+    except Exception:
+        pass
     # Load pixi/.env. Real environment variables win, but an empty/blank one
     # (a common `set XAI_API_KEY=` accident) is treated as unset so the file
     # still supplies the key.
@@ -2499,10 +2503,24 @@ def get_history(persona_id: str | None = None, limit: int = 40,
 
 @app.get("/api/memory")
 def get_memory(persona_id: str | None = None, q: str = "", limit: int = 100,
+               include_archived: bool = False, include_superseded: bool = False,
+               category: str | None = None, kind: str | None = None,
+               include_other_personas: bool = False, explain: bool = True,
                token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
-    return {"ok": True, "memories": memory.list_memories(persona_id, q, min(limit, 300)),
-            "stats": memory.stats()}
+    return {
+        "ok": True,
+        "memories": memory.list_memories(
+            persona_id, q, min(limit, 300),
+            include_archived=include_archived,
+            include_superseded=include_superseded,
+            category=category, kind=kind,
+            include_other_personas=include_other_personas,
+            explain=explain,
+        ),
+        "stats": memory.stats(),
+        "embeddings": memory.embeddings_info(),
+    }
 
 
 class MemoryIn(BaseModel):
@@ -2510,21 +2528,107 @@ class MemoryIn(BaseModel):
     persona_id: str | None = None
     kind: str = "fact"
     importance: float = 0.7
+    category: str | None = None
+    provenance: str | None = None
+    confidence: float | None = None
+    summary: str = ""
+    tags: list[str] | None = None
+    expires_at: int | None = None
 
 
 @app.post("/api/memory")
 def add_memory(body: MemoryIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
-    item = memory.remember(body.persona_id, body.text, body.kind, body.importance, source="user")
+    item = memory.remember(
+        body.persona_id, body.text, body.kind, body.importance, source="user",
+        tags=body.tags, category=body.category, provenance=body.provenance,
+        confidence=body.confidence, summary=body.summary, expires_at=body.expires_at,
+    )
     return {"ok": bool(item), "memory": item}
 
 
-@app.delete("/api/memory/{mem_id}")
-def delete_memory(mem_id: int, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+@app.get("/api/memory/recall")
+def recall_memory(query: str = "", persona_id: str | None = None, limit: int = 8,
+                  include_other_personas: bool | None = None,
+                  include_superseded: bool = False,
+                  category: str | None = None, kind: str | None = None,
+                  explain: bool = True, touch: bool = False,
+                  token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
-    with db.connect() as conn:
-        conn.execute("delete from memories where id=?", (mem_id,))
-    return {"ok": True}
+    rows = memory.recall(
+        query, persona_id, max(1, min(limit, 50)),
+        include_other_personas=include_other_personas,
+        include_superseded=include_superseded,
+        kind=kind, category=category, explain=explain, touch=touch,
+    )
+    return {"ok": True, "memories": rows, "count": len(rows)}
+
+
+@app.get("/api/memory/similar")
+def similar_memories(q: str = "", persona_id: str | None = None, limit: int = 5,
+                     threshold: float | None = None,
+                     token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    th = None if threshold is None else max(0.0, min(1.0, float(threshold)))
+    rows = memory.find_similar(persona_id, q, max(1, min(limit, 50)), th)
+    return {"ok": True, "memories": rows, "count": len(rows)}
+
+
+@app.get("/api/memory/embeddings/status")
+def memory_embeddings_status(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, **memory.embeddings_info()}
+
+
+class MemoryReindexIn(BaseModel):
+    persona_id: str | None = None
+    force: bool = False
+    limit: int = 500
+
+
+@app.post("/api/memory/embeddings/reindex")
+def memory_embeddings_reindex(body: MemoryReindexIn | None = None,
+                              token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    body = body or MemoryReindexIn()
+    return memory.reindex_embeddings(body.persona_id, force=bool(body.force),
+                                     limit=max(1, min(body.limit, 2000)))
+
+
+class IntentionIn(BaseModel):
+    text: str
+    persona_id: str | None = None
+    due_at: int | None = None
+
+
+class IntentionResolveIn(BaseModel):
+    status: str = "done"
+
+
+@app.get("/api/memory/intentions")
+def get_intentions(persona_id: str | None = None, status: str = "open",
+                   limit: int = 100,
+                   token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "intentions": memory.list_intentions(persona_id, status, max(1, min(limit, 300)))}
+
+
+@app.post("/api/memory/intentions")
+def add_intention_endpoint(body: IntentionIn,
+                           token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    item = memory.add_intention(body.persona_id, body.text, body.due_at)
+    return {"ok": bool(item), "intention": item}
+
+
+@app.post("/api/memory/intentions/{intention_id}/resolve")
+def resolve_intention_endpoint(intention_id: int, body: IntentionResolveIn | None = None,
+                               token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    item = memory.resolve_intention(intention_id, body.status if body else "done")
+    if not item:
+        raise HTTPException(404, "Intention not found")
+    return {"ok": True, "intention": item}
 
 
 @app.post("/api/memory/chunk")
@@ -2540,6 +2644,87 @@ async def chunk_memory(
         # Build context/rules .md files from previous sessions, then start fresh opencode sessions.
         result["sessions"] = agent.refresh_opencode_sessions(clear_existing=True)
     return result
+
+
+class MemoryUpdateIn(BaseModel):
+    text: str | None = None
+    summary: str | None = None
+    importance: float | None = None
+    confidence: float | None = None
+    category: str | None = None
+    kind: str | None = None
+    provenance: str | None = None
+    expires_at: int | None = None
+    archived: bool | None = None
+
+
+class MemoryImportanceIn(BaseModel):
+    delta: float | None = None
+    value: float | None = None
+
+
+class MemoryArchiveIn(BaseModel):
+    reason: str = ""
+
+
+@app.get("/api/memory/{mem_id}")
+def get_memory_item(mem_id: int, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    item = memory.get_memory(mem_id)
+    if not item:
+        raise HTTPException(404, "Memory not found")
+    return {"ok": True, "memory": item}
+
+
+@app.patch("/api/memory/{mem_id}")
+@app.put("/api/memory/{mem_id}")
+def update_memory(mem_id: int, body: MemoryUpdateIn,
+                  token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    updated = memory.update_memory(
+        mem_id, text=body.text, summary=body.summary, importance=body.importance,
+        confidence=body.confidence, category=body.category, kind=body.kind,
+        provenance=body.provenance, expires_at=body.expires_at, archived=body.archived,
+    )
+    if not updated:
+        raise HTTPException(404, "Memory not found")
+    return {"ok": True, "memory": memory.get_memory(mem_id)}
+
+
+@app.post("/api/memory/{mem_id}/archive")
+def archive_memory(mem_id: int, body: MemoryArchiveIn | None = None,
+                   token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    if not memory.archive_memory(mem_id, body.reason if body else ""):
+        raise HTTPException(404, "Memory not found")
+    return {"ok": True, "id": mem_id, "archived": True}
+
+
+@app.post("/api/memory/{mem_id}/importance")
+def adjust_memory_importance(mem_id: int, body: MemoryImportanceIn,
+                             token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    if body.value is not None:
+        current = memory.get_memory(mem_id)
+        if not current:
+            raise HTTPException(404, "Memory not found")
+        delta = float(body.value) - float(current["importance"])
+    elif body.delta is not None:
+        delta = float(body.delta)
+    else:
+        raise HTTPException(400, "Provide 'delta' or 'value'.")
+    new_importance = memory.adjust_importance(mem_id, delta)
+    if new_importance is None:
+        raise HTTPException(404, "Memory not found")
+    return {"ok": True, "id": mem_id, "importance": new_importance}
+
+
+@app.delete("/api/memory/{mem_id}")
+def delete_memory(mem_id: int, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    with db.connect() as conn:
+        conn.execute("delete from memories where id=?", (mem_id,))
+    return {"ok": True}
 
 
 @app.get("/api/tools/runs")
@@ -2970,7 +3155,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "5.2.1",
+    return {"ok": True, "app": "PIXI", "version": "5.2.2",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 

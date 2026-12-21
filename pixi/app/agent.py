@@ -346,7 +346,8 @@ def _character_context_md(p: dict[str, Any]) -> str:
             for m in mems[:30]:
                 txt = str(m.get("text") or m.get("summary") or "").strip()
                 if txt:
-                    lines.append(f"- {txt}")
+                    label = " (AI-inferred, unconfirmed)" if m.get("provenance") == "inferred" else ""
+                    lines.append(f"- {txt}{label}")
             lines.append("")
     except Exception:
         pass
@@ -1141,11 +1142,26 @@ async def ensure_decider_session() -> str:
     return _decider_session_id()
 
 
-async def _maybe_context(text: str = "") -> str:
-    # Live local context is always provided; no keyword heuristics decide what
-    # the brain is allowed to see.
+async def _maybe_context(text: str = "", persona_id: str = "") -> str:
+    # Live local context + a compact, relevance-ranked memory package.
+    def _build() -> str:
+        parts: list[str] = []
+        try:
+            local = _local_context()
+            if local:
+                parts.append(local)
+        except Exception:
+            parts.append(f"Current time: {time.strftime('%Y-%m-%d %H:%M:%S %Z').strip()}")
+        try:
+            mem_ctx = memory.context(str(persona_id or ""), text or "", limit=8)
+            if mem_ctx:
+                parts.append(mem_ctx)
+        except Exception:
+            log.debug("memory context build failed", exc_info=True)
+        return "\n\n".join(parts)
+
     try:
-        return await asyncio.to_thread(_local_context)
+        return await asyncio.to_thread(_build)
     except Exception:
         return f"Current time: {time.strftime('%Y-%m-%d %H:%M:%S %Z').strip()}"
 
@@ -1855,7 +1871,7 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         await _run_character_task_pc_control(rec, task, name, requested_by)
         return
     sid = _opencode_session_id(pid)
-    ctx = await _maybe_context(task)
+    ctx = await _maybe_context(task, pid)
     bundle = load_session_bundle(f"character:{pid}")
     prompt = (
         f"You are {name}, a character in PIXI on the user's Windows PC.\n"
@@ -2251,7 +2267,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     pid = str(main.get("id") or "pixi")
     name = str(main.get("name") or pid)
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
-    ctx = await _maybe_context(text)
+    ctx = await _maybe_context(text, pid)
     try:
         hist = memory.history(pid, limit=6)
         hist_lines = []
@@ -2274,6 +2290,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
             f"Skillset: {main.get('skillset','')}\n\n"
             "Reply to the user naturally and concisely in your own voice and persona. "
             "If the user refers back to something a teammate did or reported, use the teammate task outputs below as context; do not invent results. "
+            "Memory items marked AI-inferred are unconfirmed; never present them as established user facts. "
             "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
             f"{team_txt}{history_txt}User message: {text}\n[Context: {ctx}]"
         )
@@ -2286,6 +2303,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
             "The user is talking directly to you, not through the manager. Reply in your own voice and persona. "
             "If they ask you to do something, do it yourself with available tools/commands and report back. "
             "Do not delegate to other characters. "
+            "Memory items marked AI-inferred are unconfirmed; never present them as established user facts. "
             "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
             f"{history_txt}User message: {text}\n[Context: {ctx}]"
         )

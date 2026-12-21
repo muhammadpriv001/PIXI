@@ -355,5 +355,48 @@ class ChatAcceptanceTests(BaseOrchTest):
         self.assertFalse(res["verified"])
 
 
+class OrchestratorPersistenceTests(BaseOrchTest):
+    async def test_tasks_persist_across_restart(self):
+        task = orchestrator._create_task("what is on my calendar", "pixi")
+        await orchestrator.plan_request("what is on my calendar", persona_id="pixi",
+                                        task=task)
+        # Simulate a restart: in-memory registry is empty, then restored.
+        orchestrator._TASKS.clear()
+        loaded = orchestrator.restore_tasks()
+        self.assertGreaterEqual(loaded, 1)
+        restored = orchestrator.get_task(task["id"])
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored["status"], "planning")
+        self.assertTrue(restored["plan"])
+        listed = orchestrator.list_tasks()
+        self.assertTrue(any(t["id"] == task["id"] for t in listed))
+
+    async def test_cancelled_status_persists(self):
+        task = orchestrator._create_task("research the latest on mars", "pixi")
+        cancelled = orchestrator.cancel_task(task["id"], "User cancelled.")
+        self.assertTrue(cancelled["ok"])
+        orchestrator._TASKS.clear()
+        orchestrator.restore_tasks()
+        restored = orchestrator.get_task(task["id"])
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored["status"], "cancelled")
+        self.assertTrue(restored["cancelled"])
+        self.assertEqual(restored["cancel_reason"], "User cancelled.")
+
+    async def test_completed_task_persists_verified_result(self):
+        task = orchestrator._create_task("what is the system info", "pixi")
+        orchestrator.complete_request(
+            task["id"], ok=True, reply="CPU usage is low.", tool="system",
+            verified=True, checks=[{"check": "handler_completed", "ok": True}],
+        )
+        orchestrator._TASKS.clear()
+        orchestrator.restore_tasks()
+        restored = orchestrator.get_task(task["id"])
+        self.assertEqual(restored["status"], "completed")
+        self.assertEqual(restored["action_state"], "verified_completed")
+        self.assertTrue(restored["result"]["verified"])
+        self.assertEqual(restored["result"]["reply"], "CPU usage is low.")
+
+
 if __name__ == "__main__":
     unittest.main()
