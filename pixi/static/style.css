@@ -1059,6 +1059,15 @@ body.classic .orb-copy { display: flex; }
 .approval-card h4 { margin: 0 0 5px; font-size: 12.5px; color: #ffe8a3; }
 .approval-card p { margin: 0 0 7px; }
 .approval-card pre { margin: 0 0 8px; padding: 7px; border-radius: 7px; background: rgba(0, 0, 0, 0.3); font-size: 10px; color: #c8b98a; max-height: 110px; overflow: auto; white-space: pre-wrap; }
+.approval-risk { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px; background: rgba(251, 191, 36, 0.16); color: #ffe8a3; font-size: 9px; text-transform: uppercase; letter-spacing: 0.04em; vertical-align: middle; }
+.approval-confirm-l { display: flex; flex-direction: column; gap: 4px; margin: 0 0 8px; font-size: 10.5px; color: #ffe8a3; }
+.approval-confirm { width: 100%; box-sizing: border-box; padding: 6px 8px; border-radius: 7px; border: 1px solid rgba(251, 191, 36, 0.35); background: rgba(0, 0, 0, 0.35); color: #fff4d6; font-size: 12px; }
+.approval-error { color: #ff9f9f; min-height: 0; margin-bottom: 4px; }
+.tool-meta { margin: 2px 0 4px; opacity: 0.75; word-break: break-word; }
+.tool-error { color: #ff9f9f; margin-top: 4px; }
+.tool-status.status-verified { color: #9ff0b5; }
+.tool-status.status-uncertain { color: #ffe08a; }
+.tool-status.status-failed, .tool-status.status-not_executed { color: #ff9f9f; }
 
 /* ---------------------------------- states --------------------------------- */
 body.classic .world-panel, body.classic .hub-panel { display: none; }

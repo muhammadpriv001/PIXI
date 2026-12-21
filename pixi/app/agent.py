@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (agent_s, config, db, events, freefall, google, grok, memory,
-               monitor, orchestrator, spotify, tools, whatsapp)
+               monitor, orchestrator, spotify, tools, verification, whatsapp)
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -1656,11 +1656,14 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
     res = await freefall.run_task(
         task, task_id=str(rec.get("id") or ""), on_update=on_update,
     )
-    ok = bool(res.get("ok"))
+    raw_ok = bool(res.get("ok"))
     result = str(res.get("result") or "").strip()
     error = str(res.get("error") or "").strip()
     steps = [str(s) for s in (res.get("steps") or []) if str(s).strip()]
     app_name = str((res.get("app") or {}).get("name") or "").strip()
+    ver = verification.verify_desktop_result({**res, "engine": "freefall"})
+    verified = ver.get("status") == verification.VERIFIED
+    ok = raw_ok and verified
     if ok:
         summary = result
         if summary.lower().startswith("result:"):
@@ -1671,6 +1674,10 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
         if steps:
             shown = steps[-10:]
             reply += "\n\nActions:\n" + "\n".join(f"- {s}" for s in shown)
+    elif raw_ok and not verified:
+        detail = str(ver.get("detail") or "the outcome could not be independently confirmed")
+        reply = f"Freefall reported completion, but I couldn't independently verify it: {detail[:500]}"
+        error = detail
     else:
         detail = error or result or "unknown error"
         reply = f"I couldn't finish the task with Freefall: {detail[:500]}"
@@ -1679,6 +1686,9 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
             reply += "\n\nLast actions:\n" + "\n".join(f"- {s}" for s in shown)
     return {
         "ok": ok,
+        "raw_ok": raw_ok,
+        "verified": verified,
+        "verification": ver,
         "reply": reply,
         "model": provider,
         "error": "" if ok else (error or result or "Freefall failed.")[:500],
@@ -1722,25 +1732,36 @@ async def _run_pc_control(rec: dict[str, Any], task: str, name: str) -> dict[str
         provider=provider,
         on_update=on_update,
     )
-    ok = bool(res.get("ok"))
+    raw_ok = bool(res.get("ok"))
     result = str(res.get("result") or "").strip()
     error = str(res.get("error") or "").strip()
     steps = [str(s) for s in (res.get("steps") or []) if str(s).strip()]
+    ver = verification.verify_desktop_result({**res, "engine": "agent_s3"})
+    verified = ver.get("status") == verification.VERIFIED
+    ok = raw_ok and verified
     if ok:
         reply = result or "Done - I completed the task on the PC through Agent S3."
         if steps:
             shown = steps[-14:]
             reply += "\n\nActions:\n" + "\n".join(f"- {s}" for s in shown)
+    elif raw_ok and not verified:
+        detail = str(ver.get("detail") or "the outcome could not be independently confirmed")
+        reply = f"Agent S3 reported completion, but I couldn't independently verify it: {detail[:500]}"
+        error = detail
     else:
         detail = error or result or "unknown error"
         reply = f"I couldn't finish the task on the PC with Agent S3: {detail[:500]}"
     return {
         "ok": ok,
+        "raw_ok": raw_ok,
+        "verified": verified,
+        "verification": ver,
         "reply": reply,
         "model": provider,
         "error": "" if ok else (error or result or "Agent S3 failed.")[:500],
         "result": result,
         "steps": steps,
+        "engine": "agent_s3",
     }
 
 
@@ -2027,6 +2048,8 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
         rec["reply"] = res.get("reply") or ""
         rec["model"] = res.get("model") or rec.get("model") or ""
         rec["error"] = res.get("error") or ""
+        rec["verification"] = res.get("verification")
+        rec["verified"] = bool(res.get("verified"))
         rec["status"] = "done" if ok else "failed"
     except asyncio.CancelledError:
         rec["status"] = "failed"

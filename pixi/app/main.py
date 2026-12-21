@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification
 from . import audio as audio_mod
 from . import speech
 
@@ -1474,6 +1474,11 @@ async def voice_verify(audio: UploadFile = File(...), token: str = Header("", al
     raw = await audio.read()
     import asyncio
 
+    if verification.voice_replay_suspected(raw):
+        return {"ok": False, "reason": "replay_suspected",
+                "detail": "This recording was already used. Speak a fresh phrase to unlock.",
+                "speaker": None, "score": None, "scores": [],
+                "needs_setup": not voice.any_voice()}
     # Validate/normalize the upload before speaker scoring; silence rejection
     # is disabled here so the existing voiceprint check semantics are kept.
     prepared = await asyncio.to_thread(audio_mod.process_audio, raw, trim=False,
@@ -1485,9 +1490,11 @@ async def voice_verify(audio: UploadFile = File(...), token: str = Header("", al
     result = await asyncio.to_thread(voice.verify, prepared.get("normalized_wav") or raw)
     result["needs_setup"] = not voice.any_voice()
     if result.get("ok"):
+        verification.note_voice_sample(raw)
         stage = "full"
         result["token"] = issue_token(result.get("speaker") or "owner", stage)
         result["stage"] = stage
+        result["strong_confirmation_required_for_high_risk"] = True
     return result
 
 
@@ -2110,6 +2117,11 @@ async def chat_voice(
     raw = await audio.read()
     import asyncio
 
+    if verification.voice_replay_suspected(raw):
+        return {"ok": False, "reason": "replay_suspected",
+                "detail": "This recording was already used. Speak a fresh phrase.",
+                "speaker": None, "scores": [],
+                "audio": audio_mod.audio_metadata({})}
     prepared = await asyncio.to_thread(audio_mod.process_audio, raw)
     if not prepared.get("ok"):
         return {"ok": False, "reason": prepared.get("error") or "bad_audio",
@@ -2819,7 +2831,10 @@ def tool_runs(limit: int = 40, token: str = Header("", alias="X-Pixi-Token")) ->
     gated(token)
     with db.connect() as conn:
         rows = conn.execute(
-            "select id, tool, args, decision, status, output, created_at from tool_runs order by id desc limit ?",
+            "select id, request_id, tool, args, decision, permission, risk, "
+            "approval_id, approval_status, status, verification_status, output, "
+            "error, created_at, started_at, finished_at "
+            "from tool_runs order by id desc limit ?",
             (min(limit, 200),),
         ).fetchall()
     return {"ok": True, "runs": [dict(r) for r in rows]}
@@ -2830,16 +2845,34 @@ def tool_runs(limit: int = 40, token: str = Header("", alias="X-Pixi-Token")) ->
 # --------------------------------------------------------------------------- #
 class ApprovalIn(BaseModel):
     approved: bool
+    confirmation: str = ""
 
 
 @app.post("/api/approvals/{approval_id}")
 async def decide_approval(approval_id: str, body: ApprovalIn,
                           token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
-    ok = tools.resolve_approval(approval_id, body.approved)
-    await events.broadcast({"type": "approval.resolved", "id": approval_id,
-                            "approved": body.approved})
-    return {"ok": ok, "approved": body.approved}
+    ok = tools.resolve_approval(approval_id, body.approved, confirmation=body.confirmation)
+    if not ok and body.approved:
+        with db.connect() as conn:
+            row = conn.execute(
+                "select risk, status, expires_at from approvals where id=?",
+                (approval_id,),
+            ).fetchone()
+        if not row:
+            return {"ok": False, "approved": False, "error": "Approval request not found or already resolved."}
+        if row["status"] == "expired" or (row["expires_at"] and int(row["expires_at"]) < db.now()):
+            return {"ok": False, "approved": False, "expired": True,
+                    "error": "Approval request expired. Re-run the action to request a new approval."}
+        if row["status"] == "pending" and verification.policy.is_high_risk(row["risk"]):
+            return {"ok": False, "approved": False, "confirmation_required": True,
+                    "error": verification.confirmation_hint(approval_id, row["risk"]) or
+                             "Stronger confirmation is required for this high-risk action."}
+        return {"ok": False, "approved": False, "error": "Approval request could not be resolved."}
+    if ok:
+        await events.broadcast({"type": "approval.resolved", "id": approval_id,
+                                "approved": body.approved})
+    return {"ok": ok, "approved": bool(body.approved) if ok else False}
 
 
 # --------------------------------------------------------------------------- #

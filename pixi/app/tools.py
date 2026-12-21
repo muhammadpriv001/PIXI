@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import HOME, ROOT, SCREENSHOTS, TOOL_TIMEOUT, safe_roots
-from . import db, policy
+from . import db, policy, verification
 
 # --------------------------------------------------------------------------- #
 # safety
@@ -59,6 +59,76 @@ def classify(command: str, cwd: str | None = None) -> tuple[str, str]:
     """Classify a shell command using the central PIXI policy."""
     d = policy.classify_command(command, home=HOME, cwd=cwd, allowed_roots=safe_roots())
     return d.level, d.reason
+
+
+def classify_action(name: str, args: dict[str, Any] | None = None) -> tuple[str, str, str]:
+    """Return ``(decision, reason, risk)`` for one tool invocation.
+
+    The decision preserves the existing allow/ask/deny contract.  The risk
+    category is an explicit, independent classification used for stronger
+    confirmation and audit logging.
+    """
+    a = args or {}
+    tool = str(name or "")
+    decision, reason = "allow", ""
+    if tool == "run_powershell":
+        decision, reason = classify(str(a.get("command", "")), a.get("cwd"))
+    elif tool == "read_file":
+        d = policy.check_read(str(a.get("path", "")), HOME, safe_roots())
+        decision, reason = d.level, d.reason
+    elif tool == "list_directory":
+        d = policy.check_read(str(a.get("path", str(HOME))), HOME, safe_roots())
+        decision, reason = d.level, d.reason
+    elif tool == "write_file":
+        d = policy.check_write(str(a.get("path", "")), HOME, safe_roots())
+        if d.level == policy.DENY:
+            decision, reason = policy.DENY, d.reason
+        else:
+            decision, reason = "ask", "This writes a file on disk."
+    elif tool == "pc_control":
+        d = policy.classify_automation_task(str(a.get("task", "")))
+        decision, reason = d.level, d.reason
+    elif tool == "run_opencode":
+        decision, reason = "ask", "This hands a multi-step task to the coding agent."
+    elif tool == "send_keys":
+        decision, reason = "ask", "This types or presses keys in the active window."
+    elif tool == "open_app":
+        d = policy.check_open(str(a.get("target", "")), HOME, safe_roots())
+        decision, reason = d.level, d.reason
+    elif tool == "screenshot":
+        decision, reason = "allow", ""
+    elif tool in ("secondbrain_status", "secondbrain_search", "secondbrain_read",
+                  "secondbrain_list", "ink_clear"):
+        decision, reason = "allow", ""
+    elif tool == "secondbrain_write":
+        decision, reason = "ask", "This writes a note into the second-brain vault."
+    elif tool == "jobs_create":
+        decision, reason = "ask", "This schedules a persistent background job."
+    elif tool in ("jobs_list", "jobs_cancel", "jobs_run"):
+        decision, reason = "allow", ""
+    elif tool == "ink_draw":
+        decision, reason = "allow", ""
+    elif tool == "mcp_call":
+        decision, reason = "ask", "This calls a tool on an external MCP server."
+    elif tool in ("mcp_list_tools", "mcp_servers", "skill_list", "skill_read"):
+        decision, reason = "allow", ""
+    elif tool in ("whatsapp_send", "whatsapp_schedule"):
+        decision, reason = "ask", "This sends an external WhatsApp message."
+    elif tool in ("whatsapp_contacts", "whatsapp_scheduled"):
+        if tool == "whatsapp_scheduled" and str(a.get("action") or "").lower() == "cancel":
+            decision, reason = "ask", "This cancels a scheduled external message."
+        else:
+            decision, reason = "allow", ""
+    elif tool == "remember":
+        decision, reason = "allow", ""
+    elif tool == "recall":
+        decision, reason = "allow", ""
+    risk = policy.tool_risk(tool, a)
+    if decision == policy.DENY:
+        # A denied action is never softened by a lower risk category.
+        if risk == policy.RISK_READ_ONLY:
+            risk = policy.RISK_SECURITY_SENSITIVE
+    return decision, reason, risk
 
 
 def _allowed_path(raw: str, must_exist: bool = False, write: bool = False) -> Path:
@@ -158,46 +228,102 @@ async def stop_cleanup_task() -> None:
 
 
 async def request_approval(tool: str, args: dict[str, Any], reason: str,
-                           timeout: int = 180) -> tuple[bool, str]:
+                           timeout: int = 180, risk: str = "") -> tuple[bool, str]:
+    """Ask the user to approve one exact, fingerprinted action.
+
+    The approval is bound to the tool name and exact arguments via a
+    fingerprint and expires automatically.  High-risk actions additionally
+    require a PIN or a per-approval typed phrase (never just a replayed voice
+    recording) when ``resolve_approval`` is called.
+    """
     aid = db.uid()
+    risk = str(risk or policy.tool_risk(tool, args or {}))
+    fingerprint = verification.action_fingerprint(tool, args or {})
+    safe_args = verification.redact_data(args or {})
+    expires_ts = time.time() + max(0.0, float(timeout))
     event = asyncio.Event()
-    _PENDING[aid] = {"event": event, "status": "pending", "id": aid}
+    _PENDING[aid] = {
+        "event": event, "status": "pending", "id": aid, "tool": tool,
+        "args": safe_args, "fingerprint": fingerprint, "risk": risk,
+        "expires_at": expires_ts,
+    }
     with db.connect() as conn:
         conn.execute(
-            "insert into approvals(id,tool,args,reason,status,created_at) values(?,?,?,?,?,?)",
-            (aid, tool, json.dumps(args, ensure_ascii=False)[:8000], reason, "pending", db.now()),
+            "insert into approvals(id,tool,args,reason,risk,fingerprint,status,created_at,expires_at) "
+            "values(?,?,?,?,?,?,?,?,?)",
+            (aid, tool, json.dumps(safe_args, ensure_ascii=False)[:8000], reason, risk,
+             fingerprint, "pending", db.now(), int(expires_ts)),
         )
+    requires_confirmation = policy.is_high_risk(risk)
+    hint = verification.confirmation_hint(aid, risk) if requires_confirmation else ""
     try:
         from .events import broadcast
 
         await broadcast({"type": "approval", "id": aid, "tool": tool,
-                         "args": args, "reason": reason})
+                         "args": safe_args, "reason": reason, "risk": risk,
+                         "requires_confirmation": requires_confirmation,
+                         "confirmation_hint": hint})
     except Exception:
         pass
     try:
-        await asyncio.wait_for(event.wait(), timeout=timeout)
+        await asyncio.wait_for(event.wait(), timeout=max(0.001, timeout))
     except asyncio.TimeoutError:
         _PENDING.pop(aid, None)
         with db.connect() as conn:
-            conn.execute("update approvals set status='expired', decided_at=? where id=?", (db.now(), aid))
+            conn.execute(
+                "update approvals set status='expired', decided_at=? where id=? and status='pending'",
+                (db.now(), aid),
+            )
         return False, "expired"
     item = _PENDING.pop(aid, {"status": "denied"})
     return item.get("status") == "approved", item.get("status", "denied")
 
 
-def resolve_approval(aid: str, approved: bool) -> bool:
+def resolve_approval(aid: str, approved: bool, confirmation: str = "") -> bool:
+    """Resolve one pending approval, enforcing expiry, binding and confirmation."""
     item = _PENDING.get(aid)
+    now_ts = time.time()
     if not item:
+        # Already decided or expired/unknown.
+        with db.connect() as conn:
+            row = conn.execute(
+                "select status, expires_at, risk from approvals where id=?", (aid,)
+            ).fetchone()
+            if row and row["status"] == "pending" and row["expires_at"] and float(row["expires_at"]) <= now_ts:
+                conn.execute(
+                    "update approvals set status='expired', decided_at=? where id=?",
+                    (db.now(), aid),
+                )
+        return False
+    if item.get("expires_at") and float(item["expires_at"]) <= now_ts:
+        item["status"] = "expired"
+        _PENDING.pop(aid, None)
         with db.connect() as conn:
             conn.execute(
-                "update approvals set status=?, decided_at=? where id=? and status='pending'",
-                ("approved" if approved else "denied", db.now(), aid),
+                "update approvals set status='expired', decided_at=? where id=? and status='pending'",
+                (db.now(), aid),
             )
+        item["event"].set()
         return False
-    item["status"] = "approved" if approved else "denied"
+    risk = str(item.get("risk") or "")
+    confirmed_by = ""
+    if approved:
+        ok_conf, confirmed_by = verification.verify_confirmation(aid, risk, confirmation)
+        if not ok_conf:
+            # Keep the approval pending so the user can supply the right
+            # confirmation; the action has not been authorized.
+            return False
+    status = "approved" if approved else "denied"
+    if approved and not confirmed_by:
+        confirmed_by = "user"
+    item["status"] = status
+    item["confirmed_by"] = confirmed_by
     with db.connect() as conn:
-        conn.execute("update approvals set status=?, decided_at=? where id=?",
-                     (item["status"], db.now(), aid))
+        conn.execute(
+            "update approvals set status=?, decided_at=?, confirmed_at=?, confirmed_by=? where id=?",
+            (status, db.now(), db.now() if approved else None,
+             confirmed_by if approved else "user", aid),
+        )
     item["event"].set()
     return True
 
@@ -205,7 +331,8 @@ def resolve_approval(aid: str, approved: bool) -> bool:
 def pending_approvals() -> list[dict[str, Any]]:
     with db.connect() as conn:
         rows = conn.execute(
-            "select id, tool, args, reason, status, created_at from approvals where status='pending' order by created_at desc limit 20"
+            "select id, tool, args, reason, risk, status, created_at, expires_at "
+            "from approvals where status='pending' order by created_at desc limit 20"
         ).fetchall()
     return [dict(r) for r in rows]
 
@@ -607,78 +734,199 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+def _action_label(name: str, args: dict[str, Any]) -> str:
+    for key in ("command", "target", "path", "task", "prompt", "text", "query",
+                "to", "job_id", "tool", "name"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return f"{name}: {val.strip()[:240]}"
+    return str(name)
+
+
+def _result_output(result: dict[str, Any]) -> str:
+    for key in ("output", "stdout", "result", "reply", "content", "message"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip():
+            return val[:20000]
+    return ""
+
+
+def _audit_insert(*, request_id: str, tool: str, args: dict[str, Any], decision: str,
+                  risk: str, approval_id: str, approval_status: str,
+                  status: str, started_at: float) -> int | None:
+    try:
+        safe_args = verification.redact_data(args or {})
+        with db.connect() as conn:
+            cur = conn.execute(
+                "insert into tool_runs(request_id,tool,args,decision,permission,risk,"
+                "approval_id,approval_status,status,created_at,started_at) "
+                "values(?,?,?,?,?,?,?,?,?,?,?)",
+                (request_id, tool, json.dumps(safe_args, ensure_ascii=False)[:8000],
+                 decision, decision, risk, approval_id, approval_status, status,
+                 db.now(), int(started_at)),
+            )
+            return cur.lastrowid
+    except Exception:
+        return None
+
+
+def _audit_update(run_id: int | None, *, status: str, result: Any,
+                  verification_result: dict[str, Any], error: str = "",
+                  approval_id: str = "", approval_status: str = "",
+                  finished_at: float | None = None) -> None:
+    if not run_id:
+        return
+    try:
+        safe_result = verification.redact_data(result if isinstance(result, dict) else {"value": result})
+        out = _result_output(safe_result if isinstance(safe_result, dict) else {})
+        with db.connect() as conn:
+            conn.execute(
+                "update tool_runs set status=?, execution_result=?, verification=?, "
+                "verification_status=?, output=?, error=?, "
+                "approval_id=case when ? != '' then ? else approval_id end, "
+                "approval_status=case when ? != '' then ? else approval_status end, "
+                "finished_at=? where id=?",
+                (status,
+                 json.dumps(safe_result, ensure_ascii=False, default=str)[:20000],
+                 json.dumps(verification_result, ensure_ascii=False, default=str)[:8000],
+                 str(verification_result.get("status") or ""),
+                 out[:20000], str(error or "")[:4000],
+                 approval_id, approval_id, approval_status, approval_status,
+                 int(finished_at or time.time()), run_id),
+            )
+    except Exception:
+        pass
+
+
+def _latest_approval_id(tool: str, fingerprint: str) -> str:
+    try:
+        with db.connect() as conn:
+            row = conn.execute(
+                "select id from approvals where tool=? and fingerprint=? "
+                "order by rowid desc limit 1",
+                (tool, fingerprint),
+            ).fetchone()
+        return str(row["id"]) if row else ""
+    except Exception:
+        return ""
+
+
+def _build_result(name: str, args: dict[str, Any], *, raw: dict[str, Any],
+                  ver: dict[str, Any], started_at: float, finished_at: float,
+                  request_id: str, decision: str, risk: str,
+                  approval_id: str = "", approval_status: str = "") -> dict[str, Any]:
+    ver_status = str(ver.get("status") or verification.UNCERTAIN)
+    confirmed = bool(raw.get("ok")) and ver_status == verification.VERIFIED
+    error = ""
+    if not confirmed:
+        error = str(raw.get("error") or raw.get("reason") or "").strip()
+        if not error or ver_status != verification.FAILED:
+            error = str(ver.get("detail") or error or "Action was not verified.")
+    structured = dict(raw)
+    structured.update({
+        "ok": confirmed,
+        "tool": name,
+        "action": _action_label(name, args),
+        "status": ver_status,
+        "output": _result_output(raw),
+        "error": error,
+        "verification": ver,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "request_id": request_id,
+        "permission": decision,
+        "risk": risk,
+        "approval_id": approval_id,
+        "approval_status": approval_status,
+    })
+    if raw.get("ok") is not None:
+        structured["raw_ok"] = bool(raw.get("ok"))
+    return structured
+
+
 async def execute(name: str, args: dict[str, Any], persona_id: str = "pixi",
                   auto_approve: bool = False) -> dict[str, Any]:
-    args = args or {}
-    decision, reason = "allow", ""
-    if name == "run_powershell":
-        decision, reason = classify(str(args.get("command", "")), args.get("cwd"))
-    elif name == "read_file":
-        d = policy.check_read(str(args.get("path", "")), HOME, safe_roots())
-        decision, reason = d.level, d.reason
-    elif name == "list_directory":
-        d = policy.check_read(str(args.get("path", str(HOME))), HOME, safe_roots())
-        decision, reason = d.level, d.reason
-    elif name == "write_file":
-        d = policy.check_write(str(args.get("path", "")), HOME, safe_roots())
-        if d.level == policy.DENY:
-            decision, reason = policy.DENY, d.reason
-        else:
-            decision, reason = "ask", "This writes a file on disk."
-    elif name == "pc_control":
-        d = policy.classify_automation_task(str(args.get("task", "")))
-        decision, reason = d.level, d.reason
-    elif name == "run_opencode":
-        decision, reason = "ask", "This hands a multi-step task to the coding agent."
-    elif name == "send_keys":
-        decision, reason = "ask", "This types or presses keys in the active window."
-    elif name == "open_app":
-        d = policy.check_open(str(args.get("target", "")), HOME, safe_roots())
-        decision, reason = d.level, d.reason
-    elif name == "screenshot":
-        decision, reason = "allow", ""
-    elif name in ("secondbrain_status", "secondbrain_search", "secondbrain_read", "secondbrain_list", "ink_clear"):
-        decision, reason = "allow", ""
-    elif name == "secondbrain_write":
-        decision, reason = "ask", "This writes a note into the second-brain vault."
-    elif name == "jobs_create":
-        decision, reason = "ask", "This schedules a persistent background job."
-    elif name in ("jobs_list", "jobs_cancel", "jobs_run"):
-        decision, reason = "allow", ""
-    elif name == "ink_draw":
-        decision, reason = "allow", ""
-    elif name == "mcp_call":
-        decision, reason = "ask", "This calls a tool on an external MCP server."
-    elif name in ("mcp_list_tools", "mcp_servers", "skill_list", "skill_read"):
-        decision, reason = "allow", ""
-    elif name in ("whatsapp_send", "whatsapp_schedule", "whatsapp_contacts", "whatsapp_scheduled"):
-        decision, reason = "allow", ""
+    args = args if isinstance(args, dict) else {}
+    started_ts = time.time()
+    request_id = db.uid()
+    decision, reason, risk = classify_action(name, args)
+    approval_id = ""
+    approval_status = "not_required" if decision == "allow" else "pending"
 
+    # Denied actions are recorded and never executed, even when an internal
+    # caller passed auto_approve or the LLM requested it in its arguments.
     if decision == "deny":
-        return {"ok": False, "blocked": True, "reason": reason}
-    approved_flag = auto_approve
-    if decision == "ask" and not auto_approve:
-        approved, status = await request_approval(name, args, reason)
-        if not approved:
-            return {"ok": False, "cancelled": True, "reason": f"User {status} the action."}
-        approved_flag = True
-
-    safe_args = policy.redact_args(args)
-    with db.connect() as conn:
-        cur = conn.execute(
-            "insert into tool_runs(tool,args,decision,status,created_at) values(?,?,?,?,?)",
-            (name, json.dumps(safe_args, ensure_ascii=False)[:8000], decision, "running", db.now()),
+        raw = {"ok": False, "blocked": True, "reason": reason, "error": reason}
+        ver = verification.verify_tool_result(name, args, raw)
+        finished_ts = time.time()
+        run_id = _audit_insert(
+            request_id=request_id, tool=name, args=args, decision=decision, risk=risk,
+            approval_id="", approval_status="denied", status=verification.NOT_EXECUTED,
+            started_at=started_ts,
         )
-        run_id = cur.lastrowid
+        result = _build_result(
+            name, args, raw=raw, ver=ver, started_at=started_ts, finished_at=finished_ts,
+            request_id=request_id, decision=decision, risk=risk,
+            approval_status="denied",
+        )
+        _audit_update(run_id, status=verification.NOT_EXECUTED, result=result, verification_result=ver,
+                      error=reason, finished_at=finished_ts)
+        return result
+
+    approved_flag = bool(auto_approve)
+    if decision == "ask":
+        if auto_approve:
+            approval_status = "auto_granted"
+        else:
+            approved_flag = False
+            approved, status = await request_approval(name, args, reason, risk=risk)
+            approval_status = str(status)
+            approval_id = _latest_approval_id(name, verification.action_fingerprint(name, args))
+            if not approved:
+                raw = {"ok": False, "cancelled": True,
+                       "reason": f"User {status} the action.",
+                       "error": f"Approval {status}."}
+                ver = verification.verify_tool_result(name, args, raw)
+                finished_ts = time.time()
+                run_id = _audit_insert(
+                    request_id=request_id, tool=name, args=args, decision=decision, risk=risk,
+                    approval_id=approval_id, approval_status=approval_status,
+                    status=verification.NOT_EXECUTED, started_at=started_ts,
+                )
+                result = _build_result(
+                    name, args, raw=raw, ver=ver, started_at=started_ts,
+                    finished_at=finished_ts, request_id=request_id, decision=decision,
+                    risk=risk, approval_id=approval_id, approval_status=approval_status,
+                )
+                _audit_update(run_id, status=verification.NOT_EXECUTED, result=result,
+                              verification_result=ver, error=result.get("error", ""),
+                              approval_id=approval_id, approval_status=approval_status,
+                              finished_at=finished_ts)
+                return result
+            approved_flag = True
+
+    run_id = _audit_insert(
+        request_id=request_id, tool=name, args=args, decision=decision, risk=risk,
+        approval_id=approval_id, approval_status=approval_status,
+        status="running", started_at=started_ts,
+    )
     try:
-        result = await _dispatch(name, args, persona_id, approved=approved_flag)
-        status = "ok" if result.get("ok") else "error"
+        raw_result = await _dispatch(name, args, persona_id, approved=approved_flag)
+        if not isinstance(raw_result, dict):
+            raw_result = {"ok": bool(raw_result), "output": raw_result}
     except Exception as exc:
-        result = {"ok": False, "error": str(exc)}
-        status = "error"
-    with db.connect() as conn:
-        conn.execute("update tool_runs set status=?, output=? where id=?",
-                     (status, json.dumps(result, ensure_ascii=False, default=str)[:20000], run_id))
+        raw_result = {"ok": False, "error": str(exc)}
+    ver = verification.verify_tool_result(name, args, raw_result)
+    finished_ts = time.time()
+    result = _build_result(
+        name, args, raw=raw_result, ver=ver, started_at=started_ts,
+        finished_at=finished_ts, request_id=request_id, decision=decision,
+        risk=risk, approval_id=approval_id, approval_status=approval_status,
+    )
+    _audit_update(run_id, status=str(ver.get("status") or "uncertain"), result=result,
+                  verification_result=ver, error=result.get("error", ""),
+                  approval_id=approval_id, approval_status=approval_status,
+                  finished_at=finished_ts)
     return result
 
 

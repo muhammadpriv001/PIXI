@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-5.2.4-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.2.5-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -50,25 +50,26 @@ PIXI Version 5.1.0 incorporates several design ideas from [Jarvis](https://githu
 ## Table of Contents
 
 1. [What is PIXI?](#what-is-pixi)
-2. [What's new in Version 5.2.4](#whats-new-in-version-524)
-3. [What's new in Version 5.2.3](#whats-new-in-version-523)
-4. [What's new in Version 5.2.2](#whats-new-in-version-522)
-5. [What's new in Version 5.2.1](#whats-new-in-version-521)
-6. [What's new in Version 5.2.0](#whats-new-in-version-520)
-7. [What's new in Version 5.0.0](#whats-new-in-version-500)
-8. [The PIXI brain – how it thinks](#the-pixi-brain--how-it-thinks)
-9. [Sessions – one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
-10. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
-11. [Features](#features)
-12. [AR / VR HUD mode](#ar--vr-hud-mode)
-13. [Desktop automation with Freefall](#desktop-automation-with-freefall)
-14. [Install & run on Windows](#install--run-on-windows)
-15. [Configuration](#configuration)
-16. [First run](#first-run)
-17. [Useful commands](#useful-commands)
-18. [Troubleshooting](#troubleshooting)
-19. [Project layout](#project-layout)
-20. [Version](#version)
+2. [What's new in Version 5.2.5](#whats-new-in-version-525)
+3. [What's new in Version 5.2.4](#whats-new-in-version-524)
+4. [What's new in Version 5.2.3](#whats-new-in-version-523)
+5. [What's new in Version 5.2.2](#whats-new-in-version-522)
+6. [What's new in Version 5.2.1](#whats-new-in-version-521)
+7. [What's new in Version 5.2.0](#whats-new-in-version-520)
+8. [What's new in Version 5.0.0](#whats-new-in-version-500)
+9. [The PIXI brain – how it thinks](#the-pixi-brain--how-it-thinks)
+10. [Sessions – one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
+11. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
+12. [Features](#features)
+13. [AR / VR HUD mode](#ar--vr-hud-mode)
+14. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+15. [Install & run on Windows](#install--run-on-windows)
+16. [Configuration](#configuration)
+17. [First run](#first-run)
+18. [Useful commands](#useful-commands)
+19. [Troubleshooting](#troubleshooting)
+20. [Project layout](#project-layout)
+21. [Version](#version)
 
 ---
 
@@ -99,6 +100,95 @@ routing brain, a manager, and isolated worker brains.
   fallback when Freefall is unavailable.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
+
+---
+
+## What's new in Version 5.2.5
+
+Version 5.2.5 strengthens **action verification, permissions and security**. PIXI now
+independently verifies what a tool actually did before reporting success, classifies
+every action with an explicit risk category, binds approvals to the exact tool call
+with expiry and single-use rules, records a redacted audit trail, and rejects replayed
+voice recordings as proof of identity. Existing allow/ask/deny behavior, tools,
+orchestration and desktop automation remain compatible.
+
+### Independent action verification (`pixi/app/verification.py`)
+
+- **Uniform tool results:** every tool execution returns a structured result with
+  `ok`, `tool`, `action`, `status`, `output`, `error`, `verification`, `started_at`
+  and `finished_at`.
+- **Distinct outcomes:** verification separates `verified`, `uncertain`, `failed`,
+  `not_executed` and `awaiting_approval`. `ok` is true only when the action was
+  independently verified; a handler claiming success, an uncertain check, a denied
+  action or an expired/rejected approval never reports success.
+- **Independent evidence:** files are verified by read-back/existence checks, shell
+  commands by exit status and output/effect checks, and desktop automation by the
+  Freefall/Agent S3 engine evidence. When verification evidence is unavailable the
+  result is `uncertain`, not success.
+- **Agent reporting:** Freefall control, PC control and character tasks carry
+  `verified`, `verification` and `raw_ok` so downstream task reporting only marks
+  work successful after verification passes.
+
+### Explicit risk categories and permissions (`pixi/app/policy.py`, `pixi/app/tools.py`)
+
+- **Existing allow/ask/deny decisions are preserved.** New explicit risk categories
+  classify each invocation as `read_only`, `reversible`, `destructive`,
+  `security_sensitive`, `financial_external` or `system_modification`.
+- **High-risk actions:** `destructive`, `security_sensitive`, `financial_external`
+  and `system_modification` actions require stronger confirmation.
+  Denials remain final: model/LLM-supplied approval fields, extra arguments or
+  `auto_approve` flags cannot override a deny or skip approval for ask actions.
+- **Coverage:** read-only commands, file creation, file deletion, software installs,
+  admin/elevated commands, denied commands, WhatsApp sends/schedules and PC-control
+  tasks are classified and routed through the same policy path.
+
+### Bound, expiring approvals (`pixi/app/tools.py`)
+
+- **Exact-call binding:** each approval stores a fingerprint of the tool name and
+  arguments plus its risk category. Approving one command cannot authorize a
+  different command, even with the same tool.
+- **Single-use and expiry:** approvals expire automatically (and are rejected after
+  expiry) and are consumed on use; rejected or expired approvals are never executed.
+- **Stronger confirmation:** high-risk approvals require either the configured PIN
+  or a typed per-approval phrase (`CONFIRM <last 6 characters of the approval ID>`).
+  Approvals still pass through `request_approval` / `resolve_approval` and the
+  existing API/UI flow.
+
+### Redacted audit logging and schema v4 (`pixi/app/db.py`, `pixi/app/main.py`)
+
+- **SQLite schema v4 migration** safely upgrades existing databases (after the
+  automatic backup) and adds audit fields to `tool_runs` and `approvals`:
+  request ID, tool, redacted arguments, permission/decision, risk, approval ID/status,
+  execution result, verification status, error and start/finish timestamps.
+  The migration is idempotent and handles legacy databases without the new columns.
+- **Secret redaction:** passwords, tokens, API keys and similar values are redacted
+  before being stored in audit rows or approval records; raw secrets are never
+  persisted in the audit trail.
+- **APIs and UI:** `/api/tools/runs` exposes the extended audit fields,
+  `/api/approvals/{id}` accepts the confirmation value and reports
+  expired/confirmation-required errors, and the frontend approval card displays the
+  risk badge, confirmation input and errors while the tool-run list shows
+  verification/audit details.
+
+### Voice replay protection
+
+- Recorded voice samples are fingerprinted so replaying the same audio is rejected
+  by the voice endpoints instead of counting as fresh proof of identity.
+- MFCC + GMM speaker verification alone is not accepted for sensitive operations;
+  high-risk approvals require the PIN or typed per-approval phrase. Freshness and
+  replay checks complement, rather than replace, speaker verification.
+
+### Tests
+
+- Added `pixi/tests/test_action_safety.py` with acceptance coverage for explicit
+  risk categories, allow/ask/deny preservation, read-only commands, file creation,
+  file deletion, software installs, admin commands, denied commands, handler
+  claims that contradict reality, verification being unavailable, desktop-engine
+  verification, rejected/expired approvals, argument binding, high-risk phrase/PIN
+  confirmation, LLM-supplied approval fields, audit and approval redaction,
+  voice replay protection, and schema v4 migration including legacy v3 databases.
+- Total suite: **177 tests passing** (`unittest discover`) plus
+  `node --check static/app.js`. No new third-party dependencies were added.
 
 ---
 
@@ -1021,6 +1111,7 @@ sequenceDiagram
 | **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. Worker outputs are shown to the user and recorded in the manager's shared `team` context so follow-ups keep the teammate's result. |
 | **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box (New mode), the rendered office floor (Character Workspace), or the AR map card; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry, embeds them in the active mode's app area when possible, and clamps Freefall input to the rendered app-area bounds in all three modes. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
+| **Action safety, verification & audit** | Allow/ask/deny policy with explicit risk categories (`read_only`, `reversible`, `destructive`, `security_sensitive`, `financial_external`, `system_modification`), independent post-action verification (success is never reported without verified evidence), fingerprint-bound single-use expiring approvals with PIN/typed-phrase confirmation for high-risk actions, redacted SQLite audit trail (schema v4), and voice replay rejection. |
 | **AR / VR HUD** | Full-window camera-backed AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, zoomed map search, destination type-ahead, center navigation cue, compass, chin camera dropup, PC app dock, voice command, and phone sensor/camera pairing. The bottom-right box is multipurpose with three brain-selected modes: map, clipped app, and in-box Three.js visual. |
 | **AR navigation backend** | Distance-ordered nearby search (Photon, MapTiler, Nominatim, Overpass), OSRM bicycle routing with turn steps, IP location fallback, mode-aware OpenCode command brain with session history and nearby-place resolution, in-box visual create/edit/load jobs, Whisper voice transcription, and a local LAN phone relay on port `8767`. |
 | **Embedded app clipping** | Every mode (New, Character Workspace, AR) embeds apps with native `SetParent` window clipping inside that mode's rendered application area; AR no longer uses a separate DWM thumbnail/source window. |
@@ -1521,8 +1612,9 @@ PIXI/
    │  ├─ agent.py                  ← brain: decider orchestration, sessions, manager/director, workers, models
    │  ├─ orchestrator.py           ← central request coordination: categories, plans, persisted lifecycle, approvals, specialists, verification
    │  ├─ monitor.py                ← proactive background monitoring: deterministic checks, dedupe, quiet hours, autonomy, startup briefing
-   │  ├─ tools.py                  ← PC tool dispatch + cleanup loop
-   │  ├─ db.py                     ← SQLite storage (personas, turns, memories, tasks, settings), versioned migrations + backups
+   │  ├─ tools.py                  ← PC tool dispatch, approvals, verification integration + audit, cleanup loop
+   │  ├─ verification.py           ← independent outcome verification, redaction/fingerprints, PIN/phrase confirmation, voice replay guard
+   │  ├─ db.py                     ← SQLite storage (personas, turns, memories, tasks, audit), versioned migrations + backups
    │  ├─ memory.py                 ← transcript sessions, categories/provenance, hybrid recall, contradictions, intentions, compact context
    │  ├─ embeddings.py             ← optional local Sentence Transformers + built-in offline hashing embedding fallback
    │  ├─ characters.py             ← character generation (art, poses, persona)
@@ -1561,7 +1653,7 @@ PIXI/
    │  ├─ freefall/                 ← Freefall app data + screenshots
    │  ├─ freefall_runs/            ← Freefall run logs and artifacts
    │  └─ session_context/<key>/    ← generated rules.md + context.md per brain session
-   ├─ tests/                       ← unit tests (proactive monitor, memory upgrade, memory API, orchestrator, voice upgrade)
+   ├─ tests/                       ← unit tests (action safety, proactive monitor, memory upgrade, memory API, orchestrator, voice upgrade)
    ├─ requirements.txt
    ├─ package.json                 ← Electron + WhatsApp bridge dependencies
    ├─ run.cmd / run.ps1            ← Windows launcher
@@ -1572,9 +1664,16 @@ PIXI/
 
 ## Version
 
-**PIXI Version: 5.2.4**
+**PIXI Version: 5.2.5**
 
 - Local-first desktop AI companion for Windows
+- Action verification, permissions and security: structured independent verification
+  of every tool result (success only when verified; uncertain/failed/not-executed/
+  awaiting-approval states never report success), explicit risk categories on top of
+  allow/ask/deny, fingerprint-bound single-use expiring approvals with PIN or typed
+  phrase confirmation for high-risk actions, redacted schema v4 audit logging for
+  tools and approvals, voice replay rejection with strong confirmation for sensitive
+  operations, and verified Freefall/Agent S3 task reporting
 - Proactive intelligence: deterministic background monitoring for upcoming Google
   Calendar events, overdue intentions, failed background tasks, low battery/disk,
   local Git projects (uncommitted/unpushed/behind/conflicts with optional throttled

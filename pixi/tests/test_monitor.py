@@ -997,7 +997,7 @@ class MigrationTests(unittest.TestCase):
                 cols = {r["name"] for r in conn.execute(
                     "pragma table_info(monitor_notifications)"
                 ).fetchall()}
-            self.assertEqual(version, 3)
+            self.assertEqual(version, db.SCHEMA_VERSION)
             self.assertEqual(len(rows), 1)
             self.assertIn("monitor_notifications", tables)
             self.assertIn("monitor_state", tables)
