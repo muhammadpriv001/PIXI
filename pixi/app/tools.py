@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import HOME, ROOT, SCREENSHOTS, TOOL_TIMEOUT, safe_roots
-from . import db
+from . import db, policy
 
 # --------------------------------------------------------------------------- #
 # safety
@@ -55,35 +55,22 @@ ASK: list[tuple[str, str]] = [
 ]
 
 
-def classify(command: str) -> tuple[str, str]:
-    cmd = (command or "").strip()
-    low = cmd.lower()
-    for pattern, reason in DENY:
-        if re.search(pattern, low, re.IGNORECASE):
-            return "deny", reason
-    for pattern, reason in ASK:
-        if re.search(pattern, low, re.IGNORECASE):
-            return "ask", reason
-    if re.search(r"\b(rm|del|remove-item)\b", low):
-        return "ask", "This deletes files."
-    return "allow", ""
+def classify(command: str, cwd: str | None = None) -> tuple[str, str]:
+    """Classify a shell command using the central PIXI policy."""
+    d = policy.classify_command(command, home=HOME, cwd=cwd, allowed_roots=safe_roots())
+    return d.level, d.reason
 
 
-def _allowed_path(raw: str, must_exist: bool = False) -> Path:
-    p = Path(raw).expanduser()
-    if not p.is_absolute():
-        p = (HOME / p)
-    p = p.resolve()
+def _allowed_path(raw: str, must_exist: bool = False, write: bool = False) -> Path:
+    if write:
+        d = policy.check_write(raw, HOME, safe_roots())
+    else:
+        d = policy.check_read(raw, HOME, safe_roots())
+    if d.level == policy.DENY:
+        raise ValueError(d.reason)
+    p = policy.normalize_path(raw, HOME)
     if must_exist and not p.exists():
         raise ValueError(f"Path does not exist: {p}")
-    roots = [r for r in safe_roots()]
-    if not any(p == r or r in p.parents for r in roots):
-        raise ValueError(f"Path is outside the allowed folders: {p}")
-    low = str(p).lower()
-    blocked = ["id_rsa", "id_ed25519", ".npmrc", ".pypirc", "wallet.dat", "key4.db",
-               "logins.json", "cookies", "login data", "credentials", "\\sam", "\\security"]
-    if any(b in low for b in blocked):
-        raise ValueError("That file holds credentials and is off-limits.")
     return p
 
 
@@ -392,6 +379,7 @@ TOOLS: list[dict[str, Any]] = [
                     "prompt": {"type": "string", "description": "Complete, self-contained instruction."},
                     "cwd": {"type": "string", "description": "Project folder (defaults to the PIXI repo)."},
                     "model": {"type": "string", "description": "Optional provider/model."},
+                    "profile": {"type": "string", "description": "Optional model profile name (coding, background, fast, local, ...)."},
                 },
                 "required": ["prompt"],
             },
@@ -485,6 +473,137 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "whatsapp_transcribe",
+            "description": "Transcribe a WhatsApp voice message audio file using Groq Whisper API.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "audio_path": {"type": "string", "description": "Path to the audio file relative to the PIXI data directory."},
+                },
+                "required": ["audio_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "secondbrain_search",
+            "description": "Search the user's second-brain notes vault (markdown notes, research, projects).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "secondbrain_read",
+            "description": "Read one note from the second-brain vault by its relative path.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "secondbrain_list",
+            "description": "List notes in the second-brain vault (optionally inside a subfolder).",
+            "parameters": {
+                "type": "object",
+                "properties": {"sub": {"type": "string"}, "limit": {"type": "integer"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "secondbrain_write",
+            "description": "Create or update a note in the second-brain vault. The _raw evidence folder is read-only.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Relative path, e.g. _context/decisions.md"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "jobs_create",
+            "description": "Create a persistent background or scheduled job. Survives restarts; results are saved under data/jobs.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string", "description": "What PIXI should do when the job runs."},
+                    "name": {"type": "string"},
+                    "when_ts": {"type": "number", "description": "Unix timestamp for a one-off job."},
+                    "every_seconds": {"type": "integer", "description": "Repeat interval in seconds."},
+                    "daily_at": {"type": "string", "description": "Daily local time HH:MM."},
+                    "run_now": {"type": "boolean"},
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "jobs_list",
+            "description": "List scheduled and background jobs with their status and last result.",
+            "parameters": {"type": "object", "properties": {"include_disabled": {"type": "boolean"}}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "jobs_cancel",
+            "description": "Cancel/disable a background or scheduled job by id.",
+            "parameters": {
+                "type": "object",
+                "properties": {"job_id": {"type": "string"}},
+                "required": ["job_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ink_draw",
+            "description": "Show constrained ink annotations (arrows, boxes, highlights, labels, cards, lists, tables) or a step-by-step walkthrough on top of the user's screen. Coordinates are fractions 0..1.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["draw", "walkthrough"]},
+                    "title": {"type": "string"},
+                    "actions": {"type": "array", "items": {"type": "object"}},
+                    "steps": {"type": "array", "items": {"type": "object"}},
+                    "ttl": {"type": "number"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "ink_clear",
+            "description": "Clear the ink/walkthrough overlay from the screen.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
 ]
 
 
@@ -493,37 +612,66 @@ async def execute(name: str, args: dict[str, Any], persona_id: str = "pixi",
     args = args or {}
     decision, reason = "allow", ""
     if name == "run_powershell":
-        decision, reason = classify(str(args.get("command", "")))
+        decision, reason = classify(str(args.get("command", "")), args.get("cwd"))
+    elif name == "read_file":
+        d = policy.check_read(str(args.get("path", "")), HOME, safe_roots())
+        decision, reason = d.level, d.reason
+    elif name == "list_directory":
+        d = policy.check_read(str(args.get("path", str(HOME))), HOME, safe_roots())
+        decision, reason = d.level, d.reason
+    elif name == "write_file":
+        d = policy.check_write(str(args.get("path", "")), HOME, safe_roots())
+        if d.level == policy.DENY:
+            decision, reason = policy.DENY, d.reason
+        else:
+            decision, reason = "ask", "This writes a file on disk."
     elif name == "pc_control":
-        decision, reason = "allow", ""
+        d = policy.classify_automation_task(str(args.get("task", "")))
+        decision, reason = d.level, d.reason
     elif name == "run_opencode":
         decision, reason = "ask", "This hands a multi-step task to the coding agent."
     elif name == "send_keys":
         decision, reason = "ask", "This types or presses keys in the active window."
-    elif name == "write_file":
-        decision, reason = "ask", "This writes a file on disk."
     elif name == "open_app":
-        decision, reason = "allow", ""
+        d = policy.check_open(str(args.get("target", "")), HOME, safe_roots())
+        decision, reason = d.level, d.reason
     elif name == "screenshot":
+        decision, reason = "allow", ""
+    elif name in ("secondbrain_status", "secondbrain_search", "secondbrain_read", "secondbrain_list", "ink_clear"):
+        decision, reason = "allow", ""
+    elif name == "secondbrain_write":
+        decision, reason = "ask", "This writes a note into the second-brain vault."
+    elif name == "jobs_create":
+        decision, reason = "ask", "This schedules a persistent background job."
+    elif name in ("jobs_list", "jobs_cancel", "jobs_run"):
+        decision, reason = "allow", ""
+    elif name == "ink_draw":
+        decision, reason = "allow", ""
+    elif name == "mcp_call":
+        decision, reason = "ask", "This calls a tool on an external MCP server."
+    elif name in ("mcp_list_tools", "mcp_servers", "skill_list", "skill_read"):
         decision, reason = "allow", ""
     elif name in ("whatsapp_send", "whatsapp_schedule", "whatsapp_contacts", "whatsapp_scheduled"):
         decision, reason = "allow", ""
 
     if decision == "deny":
         return {"ok": False, "blocked": True, "reason": reason}
+    approved_flag = auto_approve
     if decision == "ask" and not auto_approve:
         approved, status = await request_approval(name, args, reason)
         if not approved:
             return {"ok": False, "cancelled": True, "reason": f"User {status} the action."}
+        approved_flag = True
 
+    safe_args = policy.redact_args(args)
     with db.connect() as conn:
         cur = conn.execute(
             "insert into tool_runs(tool,args,decision,status,created_at) values(?,?,?,?,?)",
-            (name, json.dumps(args, ensure_ascii=False)[:8000], decision, "running", db.now()),
+            (name, json.dumps(safe_args, ensure_ascii=False)[:8000], decision, "running", db.now()),
         )
         run_id = cur.lastrowid
     try:
-        result = await _dispatch(name, args, persona_id)
+        result = await _dispatch(name, args, persona_id, approved=approved_flag)
         status = "ok" if result.get("ok") else "error"
     except Exception as exc:
         result = {"ok": False, "error": str(exc)}
@@ -534,7 +682,8 @@ async def execute(name: str, args: dict[str, Any], persona_id: str = "pixi",
     return result
 
 
-async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[str, Any]:
+async def _dispatch(name: str, args: dict[str, Any], persona_id: str,
+                    approved: bool = False) -> dict[str, Any]:
     if name == "run_powershell":
         return await asyncio.to_thread(_run_shell, str(args.get("command", "")), args.get("cwd"))
     if name == "read_file":
@@ -543,7 +692,7 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
             return {"ok": False, "error": "File is larger than 400 KB."}
         return {"ok": True, "path": str(p), "content": p.read_text(encoding="utf-8", errors="replace")}
     if name == "write_file":
-        p = _allowed_path(str(args.get("path", "")))
+        p = _allowed_path(str(args.get("path", "")), write=True)
         content = str(args.get("content", ""))
         if len(content) > 400_000:
             return {"ok": False, "error": "Content is too large (400 KB max)."}
@@ -583,7 +732,8 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
         from . import freefall
 
         if freefall.available():
-            res = await freefall.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}")
+            res = await freefall.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}",
+                                          approved=approved)
             return {
                 "ok": bool(res.get("ok")),
                 "result": res.get("result", ""),
@@ -594,7 +744,8 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
             }
         from . import agent_s
 
-        res = await agent_s.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}")
+        res = await agent_s.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}",
+                                     approved=approved)
         return {
             "ok": bool(res.get("ok")),
             "result": res.get("result", ""),
@@ -657,6 +808,87 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str) -> dict[st
         if action == "cancel":
             return wa.cancel_scheduled_reply(str(args.get("which") or ""))
         return wa.list_scheduled_reply()
+    if name.startswith("secondbrain_"):
+        from . import secondbrain
+        if name == "secondbrain_status":
+            return secondbrain.status()
+        if name == "secondbrain_search":
+            return secondbrain.search(str(args.get("query") or ""), int(args.get("limit") or 20))
+        if name == "secondbrain_read":
+            return secondbrain.read_note(str(args.get("path") or ""))
+        if name == "secondbrain_list":
+            return secondbrain.list_notes(str(args.get("sub") or ""), int(args.get("limit") or 200))
+        if name == "secondbrain_write":
+            return secondbrain.write_note(str(args.get("path") or ""), str(args.get("content") or ""))
+    if name in ("jobs_create", "jobs_list", "jobs_cancel", "jobs_run"):
+        from . import jobs
+        if name == "jobs_list":
+            return {"ok": True, "jobs": jobs.list_jobs(bool(args.get("include_disabled", True)))}
+        if name == "jobs_cancel":
+            return jobs.cancel_job(str(args.get("job_id") or args.get("id") or ""))
+        if name == "jobs_create":
+            when_ts = args.get("when_ts")
+            if when_ts is None and args.get("when"):
+                try:
+                    from datetime import datetime
+                    dt = datetime.fromisoformat(str(args.get("when")).replace("Z", "+00:00"))
+                    if dt.tzinfo is None:
+                        dt = dt.astimezone()
+                    when_ts = dt.timestamp()
+                except Exception:
+                    when_ts = None
+            return jobs.create_job(
+                str(args.get("prompt") or ""), name=str(args.get("name") or ""),
+                when_ts=when_ts, every_seconds=int(args.get("every_seconds") or 0),
+                daily_at=str(args.get("daily_at") or ""), run_now=bool(args.get("run_now")),
+                created_by=f"tool:{persona_id}" if persona_id else "tool",
+            )
+        if name == "jobs_run":
+            from . import agent
+            async def _runner(prompt: str, job: dict[str, Any]) -> dict[str, Any]:
+                return await agent.respond(prompt, allow_tools=True)
+            return await jobs.run_job(str(args.get("job_id") or args.get("id") or ""), _runner, manual=True)
+    if name in ("ink_draw", "ink_clear"):
+        from . import ink
+        if name == "ink_clear":
+            ink.clear()
+            try:
+                from .events import broadcast
+                await broadcast({"type": "ink.clear"})
+            except Exception:
+                pass
+            return {"ok": True, "cleared": True}
+        built = ink.build(
+            args.get("actions"), mode=str(args.get("mode") or "draw"),
+            title=str(args.get("title") or ""), steps=args.get("steps"),
+            ttl=args.get("ttl"),
+        )
+        if not built.get("ok"):
+            return {"ok": False, "error": built.get("error", "Invalid ink payload.")}
+        payload = ink.remember(built["payload"])
+        try:
+            from .events import broadcast
+            await broadcast(payload)
+        except Exception:
+            pass
+        return {"ok": True, "shown": True, "mode": payload.get("mode"),
+                "actions": len(payload.get("actions") or []), "steps": len(payload.get("steps") or [])}
+    if name in ("skill_list", "skill_read"):
+        from . import extensions
+        if name == "skill_list":
+            return extensions.list_skills()
+        return extensions.read_skill(str(args.get("name") or ""))
+    if name in ("mcp_servers", "mcp_list_tools", "mcp_call", "mcp_add"):
+        from . import mcp
+        if name == "mcp_servers":
+            return mcp.list_servers()
+        if name == "mcp_add":
+            return mcp.add_server(str(args.get("name") or ""), command=str(args.get("command") or ""),
+                                  args=list(args.get("args") or []), url=str(args.get("url") or ""))
+        if name == "mcp_list_tools":
+            return await mcp.list_tools(str(args.get("server") or ""))
+        return await mcp.call_tool(str(args.get("server") or ""), str(args.get("tool") or ""),
+                                   dict(args.get("arguments") or {}), approved=approved)
     return {"ok": False, "error": f"Unknown tool: {name}"}
 
 
@@ -702,6 +934,13 @@ async def _run_opencode(args: dict[str, Any]) -> dict[str, Any]:
     workdir = _allowed_path(cwd, must_exist=True)
     cmd = [exe, "run", "--auto", "--format", "json"]
     model = str(args.get("model", "")).strip()
+    if not model and args.get("profile"):
+        try:
+            from . import model_profiles
+            chain = model_profiles.chain(str(args.get("profile") or ""))
+            model = chain[0] if chain else ""
+        except Exception:
+            model = ""
     if model:
         cmd += ["--model", model]
     cmd.append(prompt)

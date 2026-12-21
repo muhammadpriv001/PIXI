@@ -3,15 +3,20 @@ $ErrorActionPreference = "Stop"
 Set-Location -LiteralPath $PSScriptRoot
 
 $Port = if ($env:PIXI_PORT) { [int]$env:PIXI_PORT } else { 8765 }
+$WaPort = if ($env:WHATSAPP_WS_PORT) { [int]$env:WHATSAPP_WS_PORT } else { 8766 }
 $Url  = "http://127.0.0.1:$Port"
 $Venv = Join-Path $PSScriptRoot ".venv"
 $Py   = Join-Path $Venv "Scripts\python.exe"
 $ElectronExe = Join-Path $PSScriptRoot "node_modules\electron\dist\electron.exe"
 $ElectronCmd = Join-Path $PSScriptRoot "node_modules\.bin\electron.cmd"
+$DataDir = Join-Path $PSScriptRoot "data"
+$LogDir  = Join-Path $DataDir "logs"
+$ServerOutLog = Join-Path $LogDir "pixi_server.out.log"
+$ServerErrLog = Join-Path $LogDir "pixi_server.err.log"
 
 function Start-PixiApp {
   if (Test-Path $ElectronExe) {
-    Start-Process -FilePath $ElectronExe -ArgumentList @($PSScriptRoot) -WorkingDirectory $PSScriptRoot | Out-Null
+    Start-Process -FilePath $ElectronExe -ArgumentList @(".") -WorkingDirectory $PSScriptRoot | Out-Null
     return $true
   }
   if (Test-Path $ElectronCmd) {
@@ -37,15 +42,99 @@ function Find-Python {
   return $null
 }
 
-# Already running? Open the desktop app instead of failing on a busy port.
-try {
-  Invoke-WebRequest -UseBasicParsing "$Url/api/health" -TimeoutSec 2 | Out-Null
-  Write-Host ""
-  Write-Host "  PIXI is already running at $Url" -ForegroundColor Cyan
-  Start-PixiApp | Out-Null
-  exit 0
-} catch {
-  # Not running yet.
+function Test-PixiHealth {
+  try {
+    $res = Invoke-WebRequest -UseBasicParsing "$Url/api/health" -TimeoutSec 2
+    if ($res.StatusCode -ne 200) { return $false }
+    $json = $res.Content | ConvertFrom-Json
+    return ($json -and $json.app -eq "PIXI")
+  } catch {
+    return $false
+  }
+}
+
+function Get-PixiPortListeners {
+  $found = @()
+  try {
+    $found = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+      Where-Object { $_.LocalPort -eq $Port -or $_.LocalPort -eq $WaPort })
+  } catch {
+    $found = @()
+  }
+  return $found
+}
+
+function Stop-PreviousPixi {
+  $targets = New-Object System.Collections.Generic.HashSet[int]
+
+  # Kill our own Electron shell (its single-instance lock would otherwise keep
+  # the old window/backend alive), any uvicorn backend for PIXI, and any
+  # leftover Node.js WhatsApp bridge.
+  try {
+    $procs = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+  } catch {
+    $procs = @()
+  }
+  foreach ($p in $procs) {
+    try {
+      $procId = [int]$p.ProcessId
+      if ($procId -le 4 -or $procId -eq $PID) { continue }
+      $name = [string]$p.Name
+      $cmd  = [string]$p.CommandLine
+      $exe  = [string]$p.ExecutablePath
+      $match = $false
+      if ($name -ieq "node.exe" -and $cmd -like "*whatsapp_bridge.js*") {
+        $match = $true
+      }
+      if (($name -ieq "python.exe" -or $name -ieq "pythonw.exe") -and $cmd -like "*app.main:app*") {
+        $match = $true
+      }
+      if ($name -ieq "electron.exe") {
+        if ($ElectronExe -and $exe -and ($exe -ieq $ElectronExe)) {
+          $match = $true
+        } elseif ($cmd -and $cmd.IndexOf($PSScriptRoot, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+          $match = $true
+        }
+      }
+      if ($match) { [void]$targets.Add($procId) }
+    } catch {
+      # Ignore processes we cannot inspect.
+    }
+  }
+
+  # Also take over whatever is listening on the PIXI / WhatsApp WebSocket ports.
+  foreach ($l in @(Get-PixiPortListeners)) {
+    try {
+      $lid = [int]$l.OwningProcess
+      if ($lid -gt 4 -and $lid -ne $PID) { [void]$targets.Add($lid) }
+    } catch {}
+  }
+
+  if ($targets.Count -eq 0) { return }
+
+  Write-Host "  Stopping previous PIXI server/bridge/app instance ..." -ForegroundColor Yellow
+  foreach ($procId in @($targets)) {
+    try { & taskkill /PID $procId /T /F 2>$null | Out-Null } catch {}
+  }
+
+  # Wait for the ports to be released so the new backend can bind cleanly.
+  for ($i = 0; $i -lt 16; $i++) {
+    Start-Sleep -Milliseconds 500
+    $listeners = @(Get-PixiPortListeners)
+    if ($listeners.Count -eq 0) { break }
+    if ($i -eq 7) {
+      foreach ($l in $listeners) {
+        try {
+          $lid = [int]$l.OwningProcess
+          if ($lid -gt 4 -and $lid -ne $PID) {
+            & taskkill /PID $lid /T /F 2>$null | Out-Null
+          }
+        } catch {}
+      }
+    }
+  }
+
+  Remove-Item -LiteralPath (Join-Path $DataDir "whatsapp_bridge.lock") -Force -ErrorAction SilentlyContinue
 }
 
 if (-not (Test-Path $Py)) {
@@ -97,11 +186,15 @@ if (-not (Test-Path $ElectronExe) -and -not (Test-Path $ElectronCmd)) {
   }
 }
 
+# Always restart cleanly: stop any old server, WhatsApp bridge or Electron app.
+Stop-PreviousPixi
+
+try { New-Item -ItemType Directory -Force -Path $LogDir | Out-Null } catch {}
+
 # First boot: trigger Google auto-setup helper once (separate window, waits for PIXI server).
-$googleMarker = Join-Path $PSScriptRoot "data\.google_setup_prompted"
+$googleMarker = Join-Path $DataDir ".google_setup_prompted"
 $googleHelper = Join-Path $PSScriptRoot "scripts\google_auto_setup.py"
 if ((Test-Path $googleHelper) -and -not (Test-Path $googleMarker)) {
-  try { New-Item -ItemType Directory -Force -Path (Join-Path $PSScriptRoot "data") | Out-Null } catch {}
   try { Set-Content -LiteralPath $googleMarker -Value (Get-Date).ToString("s") -Encoding UTF8 } catch {}
   Write-Host ""
   Write-Host "  Launching guided Google setup helper (first boot) ..." -ForegroundColor Cyan
@@ -112,12 +205,61 @@ if ((Test-Path $googleHelper) -and -not (Test-Path $googleMarker)) {
 }
 
 Write-Host ""
-Write-Host "  PIXI is starting in its desktop window ..." -ForegroundColor Cyan
+Write-Host "  PIXI is starting ..." -ForegroundColor Cyan
 Write-Host "  Local address: $Url"
-Write-Host ""
+Write-Host "  Starting backend server (this also starts the WhatsApp WebSocket server and Node.js bridge) ..."
 
-# The Electron desktop shell owns the app: it starts the backend if needed and
-# stops it again when the PIXI window is closed.  No system browser is used.
-$env:PIXI_SERVER_START_GRACE = "0"
-if (-not (Start-PixiApp)) { Read-Host "  Press Enter to close"; exit 1 }
+# Start the FastAPI backend ourselves so a startup failure is reported here.
+# Its startup hook launches the WhatsApp WebSocket server and the Node bridge.
+$env:PIXI_PORT = "$Port"
+$serverProc = $null
+try {
+  $serverProc = Start-Process -FilePath $Py `
+    -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "$Port") `
+    -WorkingDirectory $PSScriptRoot `
+    -WindowStyle Hidden `
+    -RedirectStandardOutput $ServerOutLog `
+    -RedirectStandardError $ServerErrLog `
+    -PassThru
+} catch {
+  Write-Host "  Could not launch the PIXI server: $($_.Exception.Message)" -ForegroundColor Red
+  Read-Host "  Press Enter to close"
+  exit 1
+}
+
+$deadline = (Get-Date).AddSeconds(90)
+$serverReady = $false
+while ((Get-Date) -lt $deadline) {
+  if (Test-PixiHealth) { $serverReady = $true; break }
+  if ($serverProc.HasExited) { break }
+  Start-Sleep -Milliseconds 500
+}
+
+if (-not $serverReady) {
+  Write-Host "  PIXI server did not start." -ForegroundColor Red
+  if (Test-Path $ServerErrLog) {
+    Write-Host "  Last server log lines:" -ForegroundColor DarkYellow
+    Get-Content -LiteralPath $ServerErrLog -Tail 30 -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "    $_" }
+  }
+  try {
+    if ($serverProc -and -not $serverProc.HasExited) {
+      & taskkill /PID $serverProc.Id /T /F 2>$null | Out-Null
+    }
+  } catch {}
+  Read-Host "  Press Enter to close"
+  exit 1
+}
+
+Write-Host "  Backend server is ready." -ForegroundColor Green
+Write-Host "  Opening the PIXI desktop window ..."
+
+# The Electron desktop shell reuses the backend we just started and stops it
+# again when the PIXI window is closed (PIXI_SERVER_PID).
+$env:PIXI_SERVER_START_GRACE = "5"
+$env:PIXI_SERVER_PID = [string]$serverProc.Id
+if (-not (Start-PixiApp)) {
+  try { & taskkill /PID $serverProc.Id /T /F 2>$null | Out-Null } catch {}
+  Read-Host "  Press Enter to close"
+  exit 1
+}
 exit 0

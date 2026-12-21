@@ -10,13 +10,40 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-5.0.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.1.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
   <img alt="Brain" src="https://img.shields.io/badge/brain-OpenCode%20CLI-111827" />
   <img alt="License" src="https://img.shields.io/badge/license-MIT-green" />
 </p>
+
+<details><summary>🤖 Jarvis-inspired upgrades (independent reimplementation)</summary>
+
+PIXI Version 5.1.0 incorporates several design ideas from [Jarvis](https://github.com/EricTechPro/jarvis) by EricTechPro (AGPL-3.0-only), reimplemented clean-room for the MIT-licensed PIXI project. No Jarvis source code was copied.
+
+**Adopted ideas and locations:**
+
+| Jarvis feature | PIXI implementation | Module |
+|---|---|---|
+| Centralized safety policy (allow/ask/deny) | `pixi/app/policy.py` — `Decision`, `check_read`, `check_write`, `classify_command`, `check_url`, `check_fetch`, `redact` | `policy.py` |
+| Screenshot grounding & loop guard | `pixi/app/automation.py` — `ShotMap`, `shot_map`, `shot_units`, `shot_fits`, `to_screen`, `LoopGuard`, `PlanGuard`, `hands_off_apps` | `automation.py` |
+| Second-brain notes vault | `pixi/app/secondbrain.py` — locations (`_raw`, `_context`, `_research`, `projects`, `.agents`), `AGENTS.md`/`CLAUDE.md` rules, read-only `_raw` | `secondbrain.py` |
+| Persistent scheduled/background jobs | `pixi/app/jobs.py` — SQLite storage, due/catch-up scheduler, per-job artifact folder (JSON + Markdown), `run_due` | `jobs.py` |
+| Constrained ink / walkthrough overlay | `pixi/app/ink.py` + `pixi/static/ink.js` — validated draw actions (`point`, `arrow`, `rect`, `label`, `card`, `list`, `table`, `timeline`, `flow`), walkthrough navigation | `ink.py`, `ink.js` |
+| Spoken-prose filtering & sentence segmentation | `pixi/app/speech.py` — `prose()`, `split_sentences()`, `beats()`, `chunks()`, filler beats for TTS | `speech.py` |
+| Per-job model profiles + local models | `pixi/app/model_profiles.py` — profiles (`main`, `coding`, `background`, `vision`, `fast`, `local`), Ollama/LM Studio probing | `model_profiles.py` |
+| Redacted diagnostics export | `pixi/app/diagnostics.py` — `collect()`, `export_markdown()`, `save_export()`; never leaks keys/tokens/PINs | `diagnostics.py` |
+| Safe local skills from notes vault | `pixi/app/extensions.py` — skills from `.agents/skills` and `pixi/skills/`, screened by `policy.check_skill` | `extensions.py` |
+| Safe local MCP client | `pixi/app/mcp.py` — opt-in servers, `check_mcp_server` + `check_mcp_call` validation, stdio/HTTP JSON-RPC | `mcp.py` |
+
+**Design decisions:**
+- All modules are **independent Python packages**; zero Jarvis source code was copied.
+- AGPL-3.0-only Jarvis license vs PIXI MIT license means ideas were adopted by **clean-room implementation only**.
+- PIXI's stronger areas (multi-character brains, manager/workers, WhatsApp, Spotify, AR, native app embedding, OpenCode model chain, no-keyword routing, SQLite memory, MIT license) are preserved.
+- Each module integrates via existing PIXI flows (`tools.py`, `freefall.py`, `agent.py`, `main.py`) without wholesale architecture changes.
+
+</details>
 
 ---
 

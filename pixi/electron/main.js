@@ -189,16 +189,12 @@ async function ensureServer() {
   return ok;
 }
 
-function stopServer() {
-  if (!serverSpawnedByUs || !serverProc) return;
-  const pid = serverProc.pid;
-  serverProc = null;
-  serverSpawnedByUs = false;
+function killProcessTree(pid) {
   if (!pid) return;
   try {
     if (process.platform === 'win32') {
-      // Kill the whole backend tree (uvicorn plus its overlay helper) so
-      // closing PIXI never leaves orphan processes behind.
+      // Kill the whole tree (uvicorn plus its overlay helper / bridge child
+      // processes) so closing PIXI never leaves orphan processes behind.
       spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], {
         windowsHide: true,
         stdio: 'ignore',
@@ -208,6 +204,22 @@ function stopServer() {
     }
   } catch {
     /* best effort */
+  }
+}
+
+function stopServer() {
+  if (serverSpawnedByUs && serverProc) {
+    const pid = serverProc.pid;
+    serverProc = null;
+    serverSpawnedByUs = false;
+    killProcessTree(pid);
+    return;
+  }
+  // run.ps1 starts the backend before launching Electron and passes its PID
+  // here so closing the window still shuts the backend down cleanly.
+  const launcherPid = Number(process.env.PIXI_SERVER_PID || 0);
+  if (!serverSpawnedByUs && launcherPid > 0) {
+    killProcessTree(launcherPid);
   }
 }
 

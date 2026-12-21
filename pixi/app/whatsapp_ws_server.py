@@ -13,6 +13,7 @@ back to WhatsApp through the bridge.  No screenshots are used.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
@@ -23,7 +24,7 @@ from typing import Any
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from . import agent
+from . import agent, db, mood, stt, voice
 
 log = logging.getLogger("pixi.whatsapp_ws")
 
@@ -127,22 +128,34 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
     from_id = str(data.get("from", ""))
     text = str(data.get("text", "")).strip()
     group = str(data.get("group", ""))
+    is_voice = bool(data.get("voice"))
+    message_id = str(data.get("message_id", "") or "")
+    author = str(data.get("author", "") or "")
+    speaker = str(data.get("speaker", "") or "")
     if not text:
         return
     try:
-        log.info("WhatsApp message from %s in %s: %s", from_id, group or "PIXI", text[:120])
+        log.info("WhatsApp %smessage from %s in %s: %s",
+                 "voice " if is_voice else "", from_id, group or "PIXI", text[:120])
 
         # Mirror the incoming message in the browser UI.
         await _broadcast_ui({
             "type": "incoming_message",
             "from": from_id,
+            "author": author,
+            "fromMe": bool(data.get("fromMe")),
             "text": text,
             "group": group or "PIXI",
+            "voice": is_voice,
+            "transcript": str(data.get("transcript") or ""),
+            "speaker": speaker,
+            "message_id": message_id,
+            "timestamp": data.get("timestamp"),
         })
 
         # Ask the routing decider (the brain) to classify the message first,
         # then run the normal respond pipeline with that route hint.  The PIXI
-        # group is just another input channel — a message from WhatsApp can be
+        # group is just another input channel - a message from WhatsApp can be
         # a WhatsApp send, a Spotify command, a PC control request, or plain
         # chat, and the decider decides which.
         route_hint = ""
@@ -159,6 +172,7 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
                 allow_tools=True,
                 context_key=f"whatsapp:{from_id}",
                 route=route_hint,
+                mood_info=data.get("voice_mood") or None,
                 notify={"channel": "whatsapp", "to": from_id, "group": group or "PIXI"},
             )
 
@@ -205,6 +219,166 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
         log.exception("failed to process incoming WhatsApp message")
 
 
+def _voice_language() -> str:
+    try:
+        return str(db.get_setting("user_language", "auto") or "auto")
+    except Exception:
+        return "auto"
+
+
+async def _process_incoming_voice(data: dict[str, Any]) -> None:
+    """Voice note pipeline: audio -> Google transcript -> voiceprint -> agent.
+
+    The transcript is only forwarded to the normal message pipeline when the
+    speaker passes the same enrolled-voiceprint check used by microphone input.
+    """
+    from_id = str(data.get("from", ""))
+    group = str(data.get("group", "") or "PIXI")
+    author = str(data.get("author", "") or from_id)
+    message_id = str(data.get("message_id", "") or "")
+    b64 = str(data.get("data", "") or "")
+    mimetype = str(data.get("mimetype", "") or "audio/ogg")
+    base = {
+        "from": from_id,
+        "author": author,
+        "group": group,
+        "message_id": message_id,
+        "timestamp": data.get("timestamp"),
+        "duration": data.get("duration") or 0,
+        "mimetype": mimetype,
+    }
+
+    async def emit(stage: str, **extra: Any) -> None:
+        await _broadcast_ui({
+            "type": "incoming_voice",
+            "stage": stage,
+            **base,
+            **extra,
+        })
+
+    try:
+        log.info("WhatsApp voice message from %s in %s (%d base64 chars)", author, group, len(b64))
+        await emit("received", ok=True, status="Voice message received — transcribing…")
+        bridge_error = str(data.get("error") or "")
+        if bridge_error:
+            await emit("error", ok=False, error=bridge_error,
+                       status="Could not download the voice message audio.")
+            return
+        if not b64:
+            await emit("error", ok=False, error="empty_audio",
+                       status="Voice message had no audio data.")
+            return
+        if len(b64) > 32 * 1024 * 1024:
+            await emit("error", ok=False, error="too_large",
+                       status="Voice message is too large to process.")
+            return
+        try:
+            raw = base64.b64decode(b64, validate=False)
+        except Exception as exc:
+            log.warning("could not decode WhatsApp voice message: %s", exc)
+            await emit("error", ok=False, error="bad_audio",
+                       status="Could not decode the voice message.")
+            return
+        if not raw:
+            await emit("error", ok=False, error="empty_audio",
+                       status="Voice message had no audio data.")
+            return
+
+        await emit("transcribing", ok=True, status="Transcribing voice message…")
+
+        def _convert_and_transcribe() -> tuple[bytes, str, str]:
+            wav = stt.to_wav16k(raw)
+            text, err = stt.transcribe_google(wav, _voice_language())
+            return wav, text, err
+
+        try:
+            wav, text, stt_error = await asyncio.to_thread(_convert_and_transcribe)
+        except Exception as exc:
+            log.warning("WhatsApp voice message conversion failed: %s", exc)
+            await emit("error", ok=False, error="bad_audio",
+                       status="Could not decode the voice message audio.")
+            return
+
+        if stt_error or not text:
+            log.warning("WhatsApp voice transcription failed: %s", stt_error or "empty")
+            friendly = {
+                "silent": "I couldn't hear any speech in that voice message.",
+                "too_short": "That voice message was too short to understand.",
+                "unintelligible": "I couldn't understand that voice message. Please try again.",
+                "network": "Google Web Speech is unreachable right now. Please try again.",
+                "bad_audio": "I couldn't decode that voice message audio.",
+            }.get(stt_error, "I couldn't transcribe that voice message.")
+            await emit("error", ok=False, error=stt_error or "empty_text",
+                       status=f"Transcription failed ({stt_error or 'empty'}).")
+            await _forward_to_bridge({"type": "send_message", "to": from_id, "text": friendly})
+            return
+
+        await emit("verifying", ok=True,
+                   status="Transcript ready — checking speaker voiceprint…")
+
+        try:
+            check = await asyncio.to_thread(voice.verify, wav)
+        except Exception as exc:
+            log.exception("WhatsApp voice verification failed: %s", exc)
+            await emit("error", ok=False, error="verify_failed",
+                       status="Voiceprint verification failed.")
+            return
+
+        if not check.get("ok"):
+            reason = str(check.get("reason") or "not_recognised")
+            log.warning("WhatsApp voice message rejected for %s: %s", author, reason)
+            status = ("No voiceprint is enrolled yet — voice input is ignored."
+                      if reason == "no_models" else
+                      "Voice not recognised — ignored (speaker not authorised).")
+            await emit("denied", ok=False, reason=reason, speaker=None,
+                       score=check.get("score"), scores=check.get("scores", []),
+                       status=status)
+            if reason == "no_models":
+                await _forward_to_bridge({
+                    "type": "send_message",
+                    "to": from_id,
+                    "text": "I received your voice message, but no voiceprint is enrolled yet. "
+                            "Enroll your voice in PIXI Settings, then try again.",
+                })
+            return
+
+        speaker = str(check.get("speaker") or "owner")
+        log.info("WhatsApp voice message verified for %s (score %.2f): %s",
+                 speaker, float(check.get("score") or 0.0), text[:120])
+
+        # Match the normal microphone pipeline: voice tone feeds PIXI's mood.
+        voice_mood: dict[str, Any] | None = None
+        try:
+            tone = await asyncio.to_thread(mood.analyze_audio, wav)
+            mood.set_last_voice(tone)
+            voice_mood = mood.fuse({}, tone)
+        except Exception:
+            voice_mood = None
+
+        await emit("verified", ok=True, speaker=speaker, score=check.get("score"),
+                   text=text, transcript=text,
+                   mood=voice_mood,
+                   status=f"Voice verified ({speaker}) — {text}")
+
+        # Hand the verified transcript to the exact same pipeline as a normal
+        # WhatsApp text message / microphone voice input.
+        await _process_incoming_message({
+            **data,
+            "text": text,
+            "voice": True,
+            "transcript": text,
+            "speaker": speaker,
+            "voice_mood": voice_mood,
+        })
+    except Exception:
+        log.exception("failed to process incoming WhatsApp voice message")
+        try:
+            await emit("error", ok=False, error="internal",
+                       status="Failed to process the voice message.")
+        except Exception:
+            pass
+
+
 async def _handle_bridge(websocket) -> None:
     """Node.js bridge connection: QR/ready events and incoming messages."""
     global BRIDGE_WS, BRIDGE_READY
@@ -249,6 +423,10 @@ async def _handle_bridge(websocket) -> None:
             # QR events are pure UI notifications.
             if kind == "qr":
                 await _broadcast_ui(data)
+                continue
+
+            if kind == "incoming_voice":
+                asyncio.create_task(_process_incoming_voice(data))
                 continue
 
             if kind != "incoming_message":
@@ -302,7 +480,12 @@ async def start() -> None:
     global SERVER
     if SERVER is not None:
         return
-    SERVER = await websockets.serve(_handle_client, WS_HOST, WS_PORT)
+    SERVER = await websockets.serve(
+        _handle_client,
+        WS_HOST,
+        WS_PORT,
+        max_size=32 * 1024 * 1024,
+    )
     log.info("WhatsApp WebSocket server listening on %s:%d", WS_HOST, WS_PORT)
 
 
