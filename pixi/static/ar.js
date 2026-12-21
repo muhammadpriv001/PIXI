@@ -241,11 +241,35 @@
     setTimeout(move, 60);
     renderChatPlaces();
   }
-  function showReply(badge, text, ms) {
-    AR.liveReply = { badge: badge || "PIXI", text: String(text == null ? "" : text) };
+  function shouldSpeakReply(badge, text, opts) {
+    if (opts && opts.speak === false) return false;
+    if (opts && opts.speak === true) return true;
+    const b = String(badge || "").toUpperCase();
+    const t = String(text || "").trim();
+    if (!t) return false;
+    // Don't speak transient/status prompts.
+    if (b === "VOICE" && /^(listening|processing command|microphone)/i.test(t)) return false;
+    if (b === "OPENCODE" && /^(thinking\b|processing\b)/i.test(t)) return false;
+    if (/^(searching for |connecting to |reconnecting|thinking with )/i.test(t)) return false;
+    return true;
+  }
+
+  function speakReplyText(badge, text, opts) {
+    if (!shouldSpeakReply(badge, text, opts)) return;
+    const fn = window.pixiSpeakText;
+    if (typeof fn !== "function") return;
+    const clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (!clean) return;
+    try { fn(clean, { force: !!(opts && opts.forceSpeak) }); } catch (e) { console.warn("AR TTS failed:", e); }
+  }
+
+  function showReply(badge, text, ms, opts) {
+    const msg = String(text == null ? "" : text);
+    AR.liveReply = { badge: badge || "PIXI", text: msg };
     AR.replyOpen = true;
     clearTimeout(AR.replyTimer);
     renderChat();
+    speakReplyText(badge, msg, opts);
     if (ms !== 0) {
       AR.replyTimer = setTimeout(() => {
         AR.replyOpen = false;
@@ -1993,6 +2017,23 @@
   function handleWsEvent(data) {
     if (!data || typeof data !== "object") return;
     const type = String(data.type || "");
+    if (type === "ar.external_command") {
+      const text = String(data.text || "").trim();
+      const result = data.result && typeof data.result === "object" ? data.result : null;
+      /* WhatsApp input arriving while AR mode is active: route it through
+         the AR command brain result and show it in the AR chatbox,
+         mirroring what runCommand does for typed AR chat input. */
+      if (text) pushArHistory("user", text);
+      if (result) {
+        Promise.resolve(handleCommandResult(result))
+          .then(() => recordAssistantReply(result))
+          .catch((err) => {
+            console.warn("AR external command failed:", err);
+            showReply("PIXI", (result && (result.reply || result.error)) || "Could not apply that command.", 7000);
+          });
+      }
+      return;
+    }
     if (!type.startsWith("ar.mobile.")) return;
     const m = AR.mobile;
     /* Ignore phone events unless this desktop has an active pairing session.
@@ -2289,6 +2330,11 @@
     const root = $("#ar-view");
     if (!root) return;
     AR.bootstrapped = true;
+    try { fetch("/api/ar/ping", { method: "POST" }).catch(() => {}); } catch (_) {}
+    clearInterval(AR.pingTimer);
+    AR.pingTimer = setInterval(() => {
+      try { fetch("/api/ar/ping", { method: "POST" }).catch(() => {}); } catch (_) {}
+    }, 60000);
     /* Reset transient state on each entry. */
     hideReply();
     clearVisual();
@@ -2334,6 +2380,8 @@
     clearVisual();
     if (AR.mic) { const m = AR.mic; AR.mic = null; m.rec = false; stopMicNodes(m); }
     stopBrowserSpeech();
+    try { window.pixiStopSpeech?.(); } catch (_) {}
+    try { fetch("/api/ar/deactivate", { method: "POST" }).catch(() => {}); } catch (_) {}
     const micBtn = $("#ar-mic");
     if (micBtn) micBtn.classList.remove("recording", "busy");
     setTransparentBackdrop(false);
@@ -2341,6 +2389,8 @@
     clearTimeout(AR.resTimer);
     clearInterval(AR.clockTimer);
     AR.clockTimer = 0;
+    clearInterval(AR.pingTimer);
+    AR.pingTimer = 0;
     if (AR.mobile.modalOpen) AR.mobile.modalOpen = false;
     AR.tool = "menu";
     AR.section = "map";

@@ -99,6 +99,46 @@ def _search_cache_put(key: tuple[Any, ...], value: list[dict[str, Any]]) -> None
 
 _SEARCH_CACHE: dict[tuple[Any, ...], tuple[float, list[dict[str, Any]]]] = {}
 
+_AR_ACTIVE_UNTIL = 0.0
+
+
+def mark_ar_active(seconds: float = 300.0) -> None:
+    global _AR_ACTIVE_UNTIL
+    _AR_ACTIVE_UNTIL = max(_AR_ACTIVE_UNTIL, _now() + seconds)
+    try:
+        from . import db
+        with db.connect() as conn:
+            db.set_setting(conn, "ar_mode_active_until", str(_AR_ACTIVE_UNTIL))
+    except Exception:
+        pass
+
+
+def deactivate_ar_mode() -> None:
+    """Clear the in-memory and persisted AR-mode flag."""
+    global _AR_ACTIVE_UNTIL
+    _AR_ACTIVE_UNTIL = 0.0
+    try:
+        from . import db
+        with db.connect() as conn:
+            db.set_setting(conn, "ar_mode_active_until", "0")
+    except Exception:
+        pass
+
+
+def ar_mode_active() -> bool:
+    global _AR_ACTIVE_UNTIL
+    if _now() < _AR_ACTIVE_UNTIL:
+        return True
+    try:
+        from . import db
+        v = float(db.get_setting("ar_mode_active_until", "0") or 0)
+        if _now() < v:
+            _AR_ACTIVE_UNTIL = v
+            return True
+    except Exception:
+        pass
+    return False
+
 
 def _format_distance(meters: float) -> str:
     if meters < 1000:
@@ -165,10 +205,23 @@ class LocationIn(BaseModel):
 
 @router.get("/location")
 async def ar_location() -> dict[str, Any]:
+    mark_ar_active()
     loc = await resolve_ip_location()
     if not loc:
         return {"ok": False, "error": "Could not determine a coarse location."}
     return {"ok": True, **loc}
+
+
+@router.post("/ping")
+async def ar_ping() -> dict[str, Any]:
+    mark_ar_active()
+    return {"ok": True, "ar_mode": True}
+
+
+@router.post("/deactivate")
+async def ar_deactivate() -> dict[str, Any]:
+    deactivate_ar_mode()
+    return {"ok": True, "ar_mode": False}
 
 
 @router.get("/geo-ip")
@@ -355,11 +408,10 @@ _NOMINATIM_CATEGORY_TERMS = {
 
 
 async def nominatim_category_search(tags: list[str], lat: float, lng: float) -> list[dict[str, Any]]:
-    """Fast bounded category search around the device (nearest sorted later).
+    """Category search around the device (nearest sorted later).
 
-    Overpass mirrors are frequently rate-limited; a bounded Nominatim query
-    gives quick POI candidates in a ~8 km box that we then sort by real
-    haversine distance from the connected device.
+    Uses Nominatim with a location bias (no hard cap) so results can include
+    farther places; callers sort by real haversine distance from the device.
     """
     value = ""
     if tags:
@@ -367,16 +419,17 @@ async def nominatim_category_search(tags: list[str], lat: float, lng: float) -> 
     term = _NOMINATIM_CATEGORY_TERMS.get(value, value.replace("_", " "))
     if not term:
         return []
-    d_lat = 0.075
-    d_lng = min(1.2, 0.075 / max(0.2, math.cos(math.radians(lat))))
+    # Soft location bias only (bounded=0): prefer nearby, but do not cap distance.
+    d_lat = 2.0
+    d_lng = min(3.0, 2.0 / max(0.2, math.cos(math.radians(lat))))
     viewbox = f"{lng - d_lng:.6f},{lat + d_lat:.6f},{lng + d_lng:.6f},{lat - d_lat:.6f}"
     params = {
         "q": term,
         "format": "jsonv2",
-        "limit": "14",
+        "limit": "30",
         "addressdetails": "0",
         "viewbox": viewbox,
-        "bounded": "1",
+        "bounded": "0",
         "accept-language": "en",
     }
     data = await _nominatim_request(params)
@@ -388,9 +441,15 @@ async def nominatim_category_search(tags: list[str], lat: float, lng: float) -> 
             continue
         segments = str(p.get("display_name") or "").split(", ")
         name = str(p.get("name") or (segments[0] if segments else "") or term.title()).strip()
-        if not name or name.lower() in seen:
+        if not name:
             continue
-        seen.add(name.lower())
+        # Dedupe by place identity/location, not by name (many POIs share names like "Cafe").
+        dedupe_key = str(p.get("place_id") or "")
+        if not dedupe_key:
+            dedupe_key = f"{name.lower()}|{round(p_lat, 4)}|{round(p_lng, 4)}"
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
         out.append({
             "id": f"nmc-{p.get('osm_type') or 'osm'}-{p.get('place_id')}",
             "name": name,
@@ -415,8 +474,9 @@ async def overpass_category_search(tags: list[str], lat: float, lng: float) -> l
         else:
             selector = f'["{k}"~"^({"|".join(vals)})$"]'
         for kind in ("node", "way"):
-            clauses.append(f"{kind}(around:4500,{lat},{lng}){selector};")
-    query = f"[out:json][timeout:10];({''.join(clauses)});out center 16;"
+            # No hard distance cap: use a very large radius, then sort by distance.
+            clauses.append(f"{kind}(around:200000,{lat},{lng}){selector};")
+    query = f"[out:json][timeout:20];({''.join(clauses)});out center 40;"
     async with httpx.AsyncClient(timeout=9.0, headers={"User-Agent": USER_AGENT, "Accept": "application/json"}) as client:
         for endpoint in OVERPASS_ENDPOINTS:
             try:
@@ -437,9 +497,12 @@ async def overpass_category_search(tags: list[str], lat: float, lng: float) -> l
                 p_lng = _parse_float(el.get("lon") if el.get("lon") is not None else center.get("lon"))
                 tg = el.get("tags") or {}
                 name = tg.get("name") or tg.get("brand")
-                if p_lat is None or p_lng is None or not name or name in seen:
+                if p_lat is None or p_lng is None or not name:
                     continue
-                seen.add(str(name))
+                dedupe_key = str(el.get("id") or f"{str(name).lower()}|{round(p_lat,4)}|{round(p_lng,4)}")
+                if dedupe_key in seen:
+                    continue
+                seen.add(dedupe_key)
                 address = " ".join(
                     str(x) for x in (tg.get("addr:street"), tg.get("addr:housenumber"), tg.get("addr:city")) if x
                 )
@@ -449,7 +512,7 @@ async def overpass_category_search(tags: list[str], lat: float, lng: float) -> l
                     "address": address,
                     "location": {"lat": p_lat, "lng": p_lng},
                 })
-                if len(places) >= 12:
+                if len(places) >= 24:
                     break
             return places
     return []
@@ -470,6 +533,7 @@ def _sort_by_proximity(places: list[dict[str, Any]], lat: float | None, lng: flo
 
 @router.get("/places")
 async def ar_places(q: str = "", lat: float | None = None, lng: float | None = None) -> list[dict[str, Any]]:
+    mark_ar_active()
     q = (q or "").strip()
     if len(q) < 2:
         return []
@@ -574,6 +638,7 @@ async def ar_directions(
     destination: str = "",
     dest_name: str = "Destination",
 ) -> dict[str, Any]:
+    mark_ar_active()
     def parse_coords(value: str) -> dict[str, float] | None:
         bits = [x.strip() for x in value.split(",")]
         if len(bits) != 2:
@@ -1037,6 +1102,40 @@ class CommandIn(BaseModel):
     context: dict[str, Any] = Field(default_factory=dict)
 
 
+AR_NATIVE_ACTIONS = {"navigate", "search", "eta", "cancel", "recenter", "visual", "mode"}
+
+
+async def classify_command(
+    text: str,
+    lat: float | None = None,
+    lng: float | None = None,
+    *,
+    session_id: str = "",
+    history: list[dict[str, Any]] | None = None,
+    context: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, str, str, dict[str, Any], str, list[dict[str, str]]]:
+    """Classify an AR command and return (intent, engine, brain_error, clean_ctx, session_key, merged_history)."""
+    text = (text or "").strip()
+    if not text:
+        return None, "none", "Empty command.", {}, "default", []
+    if lat is None or lng is None:
+        loc = await resolve_ip_location()
+        if loc:
+            lat, lng = float(loc["lat"]), float(loc["lng"])
+    session_key = _safe_session_key(session_id) if str(session_id or "").strip() else "default"
+    clean_ctx = _clean_context(context)
+    merged_history = _merge_history(session_key, history)
+    intent, engine, brain_error = await _classify_with_opencode(
+        text,
+        lat,
+        lng,
+        session_id=session_id,
+        history=merged_history,
+        context=clean_ctx,
+    )
+    return intent, engine, brain_error, clean_ctx, session_key, merged_history
+
+
 async def execute_command(
     text: str,
     lat: float | None = None,
@@ -1050,22 +1149,16 @@ async def execute_command(
     text = (text or "").strip()
     if not text:
         return {"ok": False, "error": "Empty command."}
-    if lat is None or lng is None:
-        loc = await resolve_ip_location()
-        if loc:
-            lat, lng = float(loc["lat"]), float(loc["lng"])
-    session_key = _safe_session_key(session_id) if str(session_id or "").strip() else "default"
-    clean_ctx = _clean_context(context)
-    places = clean_ctx["places"]
-    merged_history = _merge_history(session_key, history)
-    intent, engine, brain_error = await _classify_with_opencode(
+    mark_ar_active()
+    intent, engine, brain_error, clean_ctx, session_key, merged_history = await classify_command(
         text,
         lat,
         lng,
         session_id=session_id,
-        history=merged_history,
-        context=clean_ctx,
+        history=history,
+        context=context,
     )
+    places = clean_ctx["places"]
     if not intent:
         reply = "The PIXI command brain is unavailable right now. Please try that again in a moment."
         _remember_turn(session_key, text, reply)
