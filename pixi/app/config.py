@@ -58,7 +58,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 APP_NAME = "PIXI"
-VERSION = "5.1.0"
+VERSION = "5.2.0"
 PORT = int(os.environ.get("PIXI_PORT") or os.environ.get("AURA_PORT") or "8765")
 HOST = os.environ.get("PIXI_HOST") or os.environ.get("AURA_HOST") or "127.0.0.1"
 
@@ -128,6 +128,49 @@ TOOL_TIMEOUT = int(os.environ.get("PIXI_TOOL_TIMEOUT") or os.environ.get("AURA_T
 VOICE_THRESHOLD = float(os.environ.get("PIXI_VOICE_THRESHOLD") or os.environ.get("AURA_VOICE_THRESHOLD") or "2.5")
 FACE_THRESHOLD = float(os.environ.get("PIXI_FACE_THRESHOLD") or os.environ.get("AURA_FACE_THRESHOLD") or "0.363")
 FACE_REQUIRED = (os.environ.get("PIXI_FACE_REQUIRED") or os.environ.get("AURA_FACE_REQUIRED") or "0") == "1"
+
+
+# --------------------------------------------------------------------------- #
+# Audio validation / VAD / transcription (optional, env-configurable)
+# --------------------------------------------------------------------------- #
+def _env_float(name: str, default: float) -> float:
+    try:
+        raw = os.environ.get(name)
+        return float(raw) if raw not in (None, "") else float(default)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        raw = os.environ.get(name)
+        return int(raw) if raw not in (None, "") else int(default)
+    except (TypeError, ValueError):
+        return int(default)
+
+
+AUDIO_MIN_DURATION = _env_float("PIXI_AUDIO_MIN_DURATION", 0.35)
+AUDIO_MAX_DURATION = _env_float("PIXI_AUDIO_MAX_DURATION", 120.0)
+VAD_ENABLED = (os.environ.get("PIXI_VAD_ENABLED", "1").strip().lower()
+               not in ("0", "false", "no", "off"))
+VAD_BACKEND = os.environ.get("PIXI_VAD_BACKEND", "auto").strip().lower() or "auto"
+# Optional local Silero TorchScript model. Empty = use lightweight energy VAD.
+# PIXI never downloads a model at startup.
+VAD_MODEL_PATH = os.environ.get("PIXI_SILERO_VAD_MODEL", "").strip()
+VAD_THRESHOLD = _env_float("PIXI_VAD_THRESHOLD", 0.5)
+VAD_ENERGY_FLOOR = _env_float("PIXI_VAD_ENERGY_FLOOR", 0.006)
+VAD_SILENCE_PEAK = _env_float("PIXI_VAD_SILENCE_PEAK", 0.004)
+VAD_MIN_SPEECH_MS = _env_int("PIXI_VAD_MIN_SPEECH_MS", 120)
+VAD_TRIM_PADDING_MS = _env_int("PIXI_VAD_TRIM_PADDING_MS", 150)
+
+# Existing STT provider is Google Web Speech (see stt.py); metadata labels are
+# configurable but no new provider or API key is introduced here.
+STT_PROVIDER = os.environ.get("PIXI_STT_PROVIDER", "google_web_speech").strip() or "google_web_speech"
+STT_MODEL = os.environ.get("PIXI_STT_MODEL", "google-web-speech").strip() or "google-web-speech"
+STT_CONFIDENCE_THRESHOLD = _env_float("PIXI_STT_CONFIDENCE_THRESHOLD", 0.6)
+# Optional user-defined terms, comma-separated.  Entries may be plain terms
+# ("MyProject") or "Term=alias1|alias2" for safe alias normalisation.
+STT_VOCABULARY = [t.strip() for t in os.environ.get("PIXI_STT_VOCABULARY", "").split(",") if t.strip()]
 
 # Agent S3 whole-PC control runtime: upstream ``gui-agents`` installed in its
 # own virtualenv under agent_s_runtime/.  Its planner and grounding models talk

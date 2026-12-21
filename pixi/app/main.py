@@ -34,11 +34,12 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt
+from . import audio as audio_mod
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="PIXI", version="4.1.0")
+app = FastAPI(title="PIXI", version="5.2.0")
 
 
 # --------------------------------------------------------------------------- #
@@ -1384,7 +1385,17 @@ async def greeting_startup(
 @app.post("/api/voice/verify")
 async def voice_verify(audio: UploadFile = File(...), token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     raw = await audio.read()
-    result = await __import__("asyncio").to_thread(voice.verify, raw)
+    import asyncio
+
+    # Validate/normalize the upload before speaker scoring; silence rejection
+    # is disabled here so the existing voiceprint check semantics are kept.
+    prepared = await asyncio.to_thread(audio_mod.process_audio, raw, trim=False,
+                                       require_speech=False)
+    if not prepared.get("ok"):
+        return {"ok": False, "reason": prepared.get("error") or "bad_audio",
+                "speaker": None, "score": None, "scores": [],
+                "needs_setup": not voice.any_voice()}
+    result = await asyncio.to_thread(voice.verify, prepared.get("normalized_wav") or raw)
     result["needs_setup"] = not voice.any_voice()
     if result.get("ok"):
         stage = "full"
@@ -1910,46 +1921,275 @@ async def chat_voice(
     persona_id: str = Form(""),
     lang: str = Form("auto"),
     browser_text: str = Form(""),
+    browser_confidence: str = Form(""),
     token: str = Header("", alias="X-Pixi-Token"),
 ) -> dict[str, Any]:
     """Verify the speaker, then return a transcript for the verified clip.
 
-    The speaker voiceprint is always checked first.  Chrome/Edge can provide a
-    live transcript from the Web Speech API; when it cannot (Electron or any
-    other client), the verified clip is transcribed by Google Web Speech.
-    A voice clip alone can never reach the agent without passing the
-    voiceprint gate.
+    Order is fixed: receive audio -> validate/normalize + VAD -> verify speaker
+    -> analyze mood -> transcribe.  A voice clip alone can never reach the
+    agent without passing the voiceprint gate, and uncertain transcripts of
+    potentially dangerous commands are flagged for confirmation/repeat.
     """
     raw = await audio.read()
     import asyncio
 
-    check = await asyncio.to_thread(voice.verify, raw)
+    prepared = await asyncio.to_thread(audio_mod.process_audio, raw)
+    if not prepared.get("ok"):
+        return {"ok": False, "reason": prepared.get("error") or "bad_audio",
+                "speaker": None, "scores": [],
+                "detail": prepared.get("message", ""),
+                "audio": audio_mod.audio_metadata(prepared)}
+    verify_wav = prepared.get("normalized_wav") or raw
+    check = await asyncio.to_thread(voice.verify, verify_wav)
     if not check.get("ok"):
         return {"ok": False, "reason": "not_recognised", "speaker": None,
-                "scores": check.get("scores", [])}
-    tone = await asyncio.to_thread(mood.analyze_audio, raw)
+                "scores": check.get("scores", []),
+                "audio": audio_mod.audio_metadata(prepared)}
+    tone_wav = prepared.get("wav") or verify_wav
+    tone = await asyncio.to_thread(mood.analyze_audio, tone_wav)
     mood.set_last_voice(tone)
     text_mood = mood.fuse({}, tone)
-    text = (browser_text or "").strip()
-    stt_error = ""
-    if not text:
-        text, stt_error = await _transcribe_voice(raw, lang)
-    return {"ok": True, "speaker": check.get("speaker"), "score": check.get("score"),
-            "mood": text_mood, "voice_tone": tone, "text": text, "stt_error": stt_error}
+    transcription = await _transcribe_voice_detailed(
+        verify_wav, lang, prepared=prepared, browser_text=browser_text,
+        browser_confidence=_parse_confidence(browser_confidence),
+        vocabulary=_transcription_vocabulary(),
+    )
+    text = str(transcription.get("text") or "").strip()
+    stt_error = str(transcription.get("error") or "")
+    guard = _voice_command_guard(text, transcription, prepared)
+    response: dict[str, Any] = {
+        "ok": True,
+        "speaker": check.get("speaker"),
+        "score": check.get("score"),
+        "mood": text_mood,
+        "voice_tone": tone,
+        "text": text,
+        "stt_error": stt_error,
+        "transcription": transcription,
+        "audio": audio_mod.audio_metadata(prepared),
+        "needs_confirmation": bool(guard.get("required")),
+    }
+    if guard.get("required"):
+        response["confirm_prompt"] = guard.get("prompt", "")
+        response["confirmation"] = guard
+    return response
+
+
+def _parse_confidence(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        conf = float(value)
+    except (TypeError, ValueError):
+        return None
+    if not (0.0 <= conf <= 1.0):
+        return None
+    return round(conf, 4)
+
+
+_DEFAULT_CONTEXT_TERMS = (
+    "PIXI", "OpenCode", "Chrome", "Edge", "Firefox", "Spotify", "WhatsApp",
+    "Telegram", "Discord", "YouTube", "Gmail", "Google Calendar", "VS Code",
+    "PowerShell", "Python", "JavaScript", "TypeScript", "FastAPI", "SQLite",
+    "Electron", "Freefall", "Silero", "Groq", "Whisper",
+)
+
+
+def _transcription_vocabulary() -> list[str]:
+    """Optional contextual vocabulary: PIXI, personas, apps, tech, user terms."""
+    terms: list[str] = list(stt.DEFAULT_VOCABULARY)
+    terms.extend(_DEFAULT_CONTEXT_TERMS)
+    terms.extend(getattr(config, "STT_VOCABULARY", []) or [])
+    try:
+        raw = db.get_setting("stt_vocabulary", "") or ""
+        terms.extend([t.strip() for t in str(raw).split(",") if t.strip()])
+    except Exception:
+        pass
+    try:
+        with db.connect() as conn:
+            rows = conn.execute("select name from personas").fetchall()
+        terms.extend([str(r["name"]).strip() for r in rows if str(r["name"] or "").strip()])
+    except Exception:
+        pass
+    out: list[str] = []
+    seen: set[str] = set()
+    for term in terms:
+        key = str(term).strip().lower()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(str(term).strip())
+    return out
+
+
+_DANGEROUS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("destructive file/system", re.compile(
+        r"\b(?:delete|remove|erase|wipe|destroy|overwrite|format|uninstall|"
+        r"clear|empty|drop|truncate|rmdir|rm\s+-rf|del|rd|remove-item|"
+        r"shutdown|shut\s+down|restart|reboot|kill|terminate)\b|"
+        r"rm\s+-rf|remove-item|format\s+[a-z]:",
+        re.IGNORECASE | re.UNICODE,
+    )),
+    ("send/external action", re.compile(
+        r"\b(?:send|post|publish|tweet|email|forward|share)\b",
+        re.IGNORECASE | re.UNICODE,
+    )),
+    ("payment/purchase", re.compile(
+        r"\b(?:pay|payment|purchase|buy|order|transfer|checkout)\b",
+        re.IGNORECASE | re.UNICODE,
+    )),
+)
+
+_DANGEROUS_MULTILINGUAL = (
+    "delete karo", "remove karo", "uninstall karo", "format karo",
+    "hata do", "hatao", "mita do", "mitao", "delete kar do", "remove kar do",
+    "band karo", "bhej do", "bhejo", "kharid", "payment karo",
+    "حذف", "ڈیلیٹ", "مٹا", "بھیج", "खत्म", "हटा", "मिटा", "भेज",
+)
+
+
+def _detect_dangerous_command(text: str) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    for category, pattern in _DANGEROUS_PATTERNS:
+        if pattern.search(raw):
+            return category
+    low = raw.lower()
+    for phrase in _DANGEROUS_MULTILINGUAL:
+        if phrase in low:
+            return "potentially dangerous"
+    return ""
+
+
+def _uncertainty_reasons(text: str, transcription: dict[str, Any],
+                         audio_result: dict[str, Any] | None = None) -> list[str]:
+    reasons: list[str] = []
+    conf = transcription.get("confidence")
+    threshold = float(getattr(config, "STT_CONFIDENCE_THRESHOLD", 0.6) or 0.6)
+    if conf is not None:
+        try:
+            if float(conf) < threshold:
+                reasons.append("low_confidence")
+        except (TypeError, ValueError):
+            pass
+    stripped = str(text or "").strip()
+    if not stripped:
+        reasons.append("empty_transcript")
+    elif not re.search(r"[A-Za-z0-9\u0600-\u06FF\u0900-\u097F]", stripped):
+        reasons.append("unclear_transcript")
+    tokens = re.findall(r"[\w']+", stripped, flags=re.UNICODE)
+    if len(tokens) >= 4:
+        unique = len({t.lower() for t in tokens})
+        if unique / len(tokens) < 0.35:
+            reasons.append("repetitive_transcript")
+    if audio_result:
+        vad = audio_result.get("vad") or {}
+        ratio = vad.get("speech_ratio")
+        if isinstance(ratio, (int, float)) and ratio < 0.02:
+            reasons.append("low_speech_activity")
+    return reasons
+
+
+def _voice_command_guard(text: str, transcription: dict[str, Any],
+                         audio_result: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Require confirmation/repeat only for uncertain dangerous commands."""
+    category = _detect_dangerous_command(text)
+    if not category:
+        return {"required": False, "dangerous": False, "reasons": []}
+    reasons = _uncertainty_reasons(text, transcription, audio_result)
+    # The existing Google Web Speech backend exposes no confidence value.  Do
+    # not invent one: treat an unconfirmed dangerous command as uncertain and
+    # ask the user to repeat/confirm instead of silently executing it.
+    if transcription.get("confidence") is None:
+        reasons.append("confidence_unavailable")
+    reasons = list(dict.fromkeys(reasons))
+    if not reasons:
+        return {"required": False, "dangerous": True, "category": category, "reasons": []}
+    heard = str(text or "").strip()
+    prompt = (
+        f'I heard "{heard}", which sounds like a {category} command, but I am not '
+        "fully sure the transcription is accurate. Please repeat it or confirm the "
+        "exact target before I do anything."
+    )
+    return {
+        "required": True,
+        "dangerous": True,
+        "category": category,
+        "reasons": reasons,
+        "prompt": prompt,
+    }
+
+
+async def _transcribe_voice_detailed(raw: bytes, lang: str = "auto", *,
+                                     prepared: dict[str, Any] | None = None,
+                                     browser_text: str = "",
+                                     browser_confidence: float | None = None,
+                                     vocabulary: list[str] | None = None) -> dict[str, Any]:
+    """Transcribe a verified clip and return text plus provenance metadata."""
+    import asyncio
+
+    started = time.perf_counter()
+    requested = str(lang or "auto").strip().lower().replace("_", "-") or "auto"
+    vocab = vocabulary if vocabulary is not None else _transcription_vocabulary()
+    meta: dict[str, Any] = {
+        "text": "",
+        "requested_language": requested,
+        "detected_language": None if requested == "auto" else requested,
+        "language": None if requested == "auto" else requested,
+        "locale": None,
+        "provider": str(getattr(config, "STT_PROVIDER", "google_web_speech") or "google_web_speech"),
+        "model": str(getattr(config, "STT_MODEL", "google-web-speech") or "google-web-speech"),
+        "processing_ms": 0.0,
+        "confidence": None,
+        "error": "",
+    }
+
+    def done(error: str = "") -> dict[str, Any]:
+        meta["error"] = error
+        meta["processing_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        return meta
+
+    if prepared is None and raw:
+        prepared = await asyncio.to_thread(audio_mod.process_audio, raw)
+    if prepared is not None and not prepared.get("ok"):
+        return done(str(prepared.get("error") or "bad_audio"))
+
+    btext = str(browser_text or "").strip()
+    if btext:
+        meta.update({
+            "text": stt.normalize_with_vocabulary(btext, vocab),
+            "provider": "browser_web_speech",
+            "model": "browser-speech-recognition",
+            "confidence": browser_confidence,
+        })
+        return done("")
+
+    wav = (prepared or {}).get("wav") or (prepared or {}).get("normalized_wav") or raw
+    if not wav:
+        return done("empty_audio")
+    result = await asyncio.to_thread(stt.transcribe_google_detailed, wav, lang, vocab)
+    return result
 
 
 async def _transcribe_voice(raw: bytes, lang: str = "auto") -> tuple[str, str]:
     """Transcribe a voice clip with Google Web Speech.
 
-    Returns ``(text, error)``.  An empty error means success.  No LLM, Groq
-    key or other paid API is needed - only an internet connection for Google
-    Web Speech.
+    Returns ``(text, error)``.  An empty error means success.  Audio is
+    validated/normalized and trimmed before transcription.
     """
     import asyncio
 
     if not raw:
         return "", "empty_audio"
-    return await asyncio.to_thread(stt.transcribe_google, raw, lang)
+    prepared = await asyncio.to_thread(audio_mod.process_audio, raw)
+    if not prepared.get("ok"):
+        return "", str(prepared.get("error") or "bad_audio")
+    wav = prepared.get("wav") or prepared.get("normalized_wav") or raw
+    text, error = await asyncio.to_thread(stt.transcribe_google, wav, lang)
+    if text:
+        text = stt.normalize_with_vocabulary(text, _transcription_vocabulary())
+    return text, error
 
 
 # --------------------------------------------------------------------------- #
@@ -2702,7 +2942,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "4.1.0",
+    return {"ok": True, "app": "PIXI", "version": "5.2.0",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 

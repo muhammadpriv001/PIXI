@@ -13,10 +13,14 @@ from __future__ import annotations
 import io
 import logging
 import math
+import re
+import time
 import wave
 from typing import Any
 
 import numpy as np
+
+from . import config
 
 log = logging.getLogger("pixi.stt")
 
@@ -42,7 +46,7 @@ def _locales(lang: str) -> list[str]:
     if code in ("", "auto"):
         # Try the common languages PIXI supports; Google returns UnknownValueError
         # for a mismatch, so the next locale can be tried safely.
-        return ["en-US", "hi-IN", "ur-PK"]
+        return ["en-US", "en-IN", "hi-IN", "ur-PK"]
     if code in _LANG_LOCALES:
         primary = _LANG_LOCALES[code]
     elif len(code) == 2:
@@ -122,24 +126,117 @@ def to_wav16k(raw: bytes) -> bytes:
     return encode_wav(audio, sr)
 
 
-def transcribe_google(raw: bytes, lang: str = "auto") -> tuple[str, str]:
-    """Transcribe audio with Google Web Speech.
+def _locale_language(locale: str) -> str:
+    code = str(locale or "").strip().lower()
+    if code.startswith("ur"):
+        return "ur"
+    if code.startswith("hi"):
+        return "hi"
+    if code.startswith("en"):
+        return "en"
+    return code.split("-")[0] if code else ""
 
-    Returns ``(text, error)``.  An empty error means success.
-    No Groq key or LLM is used.
-    """
+
+# Safe, high-precision contextual vocabulary.  Entries are either a plain
+# canonical term or "Canonical=alias1|alias2".  Only explicit aliases are
+# normalised; arbitrary words are never replaced with guessed terminology.
+DEFAULT_VOCABULARY: tuple[str, ...] = (
+    "PIXI=pixie|pixy|picksee|piksee",
+    "OpenCode=open code",
+    "WhatsApp=whats app|what's app",
+    "GitHub=git hub",
+    "VS Code=vs code",
+    "PowerShell=power shell",
+    "FastAPI=fast api",
+    "SQLite=sql lite|sequel lite",
+    "Silero=silero vad",
+)
+
+
+def _parse_vocab_entry(entry: Any) -> tuple[str, list[str]]:
+    if isinstance(entry, dict):
+        term = str(entry.get("term") or entry.get("canonical") or "").strip()
+        aliases = entry.get("aliases") or []
+        if isinstance(aliases, str):
+            aliases = [a.strip() for a in aliases.split("|") if a.strip()]
+        return term, [str(a).strip() for a in aliases if str(a).strip()]
+    raw = str(entry or "").strip()
     if not raw:
-        return "", "empty_audio"
+        return "", []
+    if "=" in raw:
+        term, _, rest = raw.partition("=")
+        return term.strip(), [a.strip() for a in rest.split("|") if a.strip()]
+    return raw, []
+
+
+def normalize_with_vocabulary(text: str, vocabulary: list[Any] | tuple[Any, ...] | None = None) -> str:
+    """Apply explicit alias mappings from contextual vocabulary.
+
+    This only rewrites aliases the caller explicitly supplied (plus the small
+    built-in brand list).  It never guesses technical terms for ordinary words.
+    """
+    s = str(text or "")
+    if not s.strip():
+        return s
+    entries = list(DEFAULT_VOCABULARY)
+    if vocabulary:
+        entries.extend(vocabulary)
+    for entry in entries:
+        term, aliases = _parse_vocab_entry(entry)
+        if not term:
+            continue
+        for alias in aliases:
+            if not alias or alias.lower() == term.lower():
+                continue
+            escaped = re.escape(alias).replace(r"\ ", r"\s+")
+            pattern = rf"(?<![\w]){escaped}(?![\w])"
+            try:
+                s = re.sub(pattern, term, s, flags=re.IGNORECASE)
+            except re.error:
+                continue
+    return s
+
+
+def transcribe_google_detailed(raw: bytes, lang: str = "auto",
+                               vocabulary: list[Any] | tuple[Any, ...] | None = None) -> dict[str, Any]:
+    """Transcribe audio with Google Web Speech and return metadata.
+
+    Confidence is always ``None`` because Google Web Speech via
+    ``speech_recognition`` does not expose a meaningful confidence value; PIXI
+    never invents one.
+    """
+    started = time.perf_counter()
+    requested = str(lang or "auto").strip().lower().replace("_", "-") or "auto"
+    meta: dict[str, Any] = {
+        "text": "",
+        "requested_language": requested,
+        "detected_language": None if requested == "auto" else requested,
+        "language": None if requested == "auto" else requested,
+        "locale": None,
+        "provider": str(getattr(config, "STT_PROVIDER", "google_web_speech") or "google_web_speech"),
+        "model": str(getattr(config, "STT_MODEL", "google-web-speech") or "google-web-speech"),
+        "processing_ms": 0.0,
+        "confidence": None,
+        "error": "",
+    }
+
+    def done(error: str = "") -> dict[str, Any]:
+        meta["error"] = error
+        meta["processing_ms"] = round((time.perf_counter() - started) * 1000.0, 1)
+        return meta
+
+    if not raw:
+        return done("empty_audio")
     try:
         audio, sr = decode_audio(raw)
     except Exception as exc:
         log.warning("audio decode failed: %s", exc)
-        return "", "bad_audio"
+        return done("bad_audio")
     if audio.size < sr * 0.15:
-        return "", "too_short"
+        return done("too_short")
     peak = float(np.max(np.abs(audio))) if audio.size else 0.0
     if peak < 0.004:
-        return "", "silent"
+        return done("silent")
 
     # SpeechRecognition expects raw 16-bit little-endian PCM.
     x = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
@@ -151,7 +248,7 @@ def transcribe_google(raw: bytes, lang: str = "auto") -> tuple[str, str]:
         import speech_recognition as sr_mod
     except Exception as exc:
         log.warning("SpeechRecognition package unavailable: %s", exc)
-        return "", "stt_unavailable"
+        return done("stt_unavailable")
 
     recognizer = sr_mod.Recognizer()
     try:
@@ -163,20 +260,37 @@ def transcribe_google(raw: bytes, lang: str = "auto") -> tuple[str, str]:
     for locale in _locales(lang):
         try:
             text = recognizer.recognize_google(audio_data, language=locale)
-            text = str(text or "").strip()
+            text = normalize_with_vocabulary(str(text or "").strip(), vocabulary)
             if text:
-                return text, ""
+                meta.update({
+                    "text": text,
+                    "locale": locale,
+                    "detected_language": _locale_language(locale),
+                    "language": _locale_language(locale),
+                })
+                return done("")
             last_error = "empty_text"
         except sr_mod.UnknownValueError:
             last_error = "unintelligible"
             continue
         except sr_mod.RequestError as exc:
             log.warning("Google Web Speech request failed: %s", exc)
-            return "", "network"
+            return done("network")
         except Exception as exc:
             log.warning("Google Web Speech transcribe failed: %s", exc)
-            return "", "stt_error"
-    return "", last_error
+            return done("stt_error")
+    return done(last_error)
+
+
+def transcribe_google(raw: bytes, lang: str = "auto",
+                      vocabulary: list[Any] | tuple[Any, ...] | None = None) -> tuple[str, str]:
+    """Transcribe audio with Google Web Speech.
+
+    Returns ``(text, error)``.  An empty error means success.
+    No Groq key or LLM is used.
+    """
+    result = transcribe_google_detailed(raw, lang, vocabulary)
+    return str(result.get("text") or ""), str(result.get("error") or "")
 
 
 def inspect_google(raw: bytes) -> dict[str, Any]:
