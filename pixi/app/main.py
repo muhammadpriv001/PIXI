@@ -33,13 +33,13 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator
 from . import audio as audio_mod
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="PIXI", version="5.2.0")
+app = FastAPI(title="PIXI", version="5.2.1")
 
 
 # --------------------------------------------------------------------------- #
@@ -1876,7 +1876,35 @@ async def route_message(body: RouteIn, token: str = Header("", alias="X-Pixi-Tok
     if not text:
         return {"ok": True, "route": "chat"}
     route = await agent.decide_route(text)
-    return {"ok": True, "route": route}
+    classification = orchestrator.classify_request(text)
+    return {
+        "ok": True,
+        "route": route,
+        "category": orchestrator.ROUTE_TO_CATEGORY.get(route, classification.get("category", "conversation")),
+        "confidence": classification.get("confidence", 0.0),
+        "reasoning_tier": orchestrator.select_reasoning(
+            text, classification.get("category", "conversation"),
+            needs_clarification=bool(classification.get("needs_clarification")),
+        ).get("tier", "light"),
+        "needs_clarification": bool(classification.get("needs_clarification")),
+    }
+
+
+class OrchestratorCancelIn(BaseModel):
+    task_id: str
+    reason: str = "Cancelled by user."
+
+
+@app.get("/api/orchestrator/tasks")
+async def orchestrator_tasks(limit: int = 50, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "tasks": orchestrator.list_tasks(limit)}
+
+
+@app.post("/api/orchestrator/cancel")
+async def orchestrator_cancel(body: OrchestratorCancelIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return orchestrator.cancel_task(body.task_id, body.reason)
 
 
 @app.post("/api/chat")
@@ -2942,7 +2970,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "5.2.0",
+    return {"ok": True, "app": "PIXI", "version": "5.2.1",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 

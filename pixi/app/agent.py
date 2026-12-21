@@ -13,7 +13,8 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from . import agent_s, config, db, events, freefall, google, grok, memory, spotify, tools, whatsapp
+from . import (agent_s, config, db, events, freefall, google, grok, memory,
+               orchestrator, spotify, tools, whatsapp)
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -1150,7 +1151,17 @@ async def _maybe_context(text: str = "") -> str:
 
 
 async def decide_route(text: str) -> str:
-    """Classify a message as whatsapp, spotify, pc_control, task, chat, or visual via the hard-coded decider brain."""
+    """Classify a message into PIXI's legacy routes via the orchestrator.
+
+    The orchestrator uses cheap deterministic classification first and only
+    calls the existing hard-coded LLM decider when a request is genuinely
+    uncertain.  This preserves the old route contract for /api/route.
+    """
+    return await orchestrator.route_request(text, llm_decider=_llm_decide_route)
+
+
+async def _llm_decide_route(text: str) -> str:
+    """Existing hard-coded decider brain (six routes)."""
     msg = (text or "").strip()
     if not msg:
         return "chat"
@@ -2235,7 +2246,7 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
 
 
 async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: bool = False,
-                           route: str = "") -> dict[str, Any]:
+                           route: str = "", profile: str = "") -> dict[str, Any]:
     """A single character (manager small-talk or a directly-addressed teammate) replies."""
     pid = str(main.get("id") or "pixi")
     name = str(main.get("name") or pid)
@@ -2313,6 +2324,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
                 continue_last=False,
                 direct_fallback=True,
                 prefer_direct=True,
+                profile=profile,
             )
             if result.get("ok") and (result.get("output") or "").strip():
                 reply = (result.get("output") or "").strip()
@@ -2369,6 +2381,72 @@ async def respond(text: str, persona_id: str | None = None,
     route_hint = str(route or "").strip().lower().replace("-", "_")
     await _add("user", text, persona_id)
 
+    model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
+    orchestration: dict[str, Any] = {}
+    decision: dict[str, Any] = {}
+    orch_task_id = ""
+    try:
+        orchestration = await orchestrator.begin_request(
+            text, persona_id=persona_id, route_hint=route_hint, source="chat"
+        )
+        decision = orchestration.get("decision") or {}
+        orch_task_id = str(orchestration.get("task_id") or "")
+    except Exception:
+        log.warning("orchestrator planning failed; using legacy flow", exc_info=True)
+
+    async def _finalize_external(result: dict[str, Any], tool: str,
+                                 specialist: str = "conversation") -> dict[str, Any]:
+        if not orch_task_id:
+            return result
+        reply = str(result.get("reply") or "")
+        err = str(result.get("error") or "")
+        ok = (not err) and bool(reply)
+        try:
+            out = await orchestrator.complete_external(
+                orch_task_id,
+                result={"ok": ok, "reply": reply},
+                tool=tool,
+                specialist=specialist,
+                error=err,
+                model=str(result.get("model") or ""),
+            )
+        except Exception:
+            log.warning("orchestrator completion update failed", exc_info=True)
+            return result
+        result["orchestration_task_id"] = orch_task_id
+        if not result.get("task_id"):
+            result["task_id"] = orch_task_id
+        result["orchestration"] = out.get("orchestration")
+        result["action_state"] = out.get("action_state")
+        result["status"] = out.get("status")
+        result["verified"] = out.get("verified")
+        result["verification"] = out.get("verification")
+        result["category"] = out.get("category") or decision.get("category")
+        return result
+
+    # Ambiguous request: ask a clarifying question and execute nothing.
+    if decision.get("needs_clarification"):
+        outcome = await orchestrator.execute_decision(
+            decision, persona=main, persona_id=persona_id, lang=lang
+        )
+        reply = str(outcome.get("reply") or decision.get("clarification_question") or "What would you like me to do?")
+        await _add("assistant", reply, persona_id)
+        return {
+            "reply": reply,
+            "persona": main,
+            "persona_id": persona_id,
+            "tools": [],
+            "model": model_used,
+            "error": "",
+            "task_id": outcome.get("task_id") or orch_task_id,
+            "orchestration": outcome.get("orchestration"),
+            "status": outcome.get("status"),
+            "action_state": "clarification_required",
+            "verified": False,
+            "verification": outcome.get("verification"),
+            "category": "clarification_required",
+        }
+
     # WhatsApp requests (send / schedule / contacts / numbered disambiguation
     # pick) are handled directly through the bridge — never via screen control.
     # The routing decider may mark an implicit message ("tell Ali I'll be
@@ -2382,8 +2460,7 @@ async def respond(text: str, persona_id: str | None = None,
     if wa_result is not None:
         wa_reply = str(wa_result.get("reply") or "").strip() or "Okay."
         await _add("assistant", wa_reply, persona_id)
-        model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
-        return {
+        result = {
             "reply": wa_reply,
             "persona": main,
             "persona_id": persona_id,
@@ -2392,6 +2469,7 @@ async def respond(text: str, persona_id: str | None = None,
             "error": "" if wa_result.get("ok", True) else str(wa_result.get("error") or ""),
             "whatsapp": wa_result,
         }
+        return await _finalize_external(result, "whatsapp", "messaging")
 
     # Spotify playback/playlist/loop/shuffle commands are handled directly via
     # Spotify's Web API — never through screen control. Show the task in the
@@ -2406,7 +2484,6 @@ async def respond(text: str, persona_id: str | None = None,
     if sp_result is not None:
         sp_reply = str(sp_result.get("reply") or "").strip() or "Okay."
         sp_ok = bool(sp_result.get("ok"))
-        model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
         now_ts = _task_now()
         rec: dict[str, Any] = {
             "id": uuid.uuid4().hex[:10],
@@ -2434,7 +2511,7 @@ async def respond(text: str, persona_id: str | None = None,
         _save_task(rec)
         await _emit_task(rec, "done")
         await _add("assistant", sp_reply, persona_id)
-        return {
+        result = {
             "reply": sp_reply,
             "persona": main,
             "persona_id": persona_id,
@@ -2444,6 +2521,36 @@ async def respond(text: str, persona_id: str | None = None,
             "spotify": sp_result,
             "task_id": rec["id"],
         }
+        return await _finalize_external(result, "spotify", "media")
+
+    # Categories the orchestrator coordinates directly (memory, environment,
+    # research, AR, desktop control, and composite multi-step plans).
+    if decision and orchestrator.should_execute_directly(decision):
+        outcome = await orchestrator.execute_decision(
+            decision, persona=main, persona_id=persona_id, lang=lang
+        )
+        reply = str(outcome.get("reply") or "").strip() or "Okay."
+        await _add("assistant", reply, persona_id)
+        status = str(outcome.get("status") or "")
+        err = "" if status in ("completed", "awaiting_confirmation") else str(outcome.get("error") or "")
+        result = {
+            "reply": reply,
+            "persona": main,
+            "persona_id": persona_id,
+            "tools": [outcome["tool"]] if outcome.get("tool") else [],
+            "model": outcome.get("model") or model_used,
+            "error": err,
+            "task_id": outcome.get("task_id") or orch_task_id,
+            "orchestration": outcome.get("orchestration"),
+            "status": status,
+            "action_state": outcome.get("action_state"),
+            "verified": bool(outcome.get("verified")),
+            "verification": outcome.get("verification"),
+            "category": outcome.get("category") or decision.get("category"),
+        }
+        if outcome.get("status") == "cancelled":
+            result["cancelled"] = True
+        return result
 
     roster = all_personas()
     if not roster:
@@ -2452,13 +2559,20 @@ async def respond(text: str, persona_id: str | None = None,
     # Only the chosen manager character directs/delegates tasks. Everyone else
     # just talks directly with the user in their own persona and session.
     if not is_manager(main):
-        return await _character_reply(main, text, manager_chat=False, route=route_hint)
+        result = await _character_reply(
+            main, text, manager_chat=False, route=route_hint,
+            profile=str(decision.get("model_profile") or ""),
+        )
+        return await _finalize_external(result, "conversation", "conversation")
 
     workers = [p for p in roster if str(p.get("id")) != persona_id]
-    model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
 
     if not workers:
-        return await _character_reply(main, text, manager_chat=True, route=route_hint)
+        result = await _character_reply(
+            main, text, manager_chat=True, route=route_hint,
+            profile=str(decision.get("model_profile") or ""),
+        )
+        return await _finalize_external(result, "conversation", "conversation")
 
     # If the user explicitly mentioned a teammate (not the manager), force
     # assignment to that character.
@@ -2467,14 +2581,14 @@ async def respond(text: str, persona_id: str | None = None,
         mentioned = None
 
     try:
-        decision = await _director_decide(main, text, workers)
+        director_decision = await _director_decide(main, text, workers)
     except Exception:
-        decision = {"action": "reply", "target": "", "task": text, "reply": ""}
+        director_decision = {"action": "reply", "target": "", "task": text, "reply": ""}
 
-    action = str(decision.get("action") or "reply").lower().strip()
-    target_id = str(decision.get("target") or "").strip().lower()
-    task = str(decision.get("task") or text).strip() or text
-    reply = str(decision.get("reply") or "").strip()
+    action = str(director_decision.get("action") or "reply").lower().strip()
+    target_id = str(director_decision.get("target") or "").strip().lower()
+    task = str(director_decision.get("task") or text).strip() or text
+    reply = str(director_decision.get("reply") or "").strip()
 
     # explicit mention overrides
     if mentioned:
@@ -2502,6 +2616,18 @@ async def respond(text: str, persona_id: str | None = None,
         elif status == "queued" and "queue" not in reply.lower():
             reply = f"{reply} (queued for {tname}.)"
         await _add("assistant", reply, persona_id)
+        delegated_snap: dict[str, Any] = {}
+        if orch_task_id:
+            try:
+                delegated_snap = orchestrator.mark_delegated(
+                    orch_task_id,
+                    target_id=str(target.get("id") or ""),
+                    delegated_task_id=str(task_rec.get("id") or ""),
+                    reply=reply,
+                    status=status,
+                )
+            except Exception:
+                log.warning("orchestrator delegation update failed", exc_info=True)
         return {
             "reply": reply,
             "persona": main,
@@ -2512,11 +2638,22 @@ async def respond(text: str, persona_id: str | None = None,
             "assigned_to": str(target.get("id")),
             "task_id": str(task_rec.get("id") or ""),
             "task_status": status,
+            "orchestration_task_id": orch_task_id,
+            "orchestration": delegated_snap,
+            "status": "running" if orch_task_id else "",
+            "action_state": "planned",
+            "verified": False,
+            "category": decision.get("category") if decision else "",
         }
 
     # normal conversation reply by the manager character
     if not reply:
-        direct = await _character_reply(main, text, manager_chat=True, route=route_hint)
-        return direct
+        direct = await _character_reply(
+            main, text, manager_chat=True, route=route_hint,
+            profile=str(decision.get("model_profile") or ""),
+        )
+        return await _finalize_external(direct, "conversation", "conversation")
     await _add("assistant", reply, persona_id)
-    return {"reply": reply, "persona": main, "persona_id": persona_id, "tools": [], "model": model_used, "error": ""}
+    result = {"reply": reply, "persona": main, "persona_id": persona_id,
+              "tools": [], "model": model_used, "error": ""}
+    return await _finalize_external(result, "conversation", "conversation")
