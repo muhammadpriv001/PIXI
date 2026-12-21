@@ -566,7 +566,7 @@ async def _kill_proc(proc: asyncio.subprocess.Process) -> None:
 
 
 async def run_task(task: str, *, task_id: str = "", app: dict[str, Any] | None = None,
-                   timeout: float | None = None,
+                   timeout: float | None = None, approved: bool = False,
                    on_update: Callable[..., Any] | None = None) -> dict[str, Any]:
     """Open the target ribbon app in PIXI's app box, then run Freefall inside it."""
     global _PROC
@@ -578,6 +578,8 @@ async def run_task(task: str, *, task_id: str = "", app: dict[str, Any] | None =
     if not available():
         return {"ok": False, "error": "Freefall runtime is not installed."}
 
+    from . import automation, policy
+
     target_app = app if isinstance(app, dict) and app.get("appId") else await pick_app(task)
     if not target_app:
         return {
@@ -587,6 +589,24 @@ async def run_task(task: str, *, task_id: str = "", app: dict[str, Any] | None =
         }
     if not target_app.get("targetExe") and target_app.get("kind") == "exe":
         target_app = {**target_app, "targetExe": target_app.get("exe", "")}
+    off_limits = automation.hands_off(target_app)
+    if off_limits:
+        return {
+            "ok": False, "blocked": True,
+            "error": f"I won't automate {off_limits} because it handles commands, passwords or credentials.",
+        }
+    task_decision = policy.classify_automation_task(task)
+    if task_decision.level == policy.DENY:
+        return {"ok": False, "blocked": True, "error": task_decision.reason}
+    if task_decision.level == policy.ASK and not approved:
+        from . import tools
+        ok, status = await tools.request_approval(
+            "pc_control", {"task": task, "app": target_app.get("name", "")},
+            task_decision.reason, timeout=120,
+        )
+        if not ok:
+            return {"ok": False, "cancelled": True,
+                    "error": f"User {status} the risky desktop action."}
 
     _STATE.update({
         "active": True, "status": "running", "task": task, "app": target_app,

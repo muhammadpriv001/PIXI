@@ -1330,58 +1330,14 @@ async def ar_command(body: CommandIn) -> dict[str, Any]:
 
 
 async def _transcribe_audio(raw: bytes, lang: str = "auto") -> tuple[str, str]:
+    """Transcribe AR voice with Google Web Speech (no Groq/LLM key needed)."""
+    import asyncio
+
+    from . import stt
+
     if not raw:
         return "", "empty_audio"
-    try:
-        import array
-        import io
-        import wave
-
-        with wave.open(io.BytesIO(raw), "rb") as w:
-            if w.getsampwidth() == 2 and w.getnframes():
-                samples = array.array("h")
-                samples.frombytes(w.readframes(w.getnframes()))
-                peak = max((abs(s) for s in samples), default=0)
-                if peak < 180:
-                    return "", "silent"
-    except Exception:
-        pass
-    try:
-        from . import grok
-
-        key, _model, base = grok.credentials()
-    except Exception:
-        key, base = "", ""
-    if not key:
-        return "", "no_key"
-    model = (os.environ.get("GROQ_STT_MODEL") or "whisper-large-v3-turbo").strip()
-    data: dict[str, str] = {"model": model, "response_format": "json", "temperature": "0"}
-    code = (lang or "").strip().lower()
-    if code in ("en", "hi", "ur"):
-        data["language"] = code
-    elif code == "roman":
-        data["language"] = "hi"
-    try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            res = await client.post(
-                f"{base}/audio/transcriptions",
-                headers={"Authorization": f"Bearer {key}"},
-                files={"file": ("speech.wav", raw, "audio/wav")},
-                data=data,
-            )
-    except Exception as exc:
-        log.warning("AR transcription failed: %s", str(exc)[:180])
-        return "", "network"
-    if res.status_code != 200:
-        if res.status_code == 429:
-            return "", "rate_limited"
-        return "", f"http_{res.status_code}"
-    try:
-        payload = res.json() or {}
-    except Exception:
-        return "", "bad_response"
-    text = str(payload.get("text") or "").strip()
-    return text, "" if text else "empty_text"
+    return await asyncio.to_thread(stt.transcribe_google, raw, lang)
 
 
 def _parse_json_field(raw: str, fallback: Any) -> Any:

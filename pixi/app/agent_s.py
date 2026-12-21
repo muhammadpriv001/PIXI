@@ -626,12 +626,28 @@ def _save_run_log(path: Path, meta: dict[str, Any], events: list[dict[str, Any]]
 
 async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
                    max_turns: int | None = None, timeout: float | None = None,
+                   approved: bool = False,
                    on_update: UpdateFn | None = None) -> dict[str, Any]:
     """Run one Agent S3 desktop task.  Blocks until it finishes or is stopped."""
     global _PROC
     task = (task or "").strip()
     if not task:
         return {"ok": False, "error": "No task text."}
+    from . import automation, policy
+    off_limits = automation.hands_off(task)
+    if off_limits:
+        return {"ok": False, "blocked": True,
+                "error": f"I won't automate {off_limits} because it handles commands, passwords or credentials."}
+    task_decision = policy.classify_automation_task(task)
+    if task_decision.level == policy.DENY:
+        return {"ok": False, "blocked": True, "error": task_decision.reason}
+    if task_decision.level == policy.ASK and not approved:
+        from . import tools
+        ok, status = await tools.request_approval(
+            "pc_control", {"task": task}, task_decision.reason, timeout=120)
+        if not ok:
+            return {"ok": False, "cancelled": True,
+                    "error": f"User {status} the risky desktop action."}
     # WhatsApp is handled exclusively through the connected WhatsApp bridge
     # (send/schedule/contacts and PIXI-group listening), never desktop control
     # or a browser WhatsApp Web tab.  Refuse any such task as a last resort.

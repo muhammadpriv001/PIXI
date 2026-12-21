@@ -68,6 +68,13 @@ def _local_context() -> str:
             parts.append("Recent emails: none found.")
     except Exception as e:
         parts.append(f"Gmail unavailable: {e}")
+    try:
+        from . import secondbrain
+        sb = secondbrain.context_prompt(2500)
+        if sb:
+            parts.append(sb)
+    except Exception:
+        pass
     return "\n\n".join(parts)
 
 
@@ -81,7 +88,16 @@ _ACTIVE_MODEL: str = ""
 _ACTIVE_MODEL_KEY = "opencode_active_model"
 
 
-def _model_chain() -> list[str]:
+def _model_chain(profile: str = "") -> list[str]:
+    profile = str(profile or "").strip()
+    if profile:
+        try:
+            from . import model_profiles
+            chosen = model_profiles.chain(profile)
+            if chosen:
+                return chosen
+        except Exception:
+            log.debug("model profile lookup failed", exc_info=True)
     chain: list[str] = []
     preferred = (getattr(config, "OPENCODE_MODEL", "") or "").strip()
     pool = [preferred, *(getattr(config, "OPENCODE_MODELS", []) or [])]
@@ -597,7 +613,7 @@ def _repair_opencode_session_directory(session_id: str, target_dir: str, old_dir
         return False
 
 
-async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool = True, session_id: str = "", continue_last: bool = False, timeout: int | None = None, session_key: str = "", extra_files: list[str] | None = None, direct_fallback: bool = False, prefer_direct: bool = False) -> dict[str, Any]:
+async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool = True, session_id: str = "", continue_last: bool = False, timeout: int | None = None, session_key: str = "", extra_files: list[str] | None = None, direct_fallback: bool = False, prefer_direct: bool = False, profile: str = "") -> dict[str, Any]:
     """Run opencode in the stored session, rolling the model on failure.
 
     Models are never pinged or probed.  The active model is remembered and is
@@ -612,7 +628,8 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
         if _is_real_session(stored):
             session_id = stored
 
-    chain = _model_chain() or [""]
+    profile = str(profile or "").strip()
+    chain = _model_chain(profile) or [""]
 
     async def _direct_groq() -> dict[str, Any] | None:
         """Last-resort direct Groq API call (no opencode session/tools) for
@@ -647,7 +664,7 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
 
     last: dict[str, Any] = {"ok": False, "error": "opencode produced no usable response."}
     tried: set[str] = set()
-    model = _active_model(chain)
+    model = _active_model(chain) if not profile else chain[0]
     while model and model not in tried:
         tried.add(model)
         result = await _run_opencode_attempt(
@@ -661,7 +678,8 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
             if session_key:
                 _store_session(session_key, sid)
         if result.get("ok"):
-            _set_active_model(model)
+            if not profile:
+                _set_active_model(model)
             _MODEL_COOLDOWN.pop(model, None)
             return result
         last = result
@@ -675,7 +693,8 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
             break
         log.warning("opencode model %s failed (%s); rolling to %s in the same session",
                     model, detail[:180] or "error", nxt)
-        _set_active_model(nxt)
+        if not profile:
+            _set_active_model(nxt)
         model = nxt
 
     if direct_fallback:

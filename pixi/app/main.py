@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
@@ -1915,9 +1915,10 @@ async def chat_voice(
     """Verify the speaker, then return a transcript for the verified clip.
 
     The speaker voiceprint is always checked first.  Chrome/Edge can provide a
-    live transcript from the Web Speech API; when it cannot (Electron, offline
-    builds), the verified clip is transcribed by Groq Whisper.  A voice clip
-    alone can never reach the agent without passing the voiceprint gate.
+    live transcript from the Web Speech API; when it cannot (Electron or any
+    other client), the verified clip is transcribed by Google Web Speech.
+    A voice clip alone can never reach the agent without passing the
+    voiceprint gate.
     """
     raw = await audio.read()
     import asyncio
@@ -1938,70 +1939,17 @@ async def chat_voice(
 
 
 async def _transcribe_voice(raw: bytes, lang: str = "auto") -> tuple[str, str]:
-    """Transcribe a verified voice clip with Groq Whisper.
+    """Transcribe a voice clip with Google Web Speech.
 
-    Returns ``(text, error)``.  An empty error means success.  This keeps the
-    same Groq credentials the rest of PIXI already uses, and works inside the
-    Electron desktop app where Chromium's Web Speech API is unavailable.
+    Returns ``(text, error)``.  An empty error means success.  No LLM, Groq
+    key or other paid API is needed - only an internet connection for Google
+    Web Speech.
     """
+    import asyncio
+
     if not raw:
         return "", "empty_audio"
-    # Ignore near-silent clips so the model cannot hallucinate a command.
-    try:
-        import array
-        import io
-        import wave
-
-        with wave.open(io.BytesIO(raw), "rb") as w:
-            if w.getsampwidth() == 2 and w.getnframes():
-                samples = array.array("h")
-                samples.frombytes(w.readframes(w.getnframes()))
-                peak = max((abs(s) for s in samples), default=0)
-                if peak < 180:
-                    return "", "silent"
-    except Exception:
-        pass
-    key, _model, base = grok.credentials()
-    if not key:
-        return "", "no_key"
-    model = (os.environ.get("GROQ_STT_MODEL") or "whisper-large-v3-turbo").strip()
-    data: dict[str, str] = {
-        "model": model,
-        "response_format": "json",
-        "temperature": "0",
-    }
-    code = (lang or "").strip().lower()
-    if code in ("en", "hi", "ur"):
-        data["language"] = code
-    elif code == "roman":
-        # Roman Hindi/Urdu is Hindi/Urdu speech written in Latin script.
-        data["language"] = "hi"
-        data["prompt"] = (
-            "Roman Hindi/Urdu written in Latin script, for example: "
-            "mujhe kal subah yaad dilana."
-        )
-    try:
-        async with httpx.AsyncClient(timeout=90) as client:
-            res = await client.post(
-                f"{base}/audio/transcriptions",
-                headers={"Authorization": f"Bearer {key}"},
-                files={"file": ("speech.wav", raw, "audio/wav")},
-                data=data,
-            )
-    except Exception as exc:
-        log.warning("voice transcription request failed: %s", str(exc)[:200])
-        return "", "network"
-    if res.status_code != 200:
-        log.warning("voice transcription failed (%s): %s", res.status_code, res.text[:300])
-        if res.status_code == 429:
-            return "", "rate_limited"
-        return "", f"http_{res.status_code}"
-    try:
-        payload = res.json()
-    except Exception:
-        return "", "bad_response"
-    text = str((payload or {}).get("text") or "").strip()
-    return text, "" if text else "empty_text"
+    return await asyncio.to_thread(stt.transcribe_google, raw, lang)
 
 
 # --------------------------------------------------------------------------- #

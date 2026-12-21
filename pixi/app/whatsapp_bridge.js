@@ -53,6 +53,20 @@ let clientReady = false;
 let currentQr = null;
 // Texts PIXI sent itself, so our own replies are never treated as user input.
 const sentTexts = new Map();
+// Voice-note ids already forwarded, preventing duplicate processing.
+const seenVoiceIds = new Set();
+
+function rememberVoiceId(id) {
+  const key = String(id || '');
+  if (!key) return true;
+  if (seenVoiceIds.has(key)) return false;
+  seenVoiceIds.add(key);
+  if (seenVoiceIds.size > 400) {
+    const first = seenVoiceIds.values().next().value;
+    seenVoiceIds.delete(first);
+  }
+  return true;
+}
 
 function wsSend(payload) {
   if (ws && ws.readyState === WebSocket.OPEN) {
@@ -346,6 +360,87 @@ async function destroyClient() {
 // cached build from the wppconnect wa-version archive instead.
 const WEB_VERSION = process.env.WA_WEB_VERSION || '2.3000.1054241206-alpha';
 
+async function handleVoiceMessage(msg, chat, groupName) {
+  const msgId = msg && msg.id && msg.id._serialized ? msg.id._serialized : '';
+  const author = (msg && (msg.author || msg.from)) || '';
+  try {
+    console.log(`[bridge] Voice message from ${author || 'unknown'} in "${groupName}" — downloading...`);
+    let media;
+    try {
+      media = await msg.downloadMedia();
+    } catch (e) {
+      console.error('[bridge] Failed to download voice message:', e.message);
+      wsSend({
+        type: 'incoming_voice',
+        from: chat.id._serialized,
+        author,
+        fromMe: !!msg.fromMe,
+        group: GROUP_NAME,
+        message_id: msgId,
+        timestamp: msg.timestamp,
+        duration: msg.duration || 0,
+        data: '',
+        error: 'download_failed',
+      });
+      return;
+    }
+    const b64 = media && media.data ? String(media.data) : '';
+    if (!b64) {
+      console.error('[bridge] Voice message download returned no audio data.');
+      wsSend({
+        type: 'incoming_voice',
+        from: chat.id._serialized,
+        author,
+        fromMe: !!msg.fromMe,
+        group: GROUP_NAME,
+        message_id: msgId,
+        timestamp: msg.timestamp,
+        duration: msg.duration || 0,
+        data: '',
+        error: 'empty_audio',
+      });
+      return;
+    }
+    const approxBytes = Math.floor(b64.length * 3 / 4);
+    if (approxBytes > 24 * 1024 * 1024) {
+      console.error('[bridge] Voice message too large:', approxBytes, 'bytes');
+      wsSend({
+        type: 'incoming_voice',
+        from: chat.id._serialized,
+        author,
+        fromMe: !!msg.fromMe,
+        group: GROUP_NAME,
+        message_id: msgId,
+        timestamp: msg.timestamp,
+        duration: msg.duration || 0,
+        data: '',
+        error: 'too_large',
+      });
+      return;
+    }
+    const ok = wsSend({
+      type: 'incoming_voice',
+      from: chat.id._serialized,
+      author,
+      fromMe: !!msg.fromMe,
+      group: GROUP_NAME,
+      message_id: msgId,
+      mimetype: (media && media.mimetype) || msg.mimetype || 'audio/ogg',
+      filename: (media && media.filename) || '',
+      duration: msg.duration || 0,
+      timestamp: msg.timestamp,
+      data: b64,
+    });
+    if (!ok) {
+      console.error('[bridge] WebSocket not open, cannot forward voice message');
+    } else {
+      console.log(`[bridge] Forwarded voice message (${approxBytes} bytes, ${(media && media.mimetype) || msg.mimetype || 'audio/ogg'})`);
+    }
+  } catch (e) {
+    console.error('[bridge] Voice message handler failed:', (e && (e.stack || e.message)) || e);
+  }
+}
+
 function initClient() {
   client = new Client({
     authStrategy: new LocalAuth(),
@@ -399,6 +494,17 @@ function initClient() {
         return;
       }
 
+      const msgId = msg.id && msg.id._serialized ? msg.id._serialized : '';
+      const mimetype = String(msg.mimetype || '');
+      const isVoice = !!msg.hasMedia && (
+        msg.type === 'ptt' || msg.type === 'audio' || /^audio\//i.test(mimetype)
+      );
+      if (isVoice) {
+        if (!rememberVoiceId(msgId || `${msg.timestamp || ''}:${msg.from || ''}`)) return;
+        await handleVoiceMessage(msg, chat, groupName);
+        return;
+      }
+
       const text = (msg.body || '').trim();
       if (!text) return;
 
@@ -429,6 +535,7 @@ function initClient() {
           text: text,
           group: GROUP_NAME,
           timestamp: msg.timestamp,
+          message_id: msgId,
         }));
       } else {
         console.error('[bridge] WebSocket not open, cannot forward message');
