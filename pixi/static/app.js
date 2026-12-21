@@ -262,7 +262,8 @@ function playVoiceDemo(voiceId) {
 }
 
 
-const LANG_LOCALE = { auto: "en-US", en: "en-US", roman: "en-IN" };
+const LANG_LOCALE = { auto: "en-US", en: "en-US", "en-us": "en-US", "en-gb": "en-GB", "en-in": "en-IN", hi: "hi-IN", ur: "ur-PK", roman: "en-IN" };
+const MAX_RECORD_MS = 120000;
 
 /* ------------------------------------------------------------------ */
 /* plumbing */
@@ -455,7 +456,9 @@ async function recordFor() {
   const rec = await startRecording();
   const started = Date.now();
   return new Promise((resolve) => {
+    let timer = null;
     const finish = async () => {
+      if (timer) clearTimeout(timer);
       window.removeEventListener("pointerup", finish);
       window.removeEventListener("pointercancel", finish);
       const elapsed = Date.now() - started;
@@ -464,6 +467,7 @@ async function recordFor() {
       S.busy = false;
       resolve(blob);
     };
+    timer = setTimeout(finish, MAX_RECORD_MS);
     window.addEventListener("pointerup", finish, { once: true });
     window.addEventListener("pointercancel", finish, { once: true });
   });
@@ -482,9 +486,11 @@ async function recordToggle() {
   }
   const started = Date.now();
   return new Promise((resolve) => {
+    let timer = null;
     const stop = async () => {
       if (!S.micStop) return;
       S.micStop = null;
+      if (timer) clearTimeout(timer);
       const elapsed = Date.now() - started;
       if (elapsed < 400) await new Promise(r => setTimeout(r, 400 - elapsed));
       const blob = await stopRecording(rec);
@@ -492,6 +498,7 @@ async function recordToggle() {
       resolve(blob);
     };
     S.micStop = stop;
+    timer = setTimeout(stop, MAX_RECORD_MS);
   });
 }
 
@@ -518,17 +525,27 @@ async function recordClips(n, ms = 3500, label = "sample") {
 function startSpeech() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) return null;
+  // Automatic detection must not be forced into one browser locale; let the
+  // server-side multilingual transcription handle auto mode instead.
+  const langCode = String(S.lang || "auto").toLowerCase();
+  if (!langCode || langCode === "auto") return null;
   const rec = new SR();
-  rec.lang = LANG_LOCALE[S.lang] || "en-US";
+  rec.lang = LANG_LOCALE[langCode] || "en-US";
   rec.interimResults = true;
   rec.continuous = true;
   let finalText = "";
+  const finalConfidence = [];
   rec.onresult = (e) => {
     let interim = "";
     for (let i = e.resultIndex; i < e.results.length; i++) {
       const t = e.results[i][0].transcript;
-      if (e.results[i].isFinal) finalText += t + " ";
-      else interim += t;
+      if (e.results[i].isFinal) {
+        finalText += t + " ";
+        const c = Number(e.results[i][0].confidence);
+        if (Number.isFinite(c) && c > 0 && c <= 1) finalConfidence.push(c);
+      } else {
+        interim += t;
+      }
     }
     if (interim.trim()) setTicker(`"${interim.trim()}"`);
   };
@@ -537,6 +554,9 @@ function startSpeech() {
   return {
     stop: () => { try { rec.stop(); } catch { /* noop */ } },
     text: () => finalText.trim(),
+    confidence: () => finalConfidence.length
+      ? finalConfidence.reduce((a, b) => a + b, 0) / finalConfidence.length
+      : null,
   };
 }
 
@@ -2655,6 +2675,7 @@ async function talk(button, mode = "hold") {
     await new Promise(r => setTimeout(r, 250));
   }
   const browserText = (speech?.text() || "").trim();
+  const browserConfidence = speech?.confidence?.();
   setTicker("checking voiceprint...");
   $("#vc-label").textContent = "Verifying voiceprint and transcribing...";
   const form = new FormData();
@@ -2662,13 +2683,23 @@ async function talk(button, mode = "hold") {
   form.append("persona_id", S.personaId || "");
   form.append("lang", S.lang);
   form.append("browser_text", browserText);
+  if (browserConfidence != null) form.append("browser_confidence", String(browserConfidence));
   const check = await apiForm("/api/chat/voice", form);
   $("#orb").classList.remove("listening");
   $("#vc-label").textContent = "Opening the voice channel...";
   if (!check.ok) {
     setTicker("");
-    if (check.reason === "no_models") {
+    const why = check.reason || "";
+    if (why === "no_models") {
       toast("No voiceprint yet. Add one in Settings, then spoken commands will work. Typing always works.", "bad");
+    } else if (why === "silent" || why === "no_speech") {
+      toast("I didn't hear any speech in that recording. Try again or type it.", "bad");
+    } else if (why === "too_short") {
+      toast("That recording was too short. Hold a little longer and try again.", "bad");
+    } else if (why === "too_long") {
+      toast("That recording was too long. Try a shorter command.", "bad");
+    } else if (["empty_audio", "corrupted_audio", "unsupported_audio", "invalid_audio", "bad_audio"].includes(why)) {
+      toast("I couldn't read that audio. Please try recording again.", "bad");
     } else {
       toast("Voice not recognized - ignored (background speaker).", "bad");
     }
@@ -2691,6 +2722,14 @@ async function talk(button, mode = "hold") {
   }
   setTicker("");
   if (check.mood) setMood(check.mood);
+  if (check.needs_confirmation) {
+    const pid = S.personaId;
+    const speaker = (S.personas || []).find(x => x.id === pid) || null;
+    const prompt = check.confirm_prompt || "I'm not sure I heard that correctly. Please repeat or confirm before I act on it.";
+    addMessage("assistant", prompt, "voice confirmation needed", speaker);
+    toast("Command not executed - please repeat or confirm.", "bad");
+    return;
+  }
   sendText(text, check.mood);
 }
 

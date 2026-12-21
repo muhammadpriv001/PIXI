@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-5.1.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.2.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -50,20 +50,21 @@ PIXI Version 5.1.0 incorporates several design ideas from [Jarvis](https://githu
 ## Table of Contents
 
 1. [What is PIXI?](#what-is-pixi)
-2. [What's new in Version 5.0.0](#whats-new-in-version-500)
-3. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
-4. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
-5. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
-6. [Features](#features)
-7. [AR / VR HUD mode](#ar--vr-hud-mode)
-8. [Desktop automation with Freefall](#desktop-automation-with-freefall)
-9. [Install & run on Windows](#install--run-on-windows)
-10. [Configuration](#configuration)
-11. [First run](#first-run)
-12. [Useful commands](#useful-commands)
-13. [Troubleshooting](#troubleshooting)
-14. [Project layout](#project-layout)
-15. [Version](#version)
+2. [What's new in Version 5.2.0](#whats-new-in-version-520)
+3. [What's new in Version 5.0.0](#whats-new-in-version-500)
+4. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
+5. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
+6. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
+7. [Features](#features)
+8. [AR / VR HUD mode](#ar--vr-hud-mode)
+9. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+10. [Install & run on Windows](#install--run-on-windows)
+11. [Configuration](#configuration)
+12. [First run](#first-run)
+13. [Useful commands](#useful-commands)
+14. [Troubleshooting](#troubleshooting)
+15. [Project layout](#project-layout)
+16. [Version](#version)
 
 ---
 
@@ -91,6 +92,95 @@ routing brain, a manager, and isolated worker brains.
   fallback when Freefall is unavailable.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
+
+---
+
+## What's new in Version 5.2.0
+
+Version 5.2.0 upgrades the **voice-input pipeline**, adds dedicated audio
+validation/VAD, improves multilingual transcription handling and metadata, and
+adds confidence-aware confirmation for uncertain dangerous commands — while
+preserving the existing login, enrollment, speaker verification, chat and
+WhatsApp flows.
+
+### 🎙️ Audio validation, VAD and silence trimming (`pixi/app/audio.py`)
+- **Format validation** for browser WAV, WhatsApp voice notes and other common
+  audio containers (OGG, MP3, M4A, WebM, FLAC, AIFF), with safe handling of
+  empty, corrupted and unsupported audio.
+- **Consistent normalization** to 16 kHz mono PCM, with duration measurement.
+- **Silence and near-silence detection** plus **voice activity detection (VAD)**.
+- **Silence trimming** removes unnecessary leading/trailing silence before
+  transcription/mood analysis.
+- **Configurable minimum and maximum recording duration** via environment
+  variables.
+- **Optional Silero VAD** backend: uses a local TorchScript model path if
+  configured, loads it once and reuses it, and never downloads a model at
+  startup. If unavailable, PIXI falls back to the lightweight energy VAD.
+- **Voice pipeline order is fixed**:
+  1. Receive audio
+  2. Validate/normalize audio + VAD
+  3. Verify speaker (existing MFCC + GMM system, unchanged)
+  4. Analyze mood
+  5. Transcribe
+  6. Pass verified text to the agent
+- Unverified audio still never reaches the assistant's execution tools.
+  Speaker verification remains independent of transcription.
+
+### 🌐 Multilingual transcription and metadata
+- Preserves the existing free **Google Web Speech** integration in `stt.py`
+  (no paid provider or API key added; there is no Whisper/Groq STT integration
+  in the current codebase to preserve).
+- Supports **English, Urdu, Hindi, Roman Urdu, Roman Hindi, and mixed
+  English/Urdu/Hindi** speech. Automatic language mode (`auto`) tries locales
+  without forcing one language; the browser recognizer is skipped in `auto`
+  mode so the server-side multilingual path handles it.
+- Transcription responses now include metadata:
+  - transcript text
+  - requested and detected language
+  - provider and model
+  - processing duration
+  - confidence **only when the provider exposes a meaningful value**
+    (Google Web Speech returns none, so PIXI reports `null` instead of
+    inventing one)
+  - error/failure reason
+- **Optional contextual vocabulary** helps recognise PIXI, persona/character
+  names, common apps, project names, technical terms and user-defined terms.
+  Only explicit alias mappings are normalized; PIXI never replaces the user's
+  words with guessed technical terminology.
+
+### 🛡️ Confidence-aware command handling
+- If a transcript is uncertain and the command looks potentially dangerous
+  (for example "Delete the old project folder."), PIXI asks the user to repeat
+  or confirm the exact target instead of silently executing it.
+- Ordinary conversation does not require confirmation.
+- Because Google Web Speech provides no confidence score, server-side
+  dangerous commands are treated conservatively and require confirmation.
+- New `/api/chat/voice` response fields: `transcription`, `audio`,
+  `needs_confirmation`, and (when required) `confirm_prompt` / `confirmation`.
+- `/api/voice/verify` now validates/normalizes uploads before scoring while
+  preserving existing speaker verification behavior.
+
+### 🧪 Tests
+Run the voice-upgrade test suite from `pixi/`:
+
+```powershell
+cd pixi
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+The tests cover valid/corrupted/empty audio, 8 kHz stereo conversion, silence
+and background noise, trimming, min/max duration, Silero fallback, vocabulary
+normalization, transcription metadata, dangerous-command confirmation,
+unrecognised speaker blocking, and `/api/voice/verify` validation.
+
+### ⚠️ Limitations
+- MFCC + GMM speaker recognition is **not** reliable protection against replayed
+  or synthesized recordings. Adding VAD does not make it secure; sensitive
+  operations remain protected by existing authentication and approval
+  mechanisms.
+- Silero ONNX models currently fall back to energy VAD; only local TorchScript
+  models are loaded.
+- Live network transcription for each language was not exercised offline.
 
 ---
 
@@ -793,6 +883,38 @@ PIXI_AR_MOBILE_PORT=8767
 If Windows Firewall prompts, allow the relay port on private networks so your phone
 can reach the QR link. The phone page and relay stay on your local network.
 
+### Voice input, VAD & transcription (optional)
+
+```env
+# Audio validation / duration limits (seconds)
+PIXI_AUDIO_MIN_DURATION=0.35
+PIXI_AUDIO_MAX_DURATION=120
+
+# VAD: auto uses Silero when a local model is configured, else energy VAD
+PIXI_VAD_ENABLED=1
+PIXI_VAD_BACKEND=auto
+# Optional local Silero TorchScript model; never downloaded at startup
+PIXI_SILERO_VAD_MODEL=
+PIXI_VAD_THRESHOLD=0.5
+PIXI_VAD_ENERGY_FLOOR=0.006
+PIXI_VAD_SILENCE_PEAK=0.004
+PIXI_VAD_MIN_SPEECH_MS=120
+PIXI_VAD_TRIM_PADDING_MS=150
+
+# Existing STT provider metadata labels + confidence threshold
+PIXI_STT_PROVIDER=google_web_speech
+PIXI_STT_MODEL=google-web-speech
+PIXI_STT_CONFIDENCE_THRESHOLD=0.6
+
+# Optional user terms, comma-separated. Use "Term=alias1|alias2" for aliases.
+PIXI_STT_VOCABULARY=
+```
+
+User-defined vocabulary can also be stored in the `stt_vocabulary` app setting.
+Persona names are added to the contextual vocabulary automatically. The active
+STT integration remains the existing free Google Web Speech path; no paid
+speech provider is required.
+
 ### OpenCode model chain
 
 ```env
@@ -994,6 +1116,8 @@ PIXI/
    │  ├─ freefall.py               ← Freefall supervisor, ribbon app catalogue, app-box open handshake, window bounds
    │  ├─ freefall_runner.py        ← Freefall runner inside freefall_runtime/.venv with app-window mouse clamping
    │  ├─ ar.py                     ← AR backend: /api/ar places, directions, command brain, voice, mobile pairing relay (port 8767)
+   │  ├─ audio.py                  ← audio validation, 16 kHz mono PCM conversion, VAD, silence trimming
+   │  ├─ stt.py                    ← speech-to-text (Google Web Speech) + transcription metadata/vocabulary
    │  ├─ voice.py / face.py / mood.py
    │  ├─ media.py / google.py / grok.py
    │  └─ config.py                 ← paths, env settings, VERSION
@@ -1027,9 +1151,12 @@ PIXI/
 
 ## Version
 
-**PIXI Version: 5.0.0**
+**PIXI Version: 5.2.0**
 
 - Local-first desktop AI companion for Windows
 - Full AR / VR HUD mode with navigation, map search, compass, voice, phone sensors
   and embedded app box
+- Voice input upgrade: audio validation, 16 kHz normalization, optional Silero VAD
+  with energy fallback, silence trimming, multilingual transcription metadata and
+  confidence-aware confirmation for uncertain dangerous commands
 - License: MIT (see `LICENSE`)
