@@ -632,6 +632,13 @@ async def ar_directions(
 _AR_HISTORY: dict[str, list[dict[str, str]]] = {}
 _AR_HISTORY_LOCK = threading.Lock()
 _AR_HISTORY_LIMIT = 16
+_AR_BOX_MODES = ("map", "app", "visual")
+_AR_MODE_ALIASES = {
+    "navigation": "map", "location": "map", "places": "map", "route": "map", "search": "map",
+    "application": "app", "applications": "app", "apps": "app", "clipped": "app", "app_control": "app",
+    "visuals": "visual", "visualisation": "visual", "visualization": "visual", "3d": "visual", "scene": "visual",
+    "keep": "current", "unchanged": "current", "none": "current", "": "current",
+}
 
 _AR_BRAIN_PROMPT = """You are the command interpreter for PIXI's AR/VR navigation HUD.
 The user's connected-device location is: {location}.
@@ -641,36 +648,51 @@ You receive the live AR HUD state and the recent conversation so you can resolve
 follow-ups such as "navigate to the first one", "take me there", "the second cafe",
 "that place", or "navigate to XYZ" using the conversation and the listed nearby places.
 
+The AR box is ONE multipurpose card with exactly three modes:
+- "map": the map, place search, routes, ETA and recenter view (default).
+- "app": a clipped/embedded Windows application shown inside the box.
+- "visual": a Three.js visual / 3D scene shown inside the box.
+
 Live AR state (JSON):
 {context_json}
+
+The JSON includes "box_mode" (which mode is active right now), "active_visual"
+(the visual currently loaded in the box, if any) and "visuals" (existing visuals
+with their ids and prompts). Use "box_mode" to understand what the user is
+looking at and to touch ONLY the mode the request needs. Never redo work for a
+mode the request does not change.
 
 Recent conversation (oldest to newest):
 {history_text}
 
 Allowed actions (pick EXACTLY ONE):
-- "navigate": route to a destination, or follow up on a previous result ("take me to the first one", "go there", "navigate to XYZ").
-- "eta": ask how long/far to a destination ("how long to X", "eta to X", "how far is the second one").
-- "search": find nearby places without asking for navigation ("find a good cafe near me", "where is X", "show me coffee shops"). Requests phrased as asking PIXI or the manager to find/recommend a nearby place also use "search" with the place/category as query; AR runs the nearby search directly.
-- "cancel": stop/cancel navigation ("stop", "cancel navigation", "end route").
-- "recenter": re-center the map on the user ("recenter", "where am I").
-- "pc": control the Windows PC or an application ("open Chrome", "take a screenshot", "type hello", "close Notepad", "play music").
-- "chat": anything else, general questions, vague requests or conversation.
+- "navigate": route to a destination, or follow up on a previous result ("take me to the first one", "go there", "navigate to XYZ"). Shows the map.
+- "eta": ask how long/far to a destination ("how long to X", "eta to X", "how far is the second one"). Shows the map.
+- "search": find nearby places without asking for navigation ("find a good cafe near me", "where is X", "show me coffee shops"). Requests phrased as asking PIXI or the manager to find/recommend a nearby place also use "search" with the place/category as query; AR runs the nearby search directly. Shows the map.
+- "cancel": stop/cancel navigation ("stop", "cancel navigation", "end route"). Shows the map.
+- "recenter": re-center the map on the user ("recenter", "where am I"). Shows the map.
+- "visual": show, create, or edit a Three.js visual in the AR box ("show me a 3D rocket", "make it spin faster", "show the smart glasses visual"). Set "visual_action" to "load" (show an existing visual unchanged), "edit" (change an existing visual), or "new" (create a new scene). Set "visual_id" to the matching existing visual id for load/edit (use "visuals"; when the user says "this/that/the visual" or it is a follow-up, default to the "active_visual" id), and put a clean description in "visual_prompt" (for new: the scene to create; for edit: only the requested change; for load: empty). Set "mode":"visual".
+- "mode": switch the AR box to an existing mode without doing new work ("show the map", "go back to the map", "switch to the app", "show the visual again"). Set "mode" to "map", "app" or "visual".
+- "pc": control the Windows PC or an application ("open Chrome", "take a screenshot", "type hello", "close Notepad", "play music"). Set "mode":"app" when the user wants an application clipped/shown inside the AR box; otherwise leave "mode":"current".
+- "chat": anything else, general questions, vague requests or conversation. Leave "mode":"current" unless the user explicitly asks to switch modes.
 
 Context rules:
 - "nearby_places" is the ordered result list (1 = first). If the user refers to one of these results by ordinal, position, pronoun, or by a name/address matching one of them, set "place_index" to its 1-based index.
 - If the user names a new destination/category not in "nearby_places", set "place_index" to 0 and put the clean place or category in "query".
 - Resolve references through the recent conversation and active query/route. For example, if a previous turn searched for cafes, "ok navigate to the first one" should be action "navigate" with place_index 1 (if nearby_places has cafes); if the first result was only mentioned in conversation, use its name as "query".
 - A new explicit destination or category replaces the old one; do not carry over stale place_index then.
-- For "pc", "chat", "cancel" and "recenter", place_index must be 0.
+- For "pc", "chat", "cancel", "mode", "visual" and "recenter", place_index must be 0.
+- "mode" in the reply is the box mode that should be active after this turn: "map", "app", "visual", or "current" to leave it unchanged. navigate/eta/search/cancel/recenter imply "map"; visual implies "visual"; mode implies its target; pc/chat use "app"/"current" only when appropriate.
 
 Return strict JSON only, no markdown, no prose:
-{{"action":"navigate|eta|search|cancel|recenter|pc|chat","query":"clean place search string or empty","place_index":0,"reply":"short optional confirmation","confidence":0.0}}
+{{"action":"navigate|eta|search|cancel|recenter|visual|mode|pc|chat","mode":"map|app|visual|current","query":"clean place search string or empty","place_index":0,"visual_action":"new|edit|load|","visual_id":"","visual_prompt":"","reply":"short optional confirmation","confidence":0.0}}
 
 Rules:
 - "query" must be a clean place/category name with filler words removed (e.g. "take me to the nearest coffee shop" -> "coffee shop"; "open Chrome" -> "").
-- Be liberal and context-aware; account for the current location when interpreting places.
+- Be liberal and context-aware; account for the current location and the current "box_mode" when interpreting places and requests.
 - Use "pc" for any desktop automation/application control request, even vague ones like "open that app" or "clean up my desktop".
-- Use "chat" for normal conversation or requests that are not navigation and not PC control.
+- Use "chat" for normal conversation or requests that are not navigation, PC control, visuals, or mode switching.
+- Do not rely on fixed keywords; reason about the user's intent and the current state.
 User utterance: {text}
 """
 
@@ -752,12 +774,66 @@ def _clean_context(raw: Any) -> dict[str, Any]:
             "distanceMeters": _parse_float(route.get("distanceMeters")) or 0,
             "durationSeconds": _parse_float(route.get("durationSeconds")) or 0,
         }
+    box_mode = str(data.get("box_mode") or "").strip().lower()
+    if box_mode not in _AR_BOX_MODES:
+        box_mode = "map"
+    active_visual: dict[str, str] | None = None
+    raw_visual = data.get("visual")
+    if isinstance(raw_visual, dict):
+        vid = str(raw_visual.get("id") or "").strip()[:40]
+        vprompt = str(raw_visual.get("prompt") or "").strip()[:240]
+        if vid or vprompt:
+            active_visual = {"id": vid, "prompt": vprompt}
     return {
         "places": places,
         "last_query": str(data.get("query") or "").strip()[:160],
         "route": clean_route,
         "active_tool": str(data.get("active_tool") or "").strip()[:40],
+        "box_mode": box_mode,
+        "visual": active_visual,
     }
+
+
+def _visual_manifest_items() -> list[dict[str, Any]]:
+    try:
+        p = config.VISUALS / "manifest.json"
+        if not p.exists():
+            return []
+        data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+        return [it for it in data if isinstance(it, dict) and it.get("id")] if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def _visual_gallery_brief(limit: int = 20) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in _visual_manifest_items()[-limit:]:
+        out.append({
+            "id": str(it.get("id") or ""),
+            "prompt": str(it.get("prompt") or "")[:220],
+            "revision": int(it.get("revision") or 1),
+            "updated_at": int(it.get("updated_at") or it.get("created_at") or 0),
+        })
+    return out
+
+
+def _load_visual_item(item_id: str = "") -> dict[str, Any] | None:
+    items = _visual_manifest_items()
+    target = None
+    if item_id:
+        target = next((it for it in items if str(it.get("id")) == str(item_id)), None)
+    elif items:
+        target = sorted(items, key=lambda it: int(it.get("updated_at") or it.get("created_at") or 0))[-1]
+    if not target:
+        return None
+    fp = config.VISUALS / str(target.get("file") or f"{target.get('id')}.html")
+    try:
+        html = fp.read_text(encoding="utf-8", errors="replace") if fp.exists() else ""
+    except Exception:
+        html = ""
+    if not html.strip():
+        return None
+    return {"id": str(target.get("id") or ""), "prompt": str(target.get("prompt") or ""), "html": html}
 
 
 def _merge_history(session_key: str, client_history: Any) -> list[dict[str, str]]:
@@ -813,9 +889,18 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         "time": "eta", "duration": "eta", "find": "search", "places": "search", "lookup": "search",
         "stop": "cancel", "end": "cancel", "center": "recenter", "pc_control": "pc", "control": "pc",
         "desktop": "pc", "assistant": "chat", "unknown": "chat", "none": "chat",
+        "show_visual": "visual", "generate_visual": "visual", "create_visual": "visual",
+        "edit_visual": "visual", "draw": "visual", "scene": "visual",
+        "switch": "mode", "switch_mode": "mode", "set_mode": "mode", "box_mode": "mode", "show_mode": "mode",
     }
     action = aliases.get(action, action)
-    if action not in ("navigate", "eta", "search", "cancel", "recenter", "pc", "chat"):
+    raw_mode = str(data.get("mode") or "").strip().lower().replace("-", "_")
+    mode = _AR_MODE_ALIASES.get(raw_mode, raw_mode)
+    if mode not in ("map", "app", "visual", "current"):
+        mode = "current"
+    if action == "mode" and mode == "current":
+        action = "chat"
+    if action not in ("navigate", "eta", "search", "cancel", "recenter", "pc", "chat", "visual", "mode"):
         return None
     query = str(data.get("query") or "").strip()
     reply = str(data.get("reply") or "").strip()
@@ -827,14 +912,41 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         place_index = 0
     if place_index < 1:
         place_index = 0
-    if action in ("cancel", "recenter", "pc", "chat"):
+    if action in ("cancel", "recenter", "pc", "chat", "visual", "mode"):
         place_index = 0
+    raw_va = str(data.get("visual_action") or data.get("visual_mode") or "").strip().lower().replace("-", "_")
+    visual_action = {
+        "show": "load", "open": "load", "display": "load", "view": "load",
+        "existing": "load", "load": "load",
+        "create": "new", "generate": "new", "make": "new", "new": "new",
+        "edit": "edit", "change": "edit", "modify": "edit", "update": "edit", "tweak": "edit",
+    }.get(raw_va, "")
+    visual_id = str(data.get("visual_id") or data.get("target_id") or "").strip()[:40]
+    visual_prompt = str(data.get("visual_prompt") or data.get("prompt") or "").strip()
+    if action == "visual":
+        if not query and visual_prompt:
+            query = visual_prompt
+        elif query and not visual_prompt:
+            visual_prompt = query
+        if visual_action not in ("new", "edit", "load"):
+            visual_action = "new" if visual_prompt else "load"
+        mode = "visual"
+    else:
+        visual_action = ""
+        visual_id = ""
+        visual_prompt = ""
+    if action == "mode":
+        query = ""
     return {
         "action": action,
+        "mode": mode,
         "query": query,
         "place_index": place_index,
         "reply": reply,
         "confidence": conf if conf is not None else 0.7,
+        "visual_action": visual_action,
+        "visual_id": visual_id,
+        "visual_prompt": visual_prompt,
     }
 
 
@@ -864,6 +976,9 @@ async def _classify_with_opencode(
             "last_query": clean_ctx["last_query"],
             "active_route": clean_ctx["route"],
             "active_tool": clean_ctx["active_tool"],
+            "box_mode": clean_ctx["box_mode"],
+            "active_visual": clean_ctx["visual"],
+            "visuals": _visual_gallery_brief(),
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -968,6 +1083,7 @@ async def execute_command(
     query = str(intent.get("query") or "").strip()
     reply = str(intent.get("reply") or "").strip()
     place_index = int(intent.get("place_index") or 0)
+    intent_mode = str(intent.get("mode") or "current")
     selected = places[place_index - 1] if 1 <= place_index <= len(places) else None
     result: dict[str, Any]
 
@@ -979,6 +1095,7 @@ async def execute_command(
             result = {
                 "ok": False,
                 "action": action,
+                "mode": "map",
                 "query": "",
                 "reply": reply,
                 "error": "I need a place name or category for that.",
@@ -996,6 +1113,7 @@ async def execute_command(
             result = {
                 "ok": True,
                 "action": action,
+                "mode": "map",
                 "query": query,
                 "reply": reply,
                 "confidence": intent.get("confidence"),
@@ -1008,6 +1126,7 @@ async def execute_command(
         result = {
             "ok": True,
             "action": "cancel",
+            "mode": "map",
             "query": "",
             "reply": reply or "Navigation stopped.",
             "engine": engine,
@@ -1017,11 +1136,121 @@ async def execute_command(
         result = {
             "ok": True,
             "action": "recenter",
+            "mode": "map",
             "query": "",
             "reply": reply or "Recentering on your location.",
             "engine": engine,
             "brain_error": brain_error,
         }
+    elif action == "mode":
+        target = intent_mode if intent_mode in _AR_BOX_MODES else "map"
+        visual_payload = None
+        if target == "visual":
+            active_vid = str((clean_ctx.get("visual") or {}).get("id") or "")
+            visual_payload = _load_visual_item(active_vid) if active_vid else None
+            if not visual_payload:
+                visual_payload = _load_visual_item("")
+        default_reply = {
+            "map": "Switching back to the map.",
+            "app": "Switching to the app.",
+            "visual": "Showing the visual.",
+        }.get(target, "")
+        if target == "visual" and not visual_payload and not reply:
+            reply = "There is no visual to show yet. Ask me to create one."
+        result = {
+            "ok": True,
+            "action": "mode",
+            "mode": target,
+            "query": "",
+            "reply": reply or default_reply,
+            "engine": engine,
+            "brain_error": brain_error,
+            "visual": visual_payload,
+        }
+    elif action == "visual":
+        vaction = str(intent.get("visual_action") or "").strip().lower()
+        vid = str(intent.get("visual_id") or "").strip()
+        vprompt = str(intent.get("visual_prompt") or query or "").strip()
+        active_vid = str((clean_ctx.get("visual") or {}).get("id") or "")
+        if vaction not in ("new", "edit", "load"):
+            vaction = "new" if vprompt else ("load" if (vid or active_vid) else "new")
+        if vaction == "load":
+            target_id = vid or active_vid
+            item = _load_visual_item(target_id) if target_id else None
+            if not item and not target_id:
+                item = _load_visual_item("")
+            if item:
+                result = {
+                    "ok": True,
+                    "action": "visual",
+                    "mode": "visual",
+                    "visual_action": "load",
+                    "query": "",
+                    "item_id": item["id"],
+                    "visual": item,
+                    "reply": reply or f"Showing the visual: {item.get('prompt') or item['id']}.",
+                    "engine": engine,
+                    "brain_error": brain_error,
+                }
+            else:
+                result = {
+                    "ok": False,
+                    "action": "visual",
+                    "mode": "visual",
+                    "visual_action": "load",
+                    "query": "",
+                    "reply": reply or "I couldn't find that visual.",
+                    "error": "Visual not found.",
+                    "engine": engine,
+                    "brain_error": brain_error,
+                }
+        elif not vprompt:
+            result = {
+                "ok": False,
+                "action": "visual",
+                "mode": "visual",
+                "visual_action": vaction,
+                "query": "",
+                "reply": reply or "What should the visual show?",
+                "error": "Missing visual description.",
+                "engine": engine,
+                "brain_error": brain_error,
+            }
+        else:
+            selected_id = vid if vaction == "edit" else ""
+            if vaction == "edit" and not selected_id:
+                selected_id = active_vid
+            try:
+                from . import main as app_main
+                job_id = await app_main.enqueue_visual_job(vprompt, selected_id=selected_id)
+            except Exception as exc:
+                log.warning("AR visual job start failed: %s", exc)
+                result = {
+                    "ok": False,
+                    "action": "visual",
+                    "mode": "visual",
+                    "visual_action": vaction,
+                    "query": vprompt,
+                    "reply": reply or "I couldn't start visual generation.",
+                    "error": str(exc)[:400],
+                    "engine": engine,
+                    "brain_error": brain_error,
+                }
+            else:
+                default_reply = ("Vega is creating the visual..." if vaction == "new"
+                                 else "Vega is updating the visual...")
+                result = {
+                    "ok": True,
+                    "action": "visual",
+                    "mode": "visual",
+                    "visual_action": vaction,
+                    "query": vprompt,
+                    "visual_id": selected_id,
+                    "job_id": job_id,
+                    "reply": reply or default_reply,
+                    "engine": engine,
+                    "brain_error": brain_error,
+                }
     else:
         # PC control / general conversation -> same PIXI agent pipeline as the main app.
         try:
@@ -1030,6 +1259,7 @@ async def execute_command(
             result = {
                 "ok": False,
                 "action": action,
+                "mode": intent_mode if intent_mode in _AR_BOX_MODES else "",
                 "reply": reply,
                 "error": str(exc),
                 "engine": engine,
@@ -1050,6 +1280,7 @@ async def execute_command(
                 result = {
                     "ok": False,
                     "action": action,
+                    "mode": intent_mode if intent_mode in _AR_BOX_MODES else "",
                     "reply": reply,
                     "error": str(exc)[:400],
                     "engine": engine,
@@ -1060,6 +1291,7 @@ async def execute_command(
                 result = {
                     "ok": True,
                     "action": action,
+                    "mode": intent_mode if intent_mode in _AR_BOX_MODES else "",
                     "query": "",
                     "reply": answer,
                     "engine": engine,

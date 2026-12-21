@@ -1132,6 +1132,71 @@ def _cleanup_visual_jobs() -> None:
         _VISUAL_JOBS.pop(k, None)
 
 
+async def _run_visual_generation(prompt: str, selected_id: str = "") -> dict[str, Any]:
+    """Run Vega for one request and persist the result in the visual gallery."""
+    gallery = _visual_gallery_with_html()
+    result = await agent.visual_generate(prompt, reset=False, gallery=gallery, selected_id=selected_id)
+    if not result.get("ok"):
+        return {"ok": False, "status": "error",
+                "error": result.get("error") or "Visual generation failed.", "prompt": prompt}
+    html = str(result.get("html") or "")
+    mode = str(result.get("mode") or "new")
+    target_id = str(result.get("target_id") or "")
+    items = _visual_load_manifest()
+    existing = {str(it.get("id")): it for it in items}
+    if mode == "load":
+        if target_id not in existing:
+            return {"ok": False, "status": "error", "error": "That visual was not found.", "prompt": prompt}
+        item = existing[target_id]
+        if not html:
+            fp = config.VISUALS / (item.get("file") or f"{target_id}.html")
+            try:
+                html = fp.read_text(encoding="utf-8", errors="replace") if fp.exists() else ""
+            except Exception:
+                html = ""
+        if not html:
+            return {"ok": False, "status": "error", "error": "That visual has no saved HTML.", "prompt": prompt}
+        db.log_event("visual.load", {"prompt": str(item.get("prompt") or prompt)[:300], "id": target_id})
+        return {"ok": True, "status": "done", "html": html,
+                "prompt": str(item.get("prompt") or prompt),
+                "session_id": result.get("session_id", ""), "engine": "vega",
+                "mode": "load", "ts": time.time(), "item_id": target_id}
+    if mode == "edit" and target_id in existing:
+        item_id = target_id
+        _visual_file_path(item_id).write_text(html, encoding="utf-8", errors="replace")
+        item = existing[item_id]
+        item["origin_prompt"] = item.get("origin_prompt") or item.get("prompt", "")
+        item["prompt"] = prompt
+        item["revision"] = int(item.get("revision") or 1) + 1
+        item["updated_at"] = int(time.time())
+    else:
+        mode = "new"
+        item_id = _visual_next_id()
+        _visual_file_path(item_id).write_text(html, encoding="utf-8", errors="replace")
+        item = {"id": item_id, "prompt": prompt, "file": f"{item_id}.html",
+                "created_at": int(time.time()), "revision": 1}
+        items.append(item)
+    _visual_save_manifest(items)
+    db.log_event("visual.make", {"prompt": prompt[:300], "session_id": result.get("session_id", ""),
+                                 "id": item_id, "mode": mode})
+    return {"ok": True, "status": "done", "html": html, "prompt": prompt,
+            "session_id": result.get("session_id", ""), "engine": "vega",
+            "mode": mode, "ts": time.time(), "item_id": item_id}
+
+
+async def enqueue_visual_job(prompt: str, selected_id: str = "") -> str:
+    """Queue a visual generation/load using the shared gallery worker."""
+    _cleanup_visual_jobs()
+    _ensure_visual_worker()
+    job_id = uuid.uuid4().hex[:12]
+    _VISUAL_JOBS[job_id] = {"ok": True, "status": "queued", "prompt": prompt,
+                            "visual_id": selected_id, "ts": time.time()}
+    assert _VISUAL_QUEUE is not None
+    await _VISUAL_QUEUE.put({"job_id": job_id, "prompt": prompt,
+                             "selected_id": selected_id, "epoch": str(_VISUAL_EPOCH)})
+    return job_id
+
+
 async def _visual_worker() -> None:
     global _VISUAL_QUEUE
     assert _VISUAL_QUEUE is not None
@@ -1142,40 +1207,16 @@ async def _visual_worker() -> None:
         selected_id = str(job.get("selected_id") or "")
         try:
             _VISUAL_JOBS[job_id] = {"ok": True, "status": "running", "prompt": prompt, "ts": time.time()}
-            gallery = _visual_gallery_with_html()
-            result = await agent.visual_generate(prompt, reset=False, gallery=gallery, selected_id=selected_id)
+            result = await _run_visual_generation(prompt, selected_id)
             if int(job.get("epoch", 0)) != _VISUAL_EPOCH:
                 # Gallery was discarded while this was generating; throw the result away.
                 _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": "Discarded.", "prompt": prompt, "ts": time.time()}
             elif not result.get("ok"):
-                _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": result.get("error") or "Visual generation failed.", "prompt": prompt, "ts": time.time()}
+                _VISUAL_JOBS[job_id] = {"ok": False, "status": "error",
+                                        "error": result.get("error") or "Visual generation failed.",
+                                        "prompt": prompt, "ts": time.time()}
             else:
-                html = result.get("html", "")
-                mode = str(result.get("mode") or "new")
-                target_id = str(result.get("target_id") or "")
-                items = _visual_load_manifest()
-                existing = {str(it.get("id")): it for it in items}
-                if mode == "edit" and target_id in existing:
-                    item_id = target_id
-                    _visual_file_path(item_id).write_text(html, encoding="utf-8", errors="replace")
-                    item = existing[item_id]
-                    item["origin_prompt"] = item.get("origin_prompt") or item.get("prompt", "")
-                    item["prompt"] = prompt
-                    item["revision"] = int(item.get("revision") or 1) + 1
-                    item["updated_at"] = int(time.time())
-                else:
-                    mode = "new"
-                    item_id = _visual_next_id()
-                    _visual_file_path(item_id).write_text(html, encoding="utf-8", errors="replace")
-                    item = {"id": item_id, "prompt": prompt, "file": f"{item_id}.html",
-                            "created_at": int(time.time()), "revision": 1}
-                    items.append(item)
-                _visual_save_manifest(items)
-                db.log_event("visual.make", {"prompt": prompt[:300], "session_id": result.get("session_id", ""),
-                                             "id": item_id, "mode": mode})
-                _VISUAL_JOBS[job_id] = {"ok": True, "status": "done", "html": html, "prompt": prompt,
-                                        "session_id": result.get("session_id", ""), "engine": "vega",
-                                        "mode": mode, "ts": time.time(), "item_id": item_id}
+                _VISUAL_JOBS[job_id] = result
         except Exception as exc:
             _VISUAL_JOBS[job_id] = {"ok": False, "status": "error", "error": str(exc), "prompt": prompt, "ts": time.time()}
         finally:

@@ -89,6 +89,36 @@ public static class PixiEmbed {
   [DllImport("dwmapi.dll")] public static extern int DwmRegisterThumbnail(IntPtr hwndDestination, IntPtr hwndSource, out IntPtr phThumbnailId);
   [DllImport("dwmapi.dll")] public static extern int DwmUnregisterThumbnail(IntPtr hThumbnailId);
   [DllImport("dwmapi.dll")] public static extern int DwmUpdateThumbnailProperties(IntPtr hThumbnailId, ref DWM_THUMBNAIL_PROPERTIES ptnProperties);
+  [DllImport("user32.dll")] public static extern IntPtr ChildWindowFromPointEx(IntPtr hwndParent, POINT pt, uint flags);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MSG {
+    public IntPtr hwnd;
+    public uint message;
+    public IntPtr wParam;
+    public IntPtr lParam;
+    public uint time;
+    public POINT pt;
+    public uint lPrivate;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct GUITHREADINFO {
+    public uint cbSize;
+    public uint flags;
+    public IntPtr hwndActive;
+    public IntPtr hwndFocus;
+    public IntPtr hwndCapture;
+    public IntPtr hwndMenuOwner;
+    public IntPtr hwndMoveSize;
+    public IntPtr hwndCaret;
+    public RECT rcCaret;
+  }
+
+  [DllImport("user32.dll")] static extern bool PeekMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+  [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG lpMsg);
+  [DllImport("user32.dll")] static extern IntPtr DispatchMessage(ref MSG lpMsg);
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
 
   static WndProcDelegate _thumbProc;
   static IntPtr _thumbHost = IntPtr.Zero;
@@ -97,6 +127,73 @@ public static class PixiEmbed {
   static int _thumbW = 1;
   static int _thumbH = 1;
 
+  /* Pump the helper thread's Win32 message queue. The persistent PowerShell
+     loop waits on stdin, so without this the thumbnail host never receives
+     mouse/keyboard/paint messages and the embedded app appears frozen. */
+  public static void PumpMessages() {
+    try {
+      MSG msg;
+      int guard = 0;
+      while (guard++ < 256 && PeekMessage(out msg, IntPtr.Zero, 0, 0, 1)) {
+        if (msg.message == 0x0012) break; // WM_QUIT
+        TranslateMessage(ref msg);
+        DispatchMessage(ref msg);
+      }
+    } catch {}
+  }
+
+  static IntPtr _thumbFocus = IntPtr.Zero;
+
+  // Convert host client coordinates (the scaled thumbnail box) to the matching
+  // client point of the source window, which renders at its full virtual size.
+  static void HostToSourceClient(int x, int y, out int sx, out int sy) {
+    RECT rc;
+    GetClientRect(_thumbHost, out rc);
+    int cw = Math.Max(1, rc.Right - rc.Left);
+    int ch = Math.Max(1, rc.Bottom - rc.Top);
+    sx = (int)Math.Round((double)x * _thumbW / cw);
+    sy = (int)Math.Round((double)y * _thumbH / ch);
+    if (sx < 0) sx = 0;
+    if (sy < 0) sy = 0;
+    if (sx >= _thumbW) sx = _thumbW - 1;
+    if (sy >= _thumbH) sy = _thumbH - 1;
+  }
+
+  static IntPtr DeepestChildAtSourceClient(int sx, int sy, out int localX, out int localY) {
+    IntPtr target = _thumbSrc;
+    POINT screenPt;
+    screenPt.X = sx;
+    screenPt.Y = sy;
+    ClientToScreen(_thumbSrc, ref screenPt);
+    for (int i = 0; i < 10; i++) {
+      POINT cp = screenPt;
+      ScreenToClient(target, ref cp);
+      // CWP_SKIPINVISIBLE | CWP_SKIPDISABLED | CWP_SKIPTRANSPARENT
+      IntPtr child = ChildWindowFromPointEx(target, cp, 0x0001 | 0x0002 | 0x0004);
+      if (child == IntPtr.Zero || child == target) break;
+      target = child;
+    }
+    POINT lp = screenPt;
+    ScreenToClient(target, ref lp);
+    localX = lp.X;
+    localY = lp.Y;
+    return target;
+  }
+
+  static IntPtr SourceFocusWindow() {
+    try {
+      uint pid;
+      uint tid = GetWindowThreadProcessId(_thumbSrc, out pid);
+      if (tid != 0) {
+        GUITHREADINFO g = new GUITHREADINFO();
+        g.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+        if (GetGUIThreadInfo(tid, ref g) && g.hwndFocus != IntPtr.Zero) return g.hwndFocus;
+      }
+    } catch {}
+    if (_thumbFocus != IntPtr.Zero && IsWindow(_thumbFocus)) return _thumbFocus;
+    return _thumbSrc;
+  }
+
   static IntPtr ThumbHostProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) {
     try {
       if (msg == 0x0014) return new IntPtr(1); // WM_ERASEBKGND
@@ -104,38 +201,39 @@ public static class PixiEmbed {
       if (_thumbSrc == IntPtr.Zero) return DefWindowProc(hwnd, msg, wParam, lParam);
       if (msg >= 0x0200 && msg <= 0x020E) {
         if (msg == 0x0201 || msg == 0x0204 || msg == 0x0207) { try { SetFocus(hwnd); } catch {} }
-        RECT rc;
-        GetClientRect(hwnd, out rc);
-        int cw = Math.Max(1, rc.Right - rc.Left);
-        int ch = Math.Max(1, rc.Bottom - rc.Top);
-        if (msg == 0x020A) { // WM_MOUSEWHEEL: lParam is in screen coordinates
+        int sx, sy;
+        if (msg == 0x020A) { // WM_MOUSEWHEEL: lParam is already in screen coordinates
           POINT p;
           p.X = (short)(lParam.ToInt64() & 0xFFFF);
           p.Y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
           ScreenToClient(hwnd, ref p);
-          int wxp = (int)Math.Round((double)p.X * _thumbW / cw);
-          int wyp = (int)Math.Round((double)p.Y * _thumbH / ch);
-          POINT sp;
-          sp.X = wxp; sp.Y = wyp;
-          ClientToScreen(_thumbSrc, ref sp);
-          IntPtr wlp = new IntPtr(((sp.Y & 0xFFFF) << 16) | (sp.X & 0xFFFF));
-          PostMessage(_thumbSrc, msg, wParam, wlp);
-          return IntPtr.Zero;
+          HostToSourceClient(p.X, p.Y, out sx, out sy);
+        } else {
+          int x = (short)(lParam.ToInt64() & 0xFFFF);
+          int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+          HostToSourceClient(x, y, out sx, out sy);
         }
-        int x = (short)(lParam.ToInt64() & 0xFFFF);
-        int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
-        int sx = (int)Math.Round((double)x * _thumbW / cw);
-        int sy = (int)Math.Round((double)y * _thumbH / ch);
-        if (sx < 0) sx = 0;
-        if (sy < 0) sy = 0;
-        if (sx >= _thumbW) sx = _thumbW - 1;
-        if (sy >= _thumbH) sy = _thumbH - 1;
-        IntPtr lp = new IntPtr((sy << 16) | (sx & 0xFFFF));
-        PostMessage(_thumbSrc, msg, wParam, lp);
+        int lx, ly;
+        IntPtr target = DeepestChildAtSourceClient(sx, sy, out lx, out ly);
+        if (msg == 0x0201 || msg == 0x0202 || msg == 0x0204 || msg == 0x0205) {
+          _thumbFocus = target;
+        }
+        long packed;
+        if (msg == 0x020A) {
+          POINT sp;
+          sp.X = sx;
+          sp.Y = sy;
+          ClientToScreen(_thumbSrc, ref sp);
+          packed = (uint)(((sp.Y & 0xFFFF) << 16) | (sp.X & 0xFFFF));
+        } else {
+          packed = (uint)(((ly & 0xFFFF) << 16) | (lx & 0xFFFF));
+        }
+        IntPtr lp = new IntPtr(packed);
+        PostMessage(target, msg, wParam, lp);
         return IntPtr.Zero;
       }
       if (msg >= 0x0100 && msg <= 0x0107) {
-        PostMessage(_thumbSrc, msg, wParam, lParam);
+        PostMessage(SourceFocusWindow(), msg, wParam, lParam);
         return IntPtr.Zero;
       }
     } catch {}
@@ -182,8 +280,16 @@ public static class PixiEmbed {
       _thumbHost = IntPtr.Zero;
     }
     _thumbSrc = IntPtr.Zero;
+    _thumbFocus = IntPtr.Zero;
     _thumbW = 1;
     _thumbH = 1;
+  }
+
+  // Place the real app window directly behind the Electron window: bring it
+  // above the parent first, then move the parent back on top of it.
+  static void PlaceSourceBehind(IntPtr child, IntPtr parent, int x, int y, int w, int h) {
+    SetWindowPos(child, parent, x, y, w, h, 0x0010 | 0x0020);
+    SetWindowPos(parent, child, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010);
   }
 
   public static IntPtr Thumbnail(IntPtr child, IntPtr parent, int x, int y, int w, int h, double scale, out long origStyle, out long origEx) {
@@ -211,7 +317,7 @@ public static class PixiEmbed {
     SetWindowLongPtr(child, -16, new IntPtr(style));
     long ex = (origEx & ~0x00040000L & ~0x00000100L) | 0x00000080L; // tool window, borderless
     SetWindowLongPtr(child, -20, new IntPtr(ex));
-    SetWindowPos(child, parent, pr.Left + 8, pr.Top + 8, sw, sh, 0x0010 | 0x0020);
+    PlaceSourceBehind(child, parent, pr.Left + 8, pr.Top + 8, sw, sh);
     ShowWindow(child, 4); // SW_SHOWNOACTIVATE
     EnsureThumbClass();
     POINT origin;
@@ -271,7 +377,7 @@ public static class PixiEmbed {
     // Move the owned thumbnail popup over the app box and keep the source
     // window behind PIXI at the larger virtual resolution.
     ShowWindow(source, 4);
-    SetWindowPos(source, parent, pr.Left + 8, pr.Top + 8, sw, sh, 0x0010 | 0x0020);
+    PlaceSourceBehind(source, parent, pr.Left + 8, pr.Top + 8, sw, sh);
     SetWindowPos(host, IntPtr.Zero, origin.X + x, origin.Y + y, w, h, 0x0010 | 0x0004 | 0x0020);
     ShowWindow(host, 4);
     _thumbHost = host;
@@ -813,9 +919,22 @@ function Invoke-PixiEmbedCommand($req) {
 }
 
 if ($Persistent) {
+  $stdin = [Console]::In
+  $readTask = $null
   while ($true) {
+    if (-not $readTask) { $readTask = $stdin.ReadLineAsync() }
+    # Wait for the next command without blocking the Win32 message queue:
+    # the thumbnail host window runs on this thread, so its input/paint
+    # messages must be dispatched while we idle between commands.
+    $ready = $false
+    try { $ready = $readTask.Wait(8) } catch { break }
+    if (-not $ready) {
+      try { [PixiEmbed]::PumpMessages() } catch {}
+      continue
+    }
     $line = $null
-    try { $line = [Console]::In.ReadLine() } catch { break }
+    try { $line = $readTask.Result } catch { break }
+    $readTask = $null
     if ($null -eq $line) { break }
     if (-not $line.Trim()) { continue }
     $respId = $null
@@ -831,6 +950,7 @@ if ($Persistent) {
     }
     [Console]::Out.WriteLine($json)
     [Console]::Out.Flush()
+    try { [PixiEmbed]::PumpMessages() } catch {}
   }
   # Electron closed its end of stdin: clean up any embedded application.
   if ($script:embedded) { Close-Embedded | Out-Null }

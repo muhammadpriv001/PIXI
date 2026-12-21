@@ -20,6 +20,7 @@ contextBridge.exposeInMainWorld(
     appInfo: () => ipcRenderer.invoke('pixi:app-info'),
     openExternal: (url) => ipcRenderer.invoke('pixi:open-external', String(url || '')),
     windowState: () => ipcRenderer.invoke('pixi:window-state'),
+    contentOrigin: () => ipcRenderer.invoke('pixi:content-origin'),
     minimize: () => ipcRenderer.invoke('pixi:window-minimize'),
     toggleMaximize: () => ipcRenderer.invoke('pixi:window-toggle-maximize'),
     close: () => ipcRenderer.invoke('pixi:window-close'),

@@ -1269,6 +1269,7 @@ Reply with exactly what is asked, nothing else."""
 _EDIT_HINTS = ("edit", "change", "modify", "update", "add ", "remove ", "make it", "more ", "less ",
                "bigger", "smaller", "color", "colour", "rotate", "move", "fix", "adjust", "swap",
                "replace", "rename", "speed", "slower", "faster", "brighter", "darker", "style")
+_LOAD_HINTS = ("show", "open", "display", "view", "load", "see ", "bring back", "put it back")
 
 
 async def _visual_plan(prompt: str, gallery: list[dict[str, Any]], selected_id: str) -> dict[str, str]:
@@ -1285,13 +1286,17 @@ async def _visual_plan(prompt: str, gallery: list[dict[str, Any]], selected_id: 
     visual_rules_text = ((visual_bundle + "\n\n") if visual_bundle else "") + _VISUAL_RULES + "\n\n"
     plan_prompt = (
         visual_rules_text +
-        "Decide whether the user's message edits one of the EXISTING visuals or creates a NEW visual.\n"
+        "Decide whether the user's message opens an EXISTING visual as-is, "
+        "EDITS one of the EXISTING visuals, or creates a NEW visual.\n"
+        "- load: they only want to see/open/display an existing visual without changing it "
+        '(e.g. "show me the smart glasses visual", "open that one", "display the last one").\n'
         "- edit: they clearly refer to an existing/selected visual, or it is a follow-up tweak to it.\n"
-        "- new: it is a fresh scene or a different subject.\n\n"
+        "- new: it is a fresh scene or a different subject.\n"
+        "- load and edit must set target_id to one of the existing visual ids; load must not change the scene.\n\n"
         f"Selected visual: {selected_id or 'none'}\n"
         f"Existing visuals:\n" + "\n".join(lines) + "\n\n"
         f"User message: {prompt}\n\n"
-        'Reply with ONLY JSON: {"action":"edit" or "new","target_id":"<visual id or empty string>"}'
+        'Reply with ONLY JSON: {"action":"load" or "edit" or "new","target_id":"<visual id or empty string>"}'
     )
     result = await _run_opencode_prompt(
         plan_prompt,
@@ -1306,16 +1311,19 @@ async def _visual_plan(prompt: str, gallery: list[dict[str, Any]], selected_id: 
             obj = json.loads(m.group(0))
             action = str(obj.get("action") or "").strip().lower()
             target = str(obj.get("target_id") or "").strip()
-            if action == "edit" and target in ids:
-                return {"action": "edit", "target_id": target}
+            if action in ("edit", "load") and target in ids:
+                return {"action": action, "target_id": target}
             if action == "new":
                 return {"action": "new", "target_id": ""}
     except Exception:
         pass
     # Deterministic fallback if the planner did not answer cleanly.
     low = (prompt or "").lower()
-    if selected_id in ids and any(k in low for k in _EDIT_HINTS):
-        return {"action": "edit", "target_id": selected_id}
+    if selected_id in ids:
+        if any(k in low for k in _EDIT_HINTS):
+            return {"action": "edit", "target_id": selected_id}
+        if any(k in low for k in _LOAD_HINTS):
+            return {"action": "load", "target_id": selected_id}
     return {"action": "new", "target_id": ""}
 
 
@@ -1327,6 +1335,12 @@ async def visual_generate(prompt: str, reset: bool = False,
         reset_visual_session()
     plan = await _visual_plan(prompt, gallery, selected_id)
     target = next((it for it in gallery if str(it.get("id")) == plan.get("target_id")), None)
+    if plan.get("action") == "load":
+        existing_html = str((target or {}).get("html") or "").strip()
+        if existing_html:
+            return {"ok": True, "html": _extract_html(existing_html), "session_id": "visual",
+                    "error": "", "mode": "load", "target_id": plan.get("target_id", "")}
+        plan = {"action": "new", "target_id": ""}
     prev_html = (str(target.get("html") or "") if target else "") or ("" if reset else _get_visual_html())
     base_prompt = str((target or {}).get("prompt") or "")
     is_edit = plan.get("action") == "edit" and bool(prev_html)
@@ -1338,11 +1352,22 @@ async def visual_generate(prompt: str, reset: bool = False,
     tried: set[str] = set()
     first = True
     model = _active_model(chain)
+    # Keep the whole multi-model chain inside one bounded budget so the UI's
+    # polling deadline always receives a real result/error instead of hanging.
+    overall_start = time.monotonic()
+    overall_budget = 300.0
+    per_attempt = 100.0
     while model and model not in tried:
+        remaining = overall_budget - (time.monotonic() - overall_start)
+        if remaining < 15:
+            if not last.get("ok") and not last.get("error"):
+                last["error"] = "Visual generation timed out."
+            break
         tried.add(model)
         result = await _visual_attempt(prompt, model=model, base_html=prev_html,
                                        is_edit=is_edit, base_prompt=base_prompt,
-                                       reset=reset and first, session_id=sid)
+                                       reset=reset and first, session_id=sid,
+                                       timeout=min(per_attempt, remaining))
         first = False
         rid = str(result.get("session_id") or "").strip()
         if _is_real_session(rid):
@@ -1371,7 +1396,8 @@ async def visual_generate(prompt: str, reset: bool = False,
 
 async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
                           is_edit: bool = False, base_prompt: str = "",
-                          reset: bool = False, session_id: str = "") -> dict[str, Any]:
+                          reset: bool = False, session_id: str = "",
+                          timeout: float = 100.0) -> dict[str, Any]:
     if reset:
         reset_visual_session()
     # Run in an isolated temp dir so opencode doesn't scan the whole workspace.
@@ -1421,45 +1447,62 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
         stderr=asyncio.subprocess.PIPE,
     )
 
-    async def _read_output() -> dict[str, Any]:
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(input=full_prompt.encode("utf-8", errors="replace")), timeout=300)
-        except asyncio.TimeoutError:
-            await _kill_process_tree(proc)
-            try:
-                await asyncio.wait_for(proc.communicate(), timeout=2)
-            except Exception:
-                pass
-            return {"ok": False, "error": "opencode timed out."}
-        text = (stdout or b"").decode("utf-8", errors="replace").strip()
-        err = (stderr or b"").decode("utf-8", errors="replace").strip()
-        # parse json lines like _run_opencode_prompt
+    # Feed the prompt through stdin immediately. opencode blocks until stdin
+    # reaches EOF, so the write/close happens in a background task while the
+    # generated file is polled. Only one communicate() call is allowed.
+    comm = asyncio.create_task(
+        proc.communicate(input=full_prompt.encode("utf-8", errors="replace"))
+    )
+
+    def _parse_output(stdout_b: bytes, stderr_b: bytes) -> tuple[str, str]:
+        nonlocal server_sid
+        text = (stdout_b or b"").decode("utf-8", errors="replace").strip()
+        err = (stderr_b or b"").decode("utf-8", errors="replace").strip()
         out_lines: list[str] = []
         for line in text.splitlines():
             line = line.strip()
-            if not line: continue
+            if not line:
+                continue
             try:
                 obj = json.loads(line)
             except Exception:
-                out_lines.append(line); continue
+                out_lines.append(line)
+                continue
             if isinstance(obj, dict):
                 sid_evt = str(obj.get("sessionID") or "").strip()
                 if not server_sid and _is_real_session(sid_evt):
                     server_sid = sid_evt
                 if obj.get("type") == "text" and isinstance(obj.get("part"), dict):
                     t = (obj["part"].get("text") or "").strip()
-                    if t: out_lines.append(t)
+                    if t:
+                        out_lines.append(t)
                 elif obj.get("type") == "error":
                     err = err or str(((obj.get("error") or {}).get("message")) or obj)
         out = "\n".join(out_lines).strip() or text
-        return {"ok": proc.returncode == 0, "output": out[-20000:], "stderr": err[-4000:], "code": proc.returncode}
+        return out, err
+
+    async def _finish_comm(wait_seconds: float = 5.0) -> tuple[bytes, bytes]:
+        if comm.done():
+            try:
+                return comm.result()
+            except Exception:
+                return b"", b""
+        try:
+            return await asyncio.wait_for(asyncio.shield(comm), timeout=wait_seconds)
+        except Exception:
+            comm.cancel()
+            try:
+                await comm
+            except Exception:
+                pass
+            return b"", b""
 
     # Poll for visual.html while opencode runs (it often writes file before exiting).
-    result: dict[str, Any] | None = None
     stable = 0
     last_size = -1
+    timed_out = False
     while True:
-        if proc.returncode is not None:
+        if comm.done():
             break
         # check file
         try:
@@ -1473,37 +1516,35 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
                 last_size = size
                 if stable >= 2:  # stable for ~4s and looks complete
                     await _kill_process_tree(proc)
-                    try: await asyncio.wait_for(proc.communicate(), timeout=5)
-                    except Exception: pass
+                    await _finish_comm(5.0)
                     html = _extract_html(txt)
                     _set_visual_html(html)
                     return {"ok": True, "html": html, "session_id": server_sid or "visual", "error": ""}
         except Exception:
             pass
-        # wait a bit or until process ends
+        if time.time() - started > timeout:
+            timed_out = True
+            await _kill_process_tree(proc)
+            await _finish_comm(5.0)
+            break
+        # wait a bit or until the process output is ready
         try:
-            await asyncio.wait_for(asyncio.shield(proc.wait()), timeout=2)
+            await asyncio.wait_for(asyncio.shield(comm), timeout=2.0)
             break
         except asyncio.TimeoutError:
             pass
-        if time.time() - started > 280:
-            await _kill_process_tree(proc)
-            try: await asyncio.wait_for(proc.communicate(), timeout=5)
-            except Exception: pass
+        except Exception:
             break
 
-    # Process finished or timed out - collect output once.
-    stdout = stderr = b""
+    # Process finished or timed out - collect its output once.
     try:
-        if proc.returncode is None:
-            await _kill_process_tree(proc)
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+        stdout, stderr = await _finish_comm(10.0)
     except Exception:
-        await _kill_process_tree(proc)
-        try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=5)
-        except Exception:
-            stdout, stderr = b"", b""
+        stdout, stderr = b"", b""
+    if isinstance(stdout, str):
+        stdout = stdout.encode("utf-8", errors="replace")
+    if isinstance(stderr, str):
+        stderr = stderr.encode("utf-8", errors="replace")
 
     html = ""
     try:
@@ -1512,27 +1553,8 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
     except Exception:
         html = ""
 
-    text = (stdout or b"").decode("utf-8", errors="replace").strip() if isinstance(stdout, (bytes, bytearray)) else ""
-    err = (stderr or b"").decode("utf-8", errors="replace").strip() if isinstance(stderr, (bytes, bytearray)) else ""
-    if (not html or "<html" not in html.lower()) and text:
-        out_lines: list[str] = []
-        for line in text.splitlines():
-            line = line.strip()
-            if not line: continue
-            try:
-                obj = json.loads(line)
-            except Exception:
-                out_lines.append(line); continue
-            if isinstance(obj, dict):
-                sid_evt = str(obj.get("sessionID") or "").strip()
-                if not server_sid and _is_real_session(sid_evt):
-                    server_sid = sid_evt
-                if obj.get("type") == "text" and isinstance(obj.get("part"), dict):
-                    t = (obj["part"].get("text") or "").strip()
-                    if t: out_lines.append(t)
-                elif obj.get("type") == "error":
-                    err = err or str(((obj.get("error") or {}).get("message")) or obj)
-        out = "\n".join(out_lines).strip() or text
+    out, err = _parse_output(stdout or b"", stderr or b"")
+    if (not html or "<html" not in html.lower()) and out:
         html = _extract_html(out)
 
     if not html or "<html" not in html.lower():
@@ -1553,6 +1575,8 @@ async def _visual_attempt(prompt: str, model: str = "", base_html: str = "",
         _set_visual_html(html)
         return {"ok": True, "html": html, "session_id": server_sid or "visual", "error": ""}
 
+    if timed_out and not err:
+        err = "opencode timed out."
     return {"ok": False, "html": "", "session_id": server_sid or "visual", "error": (err or "No HTML returned")[:800]}
 
 

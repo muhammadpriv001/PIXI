@@ -4,9 +4,9 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
-<link rel="stylesheet" href="/static/style.css?v=20" />
+<link rel="stylesheet" href="/static/style.css?v=21" />
 <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
-<link rel="stylesheet" href="/static/ar.css?v=10" />
+<link rel="stylesheet" href="/static/ar.css?v=11" />
 <link rel="icon" href="/static/favicon.png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" sizes="180x180" />
 </head>
@@ -1165,6 +1165,17 @@
         </svg>
       </div>
       <div class="ar-guidance" id="ar-guidance"></div>
+
+      <div class="ar-visual-host hidden" id="ar-visual-host">
+        <div class="ar-visual-bar">
+          <span class="ar-visual-kicker"><i></i> VISUAL</span>
+          <span class="ar-visual-title" id="ar-visual-title">Visual</span>
+          <button type="button" class="ar-visual-btn" id="ar-visual-map-btn" title="Back to map" aria-label="Back to map">
+            <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="m3 6 6-2 6 2 6-2v14l-6 2-6-2-6 2V6Zm6-2v14m6-12v14"/></svg>
+          </button>
+        </div>
+        <iframe id="ar-visual-frame" class="ar-visual-frame" title="AR visual" allow="fullscreen; pointer-lock" sandbox="allow-scripts allow-same-origin allow-pointer-lock allow-popups allow-forms"></iframe>
+      </div>
     </section>
 
     <section class="ar-app-dock hidden" id="ar-app-dock" aria-label="Applications">
@@ -1215,8 +1226,8 @@
 <div class="toast-stack" id="toasts"></div>
 <script src="/static/vendor/leaflet/leaflet.js"></script>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.34"></script>
-<script src="/static/ar.js?v=9"></script>
+<script src="/static/app.js?v=7.37"></script>
+<script src="/static/ar.js?v=11"></script>
 </body>
 </html>
 

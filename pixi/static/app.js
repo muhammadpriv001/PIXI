@@ -2046,6 +2046,9 @@ function renderWorkspace() {
   if (prev) prev.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const ws = wsInit(); ws.roomPage = Math.max(0, wsRoomPage() - 1); host.dataset.sig = ""; renderWorkspace(); };
   if (next) next.onclick = (e) => { e.preventDefault(); e.stopPropagation(); const ws = wsInit(); ws.roomPage = Math.min(wsRoomCount() - 1, wsRoomPage() + 1); host.dataset.sig = ""; renderWorkspace(); };
   wsRenderDynamic();
+  // The office floor was just rebuilt: keep an open embedded app clipped to it.
+  mountWorldAppHostForMode();
+  if (WORLD_APP.app) scheduleWorldAppLayout();
 }
 
 
@@ -3015,7 +3018,8 @@ async function loadVisual(prompt) {
     }
     const jobId = start.job_id;
     if (!jobId) throw new Error("No visual job started.");
-    const deadline = Date.now() + 360000;
+    const deadline = Date.now() + 420000;
+    const startedAt = Date.now();
     while (Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 1500));
       const st = await api(`/api/visual/status?job_id=${encodeURIComponent(jobId)}`);
@@ -3025,7 +3029,8 @@ async function loadVisual(prompt) {
         continue;
       }
       if (st.status === "running") {
-        $("#hub-result").textContent = "Vega is working on the visual...";
+        const secs = Math.max(1, Math.round((Date.now() - startedAt) / 1000));
+        $("#hub-result").textContent = `Vega is working on the visual... (${secs}s)`;
         $("#hub-engine").textContent = "generating...";
         continue;
       }
@@ -3655,6 +3660,7 @@ async function handleAutomationAppOpen(data) {
       report.embedded = !!res.embedded;
       report.fallback = !!res.fallback;
       report.bounds = res.bounds || null;
+      report.mode = res.mode || (arModeActive() ? "ar" : (document.body.classList.contains("classic") ? "classic" : "new"));
       report.hwnd = Number(res.hwnd || 0);
       report.pid = Number(res.pid || 0);
     } else {
@@ -6434,29 +6440,47 @@ function arModeActive() {
 }
 
 /* In AR mode the embedded-app host lives inside the map card itself (no
-   separate app box). Everywhere else it returns to the Your World panel.
-   The DOM node (and the native window it tracks) is reused, never recreated. */
+   separate app box). In Character Workspace it is clipped to the rendered
+   office floor (#ws-floor). Everywhere else it returns to the Your World
+   panel. The DOM node (and the native window it tracks) is reused, never
+   recreated. */
 function mountWorldAppHostForMode() {
   const host = $("#world-app-host");
   if (!host) return;
   const card = $("#ar-map-card");
   const panel = document.querySelector(".world-panel");
+  const floor = $("#ws-floor");
+  const classicActive = document.body.classList.contains("classic");
   const hostShown = !host.classList.contains("hidden");
   if (arModeActive() && card) {
     if (host.parentElement !== card) card.appendChild(host);
     const cardHasApp = hostShown && (!!WORLD_APP.app || WORLD_APP.opening);
     const wasApp = card.classList.contains("has-app");
     card.classList.toggle("has-app", cardHasApp);
+    if (cardHasApp) {
+      try { window.ARView?.hideVisual?.(); } catch { /* ignore */ }
+    }
     document.body.classList.toggle("ar-app-open", cardHasApp);
+    if (floor) floor.classList.remove("has-app");
+    document.body.classList.remove("classic-app-open");
     if (cardHasApp) {
       card.classList.remove("hidden");
     } else if (wasApp) {
       try { window.ARView?.showMap?.(true); } catch { /* ignore */ }
     }
+  } else if (classicActive && floor) {
+    if (host.parentElement !== floor) floor.appendChild(host);
+    const floorHasApp = hostShown && (!!WORLD_APP.app || WORLD_APP.opening);
+    floor.classList.toggle("has-app", floorHasApp);
+    document.body.classList.toggle("classic-app-open", floorHasApp);
+    if (card) card.classList.remove("has-app");
+    document.body.classList.remove("ar-app-open");
   } else {
     if (panel && host.parentElement !== panel) panel.appendChild(host);
     if (card) card.classList.remove("has-app");
+    if (floor) floor.classList.remove("has-app");
     document.body.classList.remove("ar-app-open");
+    document.body.classList.remove("classic-app-open");
   }
 }
 
@@ -6476,12 +6500,9 @@ function measureWorldAppViewport() {
   const r = viewport.getBoundingClientRect();
   if (!(r.width > 1 && r.height > 1)) visible = false;
   const scale = window.devicePixelRatio || 1;
-  let alpha = 255;
-  try {
-    const arAlpha = window.ARView?.embeddedAlpha?.();
-    if (typeof arAlpha === "number") alpha = arAlpha;
-    else if (arModeActive()) alpha = 210;
-  } catch { if (arModeActive()) alpha = 210; }
+  // Embedded apps use the same opaque native clipping in every mode (including
+  // AR).  Layered alpha on a reparented child breaks visibility/input on Windows.
+  const alpha = 255;
   return {
     x: Math.round(r.left * scale),
     y: Math.round(r.top * scale),
@@ -6489,6 +6510,32 @@ function measureWorldAppViewport() {
     height: Math.round(r.height * scale),
     visible,
     alpha,
+  };
+}
+
+/* Screen-physical bounds of the rendered application viewport.  The embedded
+   window is positioned relative to the Electron web contents, while desktop
+   automation clicks physical screen pixels; offset the viewport rect by the
+   main window's content-area origin (physical pixels). */
+async function measureWorldAppScreenBounds(rect) {
+  const r = rect || measureWorldAppViewport();
+  let ox = 0;
+  let oy = 0;
+  try {
+    const d = window.pixiDesktop;
+    if (d && typeof d.contentOrigin === "function") {
+      const origin = await d.contentOrigin();
+      if (origin && Number.isFinite(Number(origin.x)) && Number.isFinite(Number(origin.y))) {
+        ox = Math.round(Number(origin.x));
+        oy = Math.round(Number(origin.y));
+      }
+    }
+  } catch { /* fall back to web-contents coordinates */ }
+  return {
+    x: Math.round(r.x + ox),
+    y: Math.round(r.y + oy),
+    width: Math.round(r.width),
+    height: Math.round(r.height),
   };
 }
 
@@ -6683,11 +6730,16 @@ async function openAppInWorldPanel(app) {
         visible: rect.visible !== false,
         alpha: (typeof rect.alpha === "number") ? rect.alpha : 255,
       },
-      thumbnail: arModeActive(),
-      scale: arModeActive() ? 0.72 : 1,
+      // Every mode (New, Character Workspace, AR) uses the same native
+      // SetParent embedding clipped to the rendered application viewport.
+      // The old AR DWM-thumbnail path created a second popup/source window and
+      // broke input, so AR now clips the real window inside the map card.
+      thumbnail: false,
+      scale: 1,
     });
     if (res && res.ok) {
       WORLD_APP.app = app;
+      WORLD_APP.lastApp = app;
       WORLD_APP.opening = false;
       setWorldAppLoading(false);
       setWorldAppButtonsDisabled(false);
@@ -6698,9 +6750,11 @@ async function openAppInWorldPanel(app) {
       if (!WORLD_APP.watchTimer) {
         WORLD_APP.watchTimer = setInterval(scheduleWorldAppLayout, 900);
       }
+      const screenBounds = await measureWorldAppScreenBounds(rect);
       return {
         ok: true, embedded: true, fallback: false,
-        bounds: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        bounds: screenBounds,
+        mode: arModeActive() ? "ar" : (document.body.classList.contains("classic") ? "classic" : "new"),
         hwnd: Number(res.hwnd || 0), pid: Number(res.pid || 0),
       };
     }
@@ -6739,6 +6793,22 @@ async function closeWorldApp() {
     }
   }
 }
+
+/* Re-show/re-clip the last application opened in the world/AR box. */
+async function reopenWorldApp() {
+  if (WORLD_APP.app) {
+    const card = document.querySelector("#ar-map-card");
+    if (card) { card.classList.remove("hidden"); card.classList.add("has-app"); }
+    try { window.ARView?.hideVisual?.(); } catch { /* ignore */ }
+    mountWorldAppHostForMode();
+    return true;
+  }
+  const app = WORLD_APP.lastApp;
+  if (!app) return false;
+  const res = await openAppInWorldPanel(app);
+  return !!(res && res.ok !== false);
+}
+window.reopenWorldApp = reopenWorldApp;
 
 async function maximizeWorldApp() {
   const desktop = window.pixiDesktop;

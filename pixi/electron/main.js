@@ -17,6 +17,7 @@ const {
   dialog,
   ipcMain,
   nativeImage,
+  screen,
   session,
   shell,
 } = require('electron');
@@ -436,6 +437,28 @@ function registerIpc() {
       maximized: mainWindow.isMaximized(),
       fullscreen: mainWindow.isFullScreen(),
     };
+  });
+
+  // Screen-physical pixel origin of the web contents area.  Renderer rects are
+  // CSS pixels relative to the viewport; adding this origin (after scaling by
+  // devicePixelRatio) yields real desktop screen coordinates for automation.
+  ipcMain.handle('pixi:content-origin', () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return { x: 0, y: 0, scaleFactor: 1 };
+    try {
+      const cb = mainWindow.getContentBounds();
+      let sf = 1;
+      try {
+        const display = screen.getDisplayMatching(cb);
+        if (display && Number(display.scaleFactor) > 0) sf = Number(display.scaleFactor);
+      } catch { /* use 1 */ }
+      return {
+        x: Math.round(cb.x * sf),
+        y: Math.round(cb.y * sf),
+        scaleFactor: sf,
+      };
+    } catch {
+      return { x: 0, y: 0, scaleFactor: 1 };
+    }
   });
 
   ipcMain.handle('pixi:list-installed-apps', () => listInstalledApps());

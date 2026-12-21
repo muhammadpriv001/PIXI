@@ -1,10 +1,1 @@
-[
-  {
-    "id": "ar-hud-smart-glasses",
-    "title": "AR HUD · Smart Glasses",
-    "prompt": "Generate an AR HUD preview featuring a smart-glasses layout: phone compass pointing 42° NE, active route map, clock/weather header, and a bottom-left PC overlay.",
-    "file": "ar-hud-smart-glasses.html",
-    "created_at": 1797774275,
-    "updated_at": 1797774275
-  }
-]
+[]
