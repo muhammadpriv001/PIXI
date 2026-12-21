@@ -138,6 +138,40 @@ async def _process_incoming_message(data: dict[str, Any]) -> None:
         log.info("WhatsApp %smessage from %s in %s: %s",
                  "voice " if is_voice else "", from_id, group or "PIXI", text[:120])
 
+        # In AR mode, treat WhatsApp inputs exactly like AR chatbox input:
+        # send them through the same AR command brain/pipeline (no AR-vs-chat split).
+        # The input is shown in the AR chatbox (via the ar.external_command
+        # payload below), not in the main application chat panel.
+        try:
+            from . import ar as ar_mod, events
+            if ar_mod.ar_mode_active():
+                ar_result = await ar_mod.execute_command(
+                    text,
+                    persona_id="pixi",
+                    lang="auto",
+                    session_id=f"whatsapp:{from_id}",
+                )
+                reply_text = str(ar_result.get("reply") or "").strip() or "Done."
+                payload = {
+                    "type": "ar.external_command",
+                    "source": "whatsapp",
+                    "text": text,
+                    "result": ar_result,
+                }
+                await _broadcast_ui(payload)
+                try:
+                    await events.broadcast(payload)
+                except Exception:
+                    pass
+                await _forward_to_bridge({
+                    "type": "send_message",
+                    "to": from_id,
+                    "text": reply_text,
+                })
+                return
+        except Exception:
+            log.debug("AR-mode WhatsApp routing failed; falling back to normal flow", exc_info=True)
+
         # Mirror the incoming message in the browser UI.
         await _broadcast_ui({
             "type": "incoming_message",

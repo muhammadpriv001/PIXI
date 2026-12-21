@@ -5901,6 +5901,11 @@ function setMode(mode) {
       : 'Hold the orb or the mic " or double-press Space " to speak';
   if (classic) { renderWorkspace(); wsStartWalkTick(); }
   try { window.ARView?.onModeChange?.(mode); } catch (err) { console.warn("AR mode sync failed:", err); }
+  if (arMode) {
+    try { fetch('/api/ar/ping', { method: 'POST' }).catch(() => {}); } catch (_) {}
+  } else {
+    try { fetch('/api/ar/deactivate', { method: 'POST' }).catch(() => {}); } catch (_) {}
+  }
   mountWorldAppHostForMode();
   if (WORLD_APP.app) scheduleWorldAppLayout();
   /* visual is iframe now */
@@ -7652,6 +7657,9 @@ async function boot() {
     toast("Could not reach the PIXI server: " + err.message, "bad");
   }
 }
+
+window.pixiSpeakText = (text, opts) => { try { speak(text, null, opts || {}); } catch (e) { console.warn("TTS failed", e); } };
+window.pixiStopSpeech = () => { try { stopSpeech(); } catch (e) { /* noop */ } };
 
 window.addEventListener("load", boot);
 

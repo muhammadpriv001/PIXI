@@ -1184,6 +1184,28 @@ manual aim dial. Nothing is sent outside your local network.
 - **Location fallback:** browser geolocation first, then IP-based coarse location.
 - **Voice:** `/api/ar/voice` uses the same Groq Whisper credentials as the main app.
 
+### WhatsApp input routing in AR mode
+
+WhatsApp messages from the `PIXI` group follow one routing rule based on whether AR
+mode is active:
+
+- **AR mode active** (AR view open, backend flag set via `POST /api/ar/ping`):
+  the message is sent through the AR command brain (`ar.execute_command`), the AR
+  result is broadcast to the UI as an `ar.external_command` payload, and the
+  input plus result are shown in the **AR chatbox** (the AR chat history gets the
+  user message, and the command result is applied through `handleCommandResult`).
+  The message is **not** mirrored into the main application chat panel, and the
+  AR brain's reply is still forwarded to WhatsApp through the bridge.
+- **AR mode not active**: the message keeps the normal flow — it is mirrored into
+  the main application chat panel (WhatsApp bubble) and routed through the main
+  agent pipeline.
+
+AR mode is activated when the UI enters the AR view (`setMode("ar")` pings
+`POST /api/ar/ping`, and the AR view re-pings every 60 s while open) and
+deactivated when leaving it: switching to the New mode / Character Workspace, or
+the AR exit action, calls `POST /api/ar/deactivate` (`deactivate_ar_mode()` in
+`pixi/app/ar.py`), so stale activation no longer captures later WhatsApp inputs.
+
 ---
 
 ## Desktop automation with Freefall
