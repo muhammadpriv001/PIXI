@@ -25,6 +25,38 @@ ALLOW = "allow"
 ASK = "ask"
 DENY = "deny"
 
+# Explicit action risk categories layered on top of allow/ask/deny.  The
+# decision says whether PIXI may run an action; the risk category says how
+# much confirmation/verification it deserves.
+RISK_READ_ONLY = "read_only"
+RISK_REVERSIBLE = "reversible"
+RISK_DESTRUCTIVE = "destructive"
+RISK_SECURITY_SENSITIVE = "security_sensitive"
+RISK_FINANCIAL_EXTERNAL = "financial_external"
+RISK_SYSTEM_MODIFICATION = "system_modification"
+
+RISK_CATEGORIES = (
+    RISK_READ_ONLY,
+    RISK_REVERSIBLE,
+    RISK_DESTRUCTIVE,
+    RISK_SECURITY_SENSITIVE,
+    RISK_FINANCIAL_EXTERNAL,
+    RISK_SYSTEM_MODIFICATION,
+)
+
+# Categories that need explicit confirmation (PIN or typed phrase) and are
+# never unlocked by the MFCC/GMM voiceprint alone.
+HIGH_RISK_CATEGORIES = frozenset({
+    RISK_DESTRUCTIVE,
+    RISK_SECURITY_SENSITIVE,
+    RISK_FINANCIAL_EXTERNAL,
+    RISK_SYSTEM_MODIFICATION,
+})
+
+
+def is_high_risk(risk: str | None) -> bool:
+    return str(risk or "") in HIGH_RISK_CATEGORIES
+
 
 @dataclass(frozen=True)
 class Decision:
@@ -170,8 +202,8 @@ def check_write(raw: str, home: Path | None = None,
     if not any(is_inside(p, r) or p == r for r in roots):
         return Decision(DENY, "Path is outside the allowed folders.")
     # Jarvis-style rawReadOnly: when enabled, the _raw evidence folder is never written
-    settings = settings.get_settings()
-    if settings.get("rawReadOnly", True):
+    app_settings = settings.get_settings()
+    if app_settings.get("rawReadOnly", True):
         raw_path = str(p)
         # Check if path is inside a _raw folder under any second-brain root
         raw_marker = "/_raw/"
@@ -399,6 +431,116 @@ def classify_command(command: str, home: Path | None = None, cwd: str | None = N
 
     # No write token or unknown program found: allow read-only/benign lines.
     return Decision(ALLOW)
+
+
+# --------------------------------------------------------------------------- #
+# explicit risk categories
+# --------------------------------------------------------------------------- #
+_DESTRUCTIVE_RE = re.compile(
+    r"\b(remove-item|remove|delete|rm|ri|del|erase|rd|rmdir|clear-content|clear-recyclebin|"
+    r"uninstall|format-volume|clear-disk|remove-partition|initialize-disk|diskpart|"
+    r"wipe|shred|drop\s+table|truncate)\b", re.I)
+_SECURITY_RE = re.compile(
+    r"\b(mimikatz|lsass|procdump|sekurlsa|credential|password|passwd|secret|api[_-]?key|"
+    r"token|regedit|executionpolicy|icacls|takeown|chmod|chown|set-netfirewallprofile|"
+    r"netsh\s+advfirewall|add-appxpackage|administrator|runas)\b", re.I)
+_FINANCIAL_EXTERNAL_RE = re.compile(
+    r"\b(pay|payment|purchase|buy|checkout|order|transfer|withdraw|refund|invoice|"
+    r"send-mail|send_email|smtp|outlook|send(?:\s+to)?\s+(?:whatsapp|telegram|email|mail)|"
+    r"post|tweet|publish|upload)\b", re.I)
+_SYSTEM_RE = re.compile(
+    r"\b(winget|choco|chocolatey|scoop)\b[^\n;|]*(install|upgrade|uninstall)|"
+    r"\bmsiexec\b|\b(pip|pip3|npm|pnpm|yarn)\b[^\n;|]*(install|add|update)|"
+    r"\b(set-itemproperty|new-itemproperty|set-executionpolicy|schtasks|"
+    r"reg(?:\.exe)?\s+(add|delete)|shutdown|restart-computer|stop-computer|logoff|"
+    r"taskkill|stop-process|stop-service|set-service|new-service|sc\s+(config|stop|start)|"
+    r"disable-windowsoptionalfeature|bcdedit|docker|kubectl)\b[^\n]*", re.I)
+_REVERSIBLE_RE = re.compile(
+    r"\b(set-content|add-content|out-file|new-item|move-item|mv|copy-item|cp|"
+    r"rename-item|ren|xcopy|robocopy|mkdir|md|touch|tee-object|git\s+(clone|checkout|switch|commit|add))\b",
+    re.I)
+_EXTERNAL_TOOL_NAMES = {
+    "whatsapp_send", "whatsapp_schedule", "whatsapp_scheduled",
+    "mcp_call", "run_opencode",
+}
+
+
+def command_risk(command: str) -> str:
+    """Return the most serious explicit risk category for a shell command."""
+    cmd = str(command or "")
+    if not cmd.strip():
+        return RISK_READ_ONLY
+    decision = classify_command(cmd)
+    for pattern, category in (
+        (_DESTRUCTIVE_RE, RISK_DESTRUCTIVE),
+        (_SECURITY_RE, RISK_SECURITY_SENSITIVE),
+        (_FINANCIAL_EXTERNAL_RE, RISK_FINANCIAL_EXTERNAL),
+        (_SYSTEM_RE, RISK_SYSTEM_MODIFICATION),
+        (_REVERSIBLE_RE, RISK_REVERSIBLE),
+    ):
+        if pattern.search(cmd):
+            return category
+    if decision.level == DENY:
+        # A denied command with no explicit risk keyword is usually a blocked
+        # path or policy evasion; a pure read-only program that was denied
+        # only because of its target path stays classified as read-only.
+        progs = []
+        for seg in split_segments(cmd):
+            toks = _strip_wrappers(_tokens(seg))
+            if toks:
+                prog = Path(toks[0].replace("\\", "/")).name.lower()
+                progs.append(re.sub(r"\.(exe|cmd|bat|ps1|com)$", "", prog))
+        if progs and all(p in _READ_ONLY_PROGRAMS for p in progs):
+            return RISK_READ_ONLY
+        return RISK_SECURITY_SENSITIVE
+    return RISK_READ_ONLY
+
+
+def text_risk(text: str) -> str:
+    """Risk category for a natural-language desktop/automation task."""
+    t = str(text or "")
+    if not t.strip():
+        return RISK_READ_ONLY
+    if _DESTRUCTIVE_RE.search(t):
+        return RISK_DESTRUCTIVE
+    if re.search(r"(credential|password|passwords|api key|access token|2fa|two-factor|"
+                 r"account security|security settings|administrator|admin rights|elevate)", t, re.I):
+        return RISK_SECURITY_SENSITIVE
+    if re.search(r"(pay|purchase|buy|checkout|transfer money|send money|withdraw|"
+                 r"send (?:an? )?(?:email|message|whatsapp|telegram)|post|tweet|publish)", t, re.I):
+        return RISK_FINANCIAL_EXTERNAL
+    if re.search(r"(install|uninstall|system setting|registry|firewall|service|"
+                 r"environment variable|startup app|restart|shutdown)", t, re.I):
+        return RISK_SYSTEM_MODIFICATION
+    return RISK_REVERSIBLE
+
+
+def tool_risk(name: str, args: dict[str, Any] | None = None) -> str:
+    """Risk category for a PIXI tool invocation."""
+    tool = str(name or "")
+    a = args or {}
+    if tool == "run_powershell":
+        return command_risk(str(a.get("command") or ""))
+    if tool in ("read_file", "list_directory", "screenshot", "system_info", "recall",
+                "whatsapp_contacts", "jobs_list", "secondbrain_search",
+                "secondbrain_read", "secondbrain_list", "secondbrain_status",
+                "skill_list", "skill_read", "mcp_servers", "mcp_list_tools",
+                "ink_clear"):
+        return RISK_READ_ONLY
+    if tool in ("write_file", "remember", "secondbrain_write", "ink_draw",
+                "send_keys", "js_create", "jobs_cancel"):
+        return RISK_REVERSIBLE
+    if tool in ("open_app", "run_opencode", "jobs_create", "mcp_add"):
+        return RISK_SYSTEM_MODIFICATION if tool in ("mcp_add",) else RISK_REVERSIBLE
+    if tool in ("whatsapp_send", "whatsapp_schedule"):
+        return RISK_FINANCIAL_EXTERNAL
+    if tool == "whatsapp_scheduled":
+        return RISK_FINANCIAL_EXTERNAL if str(a.get("action") or "").lower() == "cancel" else RISK_READ_ONLY
+    if tool == "pc_control":
+        return text_risk(str(a.get("task") or ""))
+    if tool == "mcp_call":
+        return RISK_FINANCIAL_EXTERNAL
+    return RISK_REVERSIBLE
 
 
 # --------------------------------------------------------------------------- #

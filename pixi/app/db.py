@@ -19,7 +19,7 @@ from .config import DB_PATH
 
 # Bump when adding a versioned migration below.  Fresh databases get the full
 # schema from SCHEMA; existing databases are upgraded safely in init().
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 pragma journal_mode = wal;
@@ -225,11 +225,22 @@ create table if not exists events (
 
 create table if not exists tool_runs (
   id integer primary key,
+  request_id text not null default '',
   tool text not null,
   args text not null default '{}',
   decision text not null default 'allow',
+  permission text not null default '',
+  risk text not null default '',
+  approval_id text not null default '',
+  approval_status text not null default '',
   status text not null default 'running',
+  execution_result text not null default '',
+  verification text not null default '',
+  verification_status text not null default '',
   output text not null default '',
+  error text not null default '',
+  started_at integer,
+  finished_at integer,
   created_at integer not null
 );
 
@@ -238,9 +249,14 @@ create table if not exists approvals (
   tool text not null,
   args text not null default '{}',
   reason text not null default '',
+  risk text not null default '',
+  fingerprint text not null default '',
   status text not null default 'pending',
   created_at integer not null,
-  decided_at integer
+  expires_at integer,
+  decided_at integer,
+  confirmed_at integer,
+  confirmed_by text not null default ''
 );
 
 create table if not exists scheduled_messages (
@@ -635,10 +651,53 @@ def _migrate_v3_monitoring(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v4_action_audit(conn: sqlite3.Connection) -> None:
+    """Action verification, risk/approval binding and replay-resistant audit."""
+    tool_runs_cols = _columns(conn, "tool_runs")
+    tool_runs_additions = [
+        ("request_id", "text not null default ''"),
+        ("permission", "text not null default ''"),
+        ("risk", "text not null default ''"),
+        ("approval_id", "text not null default ''"),
+        ("approval_status", "text not null default ''"),
+        ("execution_result", "text not null default ''"),
+        ("verification", "text not null default ''"),
+        ("verification_status", "text not null default ''"),
+        ("error", "text not null default ''"),
+        ("started_at", "integer"),
+        ("finished_at", "integer"),
+    ]
+    for name, ddl in tool_runs_additions:
+        if name not in tool_runs_cols:
+            conn.execute(f"alter table tool_runs add column {name} {ddl}")
+    conn.execute(
+        "create index if not exists tool_runs_request on tool_runs(request_id)"
+    )
+
+    approval_cols = _columns(conn, "approvals")
+    approval_additions = [
+        ("risk", "text not null default ''"),
+        ("fingerprint", "text not null default ''"),
+        ("expires_at", "integer"),
+        ("confirmed_at", "integer"),
+        ("confirmed_by", "text not null default ''"),
+    ]
+    for name, ddl in approval_additions:
+        if name not in approval_cols:
+            conn.execute(f"alter table approvals add column {name} {ddl}")
+
+    # Existing rows lack the new audit fields; fill safe defaults without
+    # touching stored user data or replacing the redacted args.
+    conn.execute("update tool_runs set request_id = 'legacy-' || id where request_id = ''")
+    conn.execute("update tool_runs set permission = decision where permission = ''")
+    conn.execute("update tool_runs set execution_result = output where execution_result = ''")
+
+
 MIGRATIONS: list[tuple[int, str, Any]] = [
     (1, "memory categories, provenance, expiry, supersession, embeddings", _migrate_v1_memories),
     (2, "persisted orchestrator task snapshots", _migrate_v2_orchestrator_tasks),
     (3, "proactive monitoring notifications and run state", _migrate_v3_monitoring),
+    (4, "action verification, approval binding and audit trail", _migrate_v4_action_audit),
 ]
 
 

@@ -3427,8 +3427,15 @@ async function loadTools() {
       const el = document.createElement("div");
       el.className = "tool-item";
       let out = "";
-      try { out = JSON.stringify(JSON.parse(t.output || "{}"), null, 0).slice(0, 260); } catch { out = t.output || ""; }
-      el.innerHTML = `<span class="tool-name">${escapeHtml(t.tool)}</span><span class="tool-status">${escapeHtml(t.status)}</span><pre>${escapeHtml(out)}</pre>`;
+      try { out = JSON.stringify(JSON.parse(t.execution_result || t.output || "{}"), null, 0).slice(0, 260); } catch { out = t.execution_result || t.output || ""; }
+      const risk = t.risk ? ` / ${t.risk}` : "";
+      const perm = t.permission || t.decision || "";
+      const ver = t.verification_status || "";
+      const approval = t.approval_status && t.approval_status !== "not_required" ? ` / approval: ${t.approval_status}` : "";
+      el.innerHTML = `<span class="tool-name">${escapeHtml(t.tool)}</span><span class="tool-status status-${escapeHtml(ver || t.status || "")}">${escapeHtml(t.status || "")}${ver && ver !== t.status ? ` / verified: ${escapeHtml(ver)}` : ""}</span>`
+        + `<div class="tool-meta muted small">${escapeHtml(perm)}${escapeHtml(risk)}${escapeHtml(approval)}${t.request_id ? ` / req ${escapeHtml(String(t.request_id).slice(0, 8))}` : ""}</div>`
+        + `<pre>${escapeHtml(out)}</pre>`
+        + (t.error ? `<div class="tool-error small">${escapeHtml(t.error)}</div>` : "");
       list.appendChild(el);
     }
   } catch { /* ignore */ }
@@ -4099,9 +4106,17 @@ function showApproval(a) {
   const card = document.createElement("div");
   card.className = "approval-card";
   card.dataset.approval = a.id;
-  card.innerHTML = `<h4>Approval needed - ${escapeHtml(a.tool)}</h4>
+  const risk = String(a.risk || "");
+  const needsConfirm = !!a.requires_confirmation;
+  const confirmHtml = needsConfirm
+    ? `<label class="approval-confirm-l"><span>${escapeHtml(a.confirmation_hint || "Enter your PIN or the confirmation phrase.")}</span>
+        <input class="approval-confirm" type="password" autocomplete="off" placeholder="Confirmation / PIN" /></label>`
+    : "";
+  card.innerHTML = `<h4>Approval needed - ${escapeHtml(a.tool)}${risk ? ` <span class="approval-risk">${escapeHtml(risk)}</span>` : ""}</h4>
     <p class="muted small">${escapeHtml(a.reason || "This action changes something on your PC.")}</p>
     <pre>${escapeHtml(JSON.stringify(a.args || {}, null, 2))}</pre>
+    ${confirmHtml}
+    <div class="approval-error small"></div>
     <div class="row"><button class="btn danger tiny" data-no>Deny</button><button class="btn primary tiny" data-yes>Approve</button></div>`;
   card.querySelector("[data-yes]").onclick = () => decideApproval(a.id, true, card);
   card.querySelector("[data-no]").onclick = () => decideApproval(a.id, false, card);
@@ -4112,7 +4127,23 @@ function showApproval(a) {
 
 async function decideApproval(id, approved, card) {
   try {
-    await api(`/api/approvals/${id}`, { method: "POST", body: JSON.stringify({ approved }) });
+    const input = card.querySelector(".approval-confirm");
+    const confirmation = input ? input.value.trim() : "";
+    const errEl = card.querySelector(".approval-error");
+    if (errEl) errEl.textContent = "";
+    if (approved && card.querySelector(".approval-confirm") && !confirmation) {
+      if (errEl) errEl.textContent = "Enter the confirmation phrase or PIN first.";
+      return;
+    }
+    const res = await api(`/api/approvals/${id}`, {
+      method: "POST", body: JSON.stringify({ approved, confirmation }),
+    });
+    if (res && res.ok === false) {
+      if (errEl) errEl.textContent = res.error || "Approval could not be resolved.";
+      else toast(res.error || "Approval could not be resolved.", "bad");
+      if (res.expired) card.remove();
+      return;
+    }
     card.remove();
   } catch (err) { toast(err.message, "bad"); }
 }
