@@ -124,12 +124,16 @@ every existing desktop, character, WhatsApp, Spotify, Freefall and visual featur
 - **`GET /api/ar/directions`** — bicycle routing through OSRM with decoded polyline,
   distance, duration and turn-by-turn maneuver steps with human-readable instructions.
 - **`POST /api/ar/command`** — OpenCode-backed AR command interpreter. It receives the
-  live AR state (location, clock, nearby places, active route), merges bounded recent
-  conversation history per session, and classifies into `navigate`, `eta`, `search`,
-  `cancel`, `recenter`, `pc` or `chat`. Navigation/search intents are resolved against
+  live AR state (location, clock, nearby places, active route, **active box mode**,
+  loaded visual and existing visuals list), merges bounded recent conversation history
+  per session, and classifies into `navigate`, `eta`, `search`, `cancel`, `recenter`,
+  `visual`, `mode`, `pc` or `chat`. Navigation/search intents are resolved against
   the current result list (including ordinal references like "the second cafe");
-  `pc` and `chat` hand off to the same PIXI agent/manager/worker pipeline as the main
-  app.
+  `visual` queues a Vega create/edit/load job for the AR box; `mode` switches the
+  multipurpose box between map, app and visual without regenerating anything; `pc`
+  and `chat` hand off to the same PIXI agent/manager/worker pipeline as the main app.
+  Every reply carries a `mode` flag (`map`, `app`, `visual`, or `current`) decided by
+  the brain — no keyword or hotword matching.
 - **`POST /api/ar/voice`** — audio upload transcription (Groq Whisper) that feeds the
   command brain.
 - **Phone hardware relay** — a local-network WebSocket server (default port `8767`)
@@ -142,14 +146,46 @@ every existing desktop, character, WhatsApp, Spotify, Freefall and visual featur
   routing is mounted on the main FastAPI app.
 
 ### 🪟 Embedded app box enhancements
-- Embedded apps opened while AR mode is active now **scale down to 72%** and render
-  inside the HUD app box using a **DWM live thumbnail** (`thumbnail` mode in
-  `embed_app.ps1`) instead of reparenting at full size, so full applications fit
-  inside the reduced HUD region.
-- The Electron IPC payload now forwards `thumbnail` and `scale`; the helper reports
-  `scaled` in its layout result, and max/close/region behavior remains intact.
+- **Consistent native clipping in all modes** — apps opened in New mode, Character
+  Workspace (`#ws-floor`), and AR mode (`#ar-map-card`) all use the same native
+  `SetParent` + window-region clipping path, clipped to the rendered application
+  viewport in that mode. The AR DWM-thumbnail preview was removed because it created
+  a second popup/source window and broke clicking; AR now embeds the real application
+  window directly inside the box like the main application.
+- The Electron IPC payload still forwards `thumbnail` and `scale` for compatibility,
+  but the UI always requests normal embedding (`thumbnail: false`, `scale: 1`).
+- **Character Workspace clipping** — in Character Workspace mode, opened applications are
+  mounted and clipped inside the rendered office floor (`#ws-floor`) with the same
+  rounded clipping area as the characters, and are re-mounted automatically if the
+  office scene is re-rendered.
 - Non-AR embedding, native clipping, UWP/MSIX fallback and automation app-opening keep
   using the existing `SetParent`/window-region path.
+
+### 🎨 AR box modes, in-box visuals & Vega reliability
+- **Multipurpose AR box with three explicit modes** — `map`, `app` (clipped/embedded
+  application), and `visual` (Three.js scene). Visuals now render directly inside
+  `#ar-map-card` with a title bar and a back-to-map button, instead of only in the hub
+  panel. Switching modes hides the other surfaces without throwing away state: the map
+  stays live, the loaded visual iframe is reused, and the last clipped app can be
+  re-shown.
+- **Mode-aware AR brain** — the AR context now sends `box_mode`, `active_visual`, and
+  the existing `visuals` list. The OpenCode command brain decides the mode each turn
+  and returns `mode` (`map|app|visual|current`) plus `visual_action`
+  (`new|edit|load`), `visual_id`, and `visual_prompt` for visual requests. The prompt
+  explicitly tells the brain to touch only the active/relevant mode so it does not
+  waste resources refreshing or regenerating unrelated content. No hotwords or
+  keyword matching are used.
+- **Visual load without regeneration** — the Vega planner now understands a `load`
+  action that returns an existing gallery visual unchanged; `edit` updates it and
+  `new` creates a fresh scene. AR visual jobs reuse the shared gallery worker
+  (`_run_visual_generation` / `enqueue_visual_job`) and poll `/api/visual/status`, so
+  results are saved in the gallery and shown in the AR box when ready.
+- **Vega pipeline reliability fix** — `_visual_attempt` previously never wrote or
+  closed stdin after the switch to piped prompts, so OpenCode blocked until timeout.
+  Prompts are now delivered through a background `proc.communicate(input=...)` task
+  while the output file is polled. Generation uses a bounded budget (100s per model
+  attempt, 300s overall) and the UI polls for up to 420s with elapsed-time progress,
+  so failures return a real error instead of hanging silently.
 
 ### 🔁 Carried forward from Version 4.1.0
 - **Freefall desktop automation** — PC-control tasks open the target app from the
@@ -467,14 +503,14 @@ sequenceDiagram
 | **Characters** | Create characters from a brief or a photo; each gets generated poses, profile art, voice, greeting lines, mood-aware replies, and its own session. |
 | **Decider routing** | Six routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with hard-coded connections and model fallback. |
 | **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. Worker outputs are shown to the user and recorded in the manager's shared `team` context so follow-ups keep the teammate's result. |
-| **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry and embeds them in the app box when possible. |
+| **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box (New mode), the rendered office floor (Character Workspace), or the AR map card; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry, embeds them in the active mode's app area when possible, and clamps Freefall input to the rendered app-area bounds in all three modes. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
-| **AR / VR HUD** | Full-window camera-backed AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, zoomed map search, destination type-ahead, center navigation cue, compass, chin camera dropup, PC app dock, voice command, and phone sensor/camera pairing. |
-| **AR navigation backend** | Distance-ordered nearby search (Photon, MapTiler, Nominatim, Overpass), OSRM bicycle routing with turn steps, IP location fallback, OpenCode command brain with session history and nearby-place resolution, Whisper voice transcription, and a local LAN phone relay on port `8767`. |
-| **Embedded app scaling** | In AR mode, apps inside the HUD app box use a DWM live thumbnail scaled to 72% so full windows fit the reduced panel; regular mode keeps native `SetParent` embedding. |
+| **AR / VR HUD** | Full-window camera-backed AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, zoomed map search, destination type-ahead, center navigation cue, compass, chin camera dropup, PC app dock, voice command, and phone sensor/camera pairing. The bottom-right box is multipurpose with three brain-selected modes: map, clipped app, and in-box Three.js visual. |
+| **AR navigation backend** | Distance-ordered nearby search (Photon, MapTiler, Nominatim, Overpass), OSRM bicycle routing with turn steps, IP location fallback, mode-aware OpenCode command brain with session history and nearby-place resolution, in-box visual create/edit/load jobs, Whisper voice transcription, and a local LAN phone relay on port `8767`. |
+| **Embedded app clipping** | Every mode (New, Character Workspace, AR) embeds apps with native `SetParent` window clipping inside that mode's rendered application area; AR no longer uses a separate DWM thumbnail/source window. |
 | **WhatsApp** | Listen to the `PIXI` group, send messages/contacts, schedule messages, and receive replies back in the group. |
 | **Spotify** | Playback, playlists, loop/shuffle and implicit music commands via the Spotify Web API. |
-| **Visuals** | Vega generates interactive HTML visuals in a dedicated visual session. |
+| **Visuals** | Vega generates, edits and loads interactive HTML visuals in a dedicated visual session. Visuals appear both in the hub panel and inside the AR box, with bounded model timeouts and elapsed progress instead of silent hangs. |
 | **Voice & face** | Optional microphone, speaker voiceprint gate, voice mood detection, and face enrollment. |
 | **Local data** | SQLite database for personas, turns, memories, schedules, user profile, perceptions and relationships. |
 
@@ -495,22 +531,34 @@ designed both for a desktop webcam and for smart glasses or a phone link.
 | **Left chat panel** | Same PIXI/OpenCode brain; full untruncated multi-paragraph replies, history, location pills that focus map pins, text input and hold-to-talk mic. |
 | **Bottom-left compass** | Rotating compass dial, needle, heading degrees and cardinal direction driven by device orientation, phone compass or manual aim. |
 | **Bottom-center chin** | Upward-opening camera/visual-source dropup: transparent (smart glasses), webcams, or paired phone. |
-| **Bottom-right map/app box** | Zoomed map with search, category chips, result markers, route drawing and turn steps — or the destination panel when Navigation is selected without a route, or the applications dock. |
+| **Bottom-right map/app box** | One multipurpose box with three modes: **map** (zoomed map with search, category chips, result markers, route drawing and turn steps, or the destination panel when Navigation is selected without a route), **app** (applications dock / clipped embedded application), and **visual** (interactive Three.js visual with title bar and back-to-map button). |
 | **Center** | Compact navigation cue with three chevrons rotating toward the active route target, plus distance and next maneuver. |
 
 ### AR brain actions
 
 `POST /api/ar/command` accepts live AR context (location, clock, nearby places,
-active route, recent history) and returns one resolved action:
+active route, active box mode `box_mode`, `active_visual`, existing `visuals`, recent
+history) and returns one resolved action plus a `mode` flag telling the UI which box
+mode should be active after the turn (`map`, `app`, `visual`, or `current`). The brain
+decides this from intent and state — there are no hotwords or keyword matching — so it
+only updates the mode the request actually needs.
 
 - **`navigate`** — start routing to a place, category, or ordinal/pronoun reference such
-  as "take me to the second cafe" or "go there".
-- **`eta`** — answer distance/time questions for a named or previously listed place.
-- **`search`** — find nearby places without starting a route.
-- **`cancel`** — stop the active route.
-- **`recenter`** — recenter the map on the user.
-- **`pc`** — hand off to PIXI's desktop-control pipeline (Freefall/Agent S3).
-- **`chat`** — general conversation through the same PIXI agent stack.
+  as "take me to the second cafe" or "go there" (map mode).
+- **`eta`** — answer distance/time questions for a named or previously listed place
+  (map mode).
+- **`search`** — find nearby places without starting a route (map mode).
+- **`cancel`** — stop the active route (map mode).
+- **`recenter`** — recenter the map on the user (map mode).
+- **`visual`** — create, edit, or show a Three.js visual in the AR box. The brain also
+  returns `visual_action` (`new`, `edit`, or `load`), `visual_id`, and a clean
+  `visual_prompt`; `load` shows an existing gallery visual without regenerating it.
+- **`mode`** — switch the box to an existing mode without doing new work, e.g. return
+  to the map, re-show the clipped app, or bring back the loaded visual.
+- **`pc`** — hand off to PIXI's desktop-control pipeline (Freefall/Agent S3); the brain
+  can flag `mode: "app"` when the application should be clipped into the AR box.
+- **`chat`** — general conversation through the same PIXI agent stack; the box mode is
+  left unchanged unless the user explicitly asks to switch.
 
 ### Phone hardware link
 
@@ -545,8 +593,10 @@ How PIXI uses Freefall:
    a small LLM fallback helps with ambiguous names). PIXI then asks the Electron UI to
    open that app via the `automation.app.open` WebSocket event and waits for
    `/api/automation/app-ready`.
-2. **Embed in the app box when possible.** Embeddable apps open inside the "Your World"
-   app box using the native `SetParent` + window-region clipping helper. Apps that
+2. **Embed in the app box when possible.** Embeddable apps open inside the active
+   mode's application render area: the "Your World" panel in New mode, the rendered
+   office floor in Character Workspace, and the map card in AR mode, using the
+   same native `SetParent` + window-region clipping helper. Apps that
    cannot be embedded (for example UWP/MSIX apps) fall back to a standalone window;
    PIXI still learns that window's bounds, HWND and PID from `embed_app.ps1`.
 3. **Run Freefall in its own virtualenv.** The runner
@@ -554,11 +604,14 @@ How PIXI uses Freefall:
    against PIXI's loopback OpenAI-compatible planner bridge (`/v1/chat/completions`,
    model `pixi-planner`). Screenshots are capped at 1280 px on the longest edge at
    3 FPS, and Freefall maps screenshot coordinates back to physical pixels.
-4. **Constrain input to the app window.** Every mouse move, click and drag is clamped
-   to the opened app window intersected with the desktop work area, so automation never
-   touches the taskbar or other applications. An escaped cursor is pulled back inside
-   the bounds. The opened app is brought to the foreground for the task so keyboard
-   input reaches it.
+4. **Constrain input to the rendered app area.** Once the app has opened successfully,
+   the UI reports the viewport rectangle converted to screen-physical pixels (using the
+   Electron `pixi:content-origin` IPC plus `devicePixelRatio`). Every mouse move, click
+   and drag is clamped to that area (or the standalone window bounds) intersected with
+   the desktop work area, so automation stays inside the area where the app is actually
+   rendered in all three modes and never touches the taskbar or other applications. An
+   escaped cursor is pulled back inside the bounds. The opened app is brought to the
+   foreground for the task so keyboard input reaches it.
 5. **Report the result and share it.** Progress and the final result are streamed to the
    PIXI task panel. Only a Freefall result with status `done` counts as success;
    `max_turns`, `stopped`, `asked` or timeout are reported as failures. Completed or
@@ -920,7 +973,7 @@ PIXI/
    ├─ electron/                    ← desktop shell
    │  ├─ main.js                   ← window lifecycle, IPC, app list, embed helper, weather location
    │  ├─ preload.js                ← safe renderer bridge (window.pixiDesktop)
-   │  ├─ embed_app.ps1             ← native SetParent embedding, clipping, window bounds/work area, AR DWM thumbnail scaling
+   │  ├─ embed_app.ps1             ← native SetParent embedding, clipping, window bounds/work area, legacy DWM thumbnail helper
    │  └─ list_apps.ps1             ← Start-menu app enumeration + ribbon filters
    ├─ static/                      ← UI (no build step)
    │  ├─ index.html                ← PIXI shell + AR HUD markup, mobile pairing modal, cache-busted assets

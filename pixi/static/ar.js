@@ -18,6 +18,9 @@
     bootstrapped: false,
     applying: false,
     apps: [],
+    boxMode: "map",
+    visual: null,
+    visualTimer: 0,
     loc: { lat: null, lng: null, accuracy: 0, source: "", updatedAt: 0, key: "" },
     geoWatch: null,
     geoAsked: false,
@@ -529,22 +532,25 @@
   }
 
   async function openSelectedCamera(deviceId) {
-    const gen = ++AR.cameraGen;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
       throw new Error("Camera API is not available");
     }
+    // Release the previous stream BEFORE opening a new one.  On Windows,
+    // requesting a second stream while the old one still holds the device
+    // makes MediaFoundation fail to reserve capture buffers repeatedly.
+    stopCameraStream();
+    const gen = ++AR.cameraGen;
     const constraints = {
       audio: false,
       video: deviceId
-        ? { deviceId: { exact: deviceId }, width: { ideal: 1920 }, height: { ideal: 1080 } }
-        : { facingMode: { ideal: "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }
+        : { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } },
     };
     const stream = await navigator.mediaDevices.getUserMedia(constraints);
     if (gen !== AR.cameraGen || !AR.active) {
       try { stream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
       return false;
     }
-    stopCameraStream(); /* stops any previous stream; increments gen */
     AR.cameraStream = stream;
     const v = $("#ar-camera");
     if (!v) return false;
@@ -746,9 +752,65 @@
     } catch (err) { console.warn("AR route draw failed:", err); }
   }
 
+  function boxMode() {
+    const card = $("#ar-map-card");
+    if (card && card.classList.contains("has-visual")) return "visual";
+    if (card && card.classList.contains("has-app")) return "app";
+    return "map";
+  }
+
+  function hideVisual() {
+    const card = $("#ar-map-card");
+    const host = $("#ar-visual-host");
+    if (host) host.classList.add("hidden");
+    if (card) card.classList.remove("has-visual");
+    document.body.classList.remove("ar-visual-open");
+    if (AR.boxMode === "visual") AR.boxMode = "map";
+  }
+
+  function clearVisual() {
+    hideVisual();
+    const frame = $("#ar-visual-frame");
+    if (frame) frame.removeAttribute("srcdoc");
+    AR.visual = null;
+    const title = $("#ar-visual-title");
+    if (title) title.textContent = "Visual";
+  }
+
+  function showVisual(item) {
+    if (!item || !item.html) return false;
+    const card = $("#ar-map-card");
+    const frame = $("#ar-visual-frame");
+    const host = $("#ar-visual-host");
+    if (!card || !frame || !host) return false;
+    if (card.classList.contains("has-app") && typeof window.closeWorldApp === "function") {
+      Promise.resolve(window.closeWorldApp()).catch(() => {});
+      card.classList.remove("has-app");
+    }
+    const id = String(item.id || item.item_id || "");
+    const html = String(item.html || "");
+    const prompt = String(item.prompt || "");
+    const same = !!(AR.visual && AR.visual.id === id && AR.visual.html === html);
+    AR.visual = { id, prompt, html };
+    if (!same) frame.srcdoc = html;
+    const titleEl = $("#ar-visual-title");
+    if (titleEl) titleEl.textContent = shortText(prompt || "Visual", 46);
+    host.classList.remove("hidden");
+    card.classList.remove("hidden");
+    card.classList.add("has-visual");
+    const region = $("#ar-map-region");
+    if (region) region.classList.remove("nav-dest");
+    document.body.classList.add("ar-visual-open");
+    if (AR.dockOpen) closeAppDock();
+    AR.boxMode = "visual";
+    AR.mapVisible = true;
+    return true;
+  }
+
   function showMap(show) {
     const card = $("#ar-map-card");
     if (!card) return;
+    if (show !== false) hideVisual();
     AR.mapVisible = show !== false;
     card.classList.toggle("hidden", !AR.mapVisible);
     if (AR.mapVisible) {
@@ -764,7 +826,7 @@
       refresh();
       requestAnimationFrame(refresh);
       [120, 420, 900].forEach((ms) => setTimeout(() => {
-        if (!AR.mapVisible || card.classList.contains("has-app")) return;
+        if (!AR.mapVisible || card.classList.contains("has-app") || card.classList.contains("has-visual")) return;
         refresh();
       }, ms));
     }
@@ -1214,6 +1276,8 @@
       query: AR.resultsQuery || "",
       route,
       active_tool: AR.tool || "menu",
+      box_mode: boxMode(),
+      visual: AR.visual ? { id: AR.visual.id || "", prompt: AR.visual.prompt || "" } : null,
     };
   }
 
@@ -1274,6 +1338,102 @@
     return null;
   }
 
+  async function ensureMapBox() {
+    hideVisual();
+    const card = $("#ar-map-card");
+    if (card && card.classList.contains("has-app") && typeof window.closeWorldApp === "function") {
+      try { await window.closeWorldApp(); } catch { /* ignore */ }
+    }
+    showMap(true);
+  }
+
+  async function applyBoxMode(target, visualPayload) {
+    target = String(target || "").toLowerCase();
+    if (target === "visual") {
+      const item = (visualPayload && visualPayload.html) ? visualPayload : AR.visual;
+      if (item && item.html) {
+        showVisual(item);
+        return true;
+      }
+      return false;
+    }
+    if (target === "app") {
+      hideVisual();
+      const card = $("#ar-map-card");
+      if (card && card.classList.contains("has-app")) {
+        card.classList.remove("hidden");
+        return true;
+      }
+      if (typeof window.reopenWorldApp === "function") {
+        try { return !!(await window.reopenWorldApp()); } catch { return false; }
+      }
+      return false;
+    }
+    if (target === "map") {
+      await ensureMapBox();
+      return true;
+    }
+    return true;
+  }
+
+  function clearVisualTimer() {
+    if (AR.visualTimer) { clearTimeout(AR.visualTimer); AR.visualTimer = 0; }
+  }
+
+  async function handleVisualJob(data, badge) {
+    const reply = String(data.reply || "").trim() || "Vega is working on the visual...";
+    if (data.job_id) {
+      const deadline = Date.now() + 420000;
+      showReply("VEGA", reply, 0);
+      setVoiceStatus("Vega is working on the visual...");
+      while (Date.now() < deadline) {
+        await new Promise((r) => { AR.visualTimer = setTimeout(r, 1500); });
+        if (!AR.active) return;
+        let st = null;
+        try {
+          const headers = {};
+          try {
+            const tok = sessionStorage.getItem("pixi_token") || "";
+            if (tok) headers["X-Pixi-Token"] = tok;
+          } catch { /* ignore */ }
+          const res = await fetch(`/api/visual/status?job_id=${encodeURIComponent(data.job_id)}`, { headers });
+          st = await res.json();
+        } catch { st = null; }
+        if (!st) continue;
+        if (st.status === "queued" || st.status === "running") {
+          if (st.status === "running") showReply("VEGA", "Vega is working on the visual...", 0);
+          continue;
+        }
+        if (st.status === "done" || st.ok === true) {
+          const shown = showVisual({ id: st.item_id, prompt: st.prompt, html: st.html });
+          try { window.refreshVisualGallery?.(st.item_id || true); } catch { /* ignore */ }
+          const doneMsg = shown
+            ? (st.mode === "edit" ? "Updated the visual." : (st.mode === "load" ? "Showing the visual." : "Visual ready in the AR box."))
+            : "The visual was generated, but it could not be displayed.";
+          showReply(badge, doneMsg, 8000);
+          setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+          return;
+        }
+        if (st.status === "error" || st.ok === false) {
+          showReply(badge, st.error || "Visual generation failed.", 9000);
+          setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+          return;
+        }
+      }
+      showReply(badge, "Visual generation timed out.", 8000);
+      setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+      return;
+    }
+    const item = data.visual && data.visual.html
+      ? data.visual
+      : (data.item_id ? { id: data.item_id, prompt: data.query || "", html: data.html || "" } : null);
+    if (item && item.html && showVisual(item)) {
+      showReply(badge, reply || "Showing the visual.", 6000);
+    } else {
+      showReply(badge, reply || "I couldn't open the visual.", 7000);
+    }
+  }
+
   async function handleCommandResult(data) {
     if (!data) { showReply("PIXI", "No response from the command brain."); return; }
     const badge = badgeFor(data);
@@ -1285,12 +1445,29 @@
     const query = String(data.query || "").trim();
     const reply = String(data.reply || "").trim();
 
+    if (action === "visual") {
+      await handleVisualJob(data, badge);
+      return;
+    }
+    if (action === "mode") {
+      const target = String(data.mode || "map").toLowerCase();
+      const ok = await applyBoxMode(target, data.visual);
+      if (!ok) {
+        if (target === "app") showReply(badge, "No application is clipped in the AR box yet.", 7000);
+        else showReply(badge, reply || "There is no visual to show yet. Ask me to create one.", 7000);
+      } else {
+        showReply(badge, reply || (target === "map" ? "Back on the map." : target === "app" ? "Showing the app." : "Showing the visual."), 6000);
+      }
+      return;
+    }
     if (action === "cancel") {
+      await ensureMapBox();
       endRoute(true);
       showReply(badge, reply || "Navigation stopped.", 4500);
       return;
     }
     if (action === "recenter") {
+      await ensureMapBox();
       AR.focusedResult = -1;
       AR.autoFitResults = false;
       AR.mapUserMoved = false;
@@ -1302,6 +1479,7 @@
     }
     if (action === "search") {
       if (!query) { showReply(badge, reply || "What place or category should I look for?", 6000); return; }
+      await ensureMapBox();
       setActiveChip(query);
       const inp = $("#ar-search-input");
       if (inp) inp.value = query;
@@ -1319,6 +1497,7 @@
       let place = resolveCommandPlace(data);
       if (!place) {
         if (!query) { showReply(badge, reply || "Which place should I look for?", 6000); return; }
+        await ensureMapBox();
         setActiveChip(query);
         const inp = $("#ar-search-input");
         if (inp) inp.value = query;
@@ -1342,6 +1521,9 @@
     }
     /* PC control / general conversation — agent.respond already ran through
        the same Freefall / OpenCode / PIXI pipeline as the main app. */
+    if (data.mode && data.mode !== "current") {
+      await applyBoxMode(data.mode, null);
+    }
     let text = reply || "Done.";
     if (data.task_id && data.task_status) {
       text += `\n(${data.task_status}${data.assigned_to ? " · " + data.assigned_to : ""})`;
@@ -1965,11 +2147,13 @@
   function triggerTool(name) {
     if (name === "location") {
       if (AR.dockOpen) closeAppDock();
+      hideVisual();
       showTool("location");
       return;
     }
     if (name === "navigation") {
       if (AR.dockOpen) closeAppDock();
+      hideVisual();
       showTool("navigation");
       return;
     }
@@ -2066,6 +2250,7 @@
   async function openAppDock() {
     const dock = $("#ar-app-dock");
     if (!dock) return;
+    hideVisual();
     AR.dockOpen = true;
     AR.section = "apps";
     dock.classList.remove("hidden");
@@ -2106,6 +2291,8 @@
     AR.bootstrapped = true;
     /* Reset transient state on each entry. */
     hideReply();
+    clearVisual();
+    AR.boxMode = "map";
     setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
     setLocUI();
     setHardwareStatus("Visual hardware: checking…");
@@ -2144,6 +2331,7 @@
     $("#ar-mobile-modal")?.classList.add("hidden");
     stopMobilePolling();
     closeAppDock();
+    clearVisual();
     if (AR.mic) { const m = AR.mic; AR.mic = null; m.rec = false; stopMicNodes(m); }
     stopBrowserSpeech();
     const micBtn = $("#ar-mic");
@@ -2186,6 +2374,7 @@
     }
 
     on("#ar-hardware", "change", (e) => { selectHardware(e.target.value, true); });
+    on("#ar-visual-map-btn", "click", () => { triggerTool("map"); });
 
     on("#ar-camera-trigger", "click", (e) => {
       e.stopPropagation();
@@ -2345,6 +2534,7 @@
       if (cameraDock && cameraDock.classList.contains("open")) { closeCameraPicker(); return; }
       if (AR.mobile.modalOpen) { closeMobileModal(); return; }
       if (AR.dockOpen) { closeAppDock(); return; }
+      if ($("#ar-map-card")?.classList.contains("has-visual")) { triggerTool("map"); return; }
       if (AR.resultsQuery) { AR.resultsQuery = ""; AR.results = []; AR.focusedResult = -1; AR.autoFitResults = false; renderResults([], false); drawSearchMarkers(); const i = $("#ar-search-input"); if (i) i.value = ""; return; }
     });
 
@@ -2383,6 +2573,9 @@
     openMobile: openMobileModal,
     closeMobile: closeMobileModal,
     showMap,
+    showVisual,
+    hideVisual,
+    boxMode,
     runCommand,
     setHeading,
     _state: AR,

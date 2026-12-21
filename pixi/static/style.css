@@ -1879,6 +1879,27 @@ body.classic .workspace-scene { display: flex; }
   .app-ribbon-item img { width: 28px; height: 28px; }
 }
 
+/* Character Workspace: clip an opened application to the rendered office floor.
+   z-index sits above rooms, characters, bubbles and fx; overflow/radius clip it
+   to the same rounded office area the characters are drawn in. */
+body.classic #ws-floor > .world-app-host {
+  position: absolute;
+  inset: 0;
+  z-index: 140;
+  border-radius: inherit;
+  overflow: hidden;
+  background: linear-gradient(180deg, rgba(8, 24, 34, 0.97), rgba(4, 12, 18, 0.98));
+}
+body.classic #ws-floor > .world-app-host .world-app-viewport {
+  border-radius: 0 0 14px 14px;
+}
+body.classic #ws-floor.has-app {
+  filter: none;
+}
+body.classic #ws-floor.has-app::before {
+  display: none;
+}
+
 /* Embedded application inside the world panel */
 .world-app-host {
   position: absolute;
