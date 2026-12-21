@@ -366,6 +366,18 @@
         <div class="world-card skeleton"></div>
         <div class="world-card skeleton"></div>
       </div>
+      <div class="proactive-box" id="proactive-box">
+        <div class="proactive-head">
+          <span class="proactive-title">Proactive alerts</span>
+          <span class="proactive-actions">
+            <span class="proactive-count" id="proactive-count">0</span>
+            <button class="icon-btn tiny-btn" id="proactive-check" type="button" title="Run proactive check now" aria-label="Run proactive check now">
+              <svg viewBox="0 0 24 24"><path d="M12 5V2L7 6l5 4V7a5 5 0 1 1-5 5H5a7 7 0 1 0 7-7Z"/></svg>
+            </button>
+          </span>
+        </div>
+        <div id="proactive-list" class="proactive-list"></div>
+      </div>
       <div class="world-foot">
         <span class="muted small" id="world-stats">Local memory</span>
         <span class="dot-live"><i></i>local only</span>
@@ -674,6 +686,38 @@
         <label class="check"><input id="set-app-lock" type="checkbox" /> Require PIN, face, or voice to open PIXI</label>
         <label class="field"><span>Set or replace fallback PIN</span><input id="set-pin" type="password" inputmode="numeric" placeholder="4"12 digits or letters" autocomplete="new-password" /></label>
         <p class="muted small">Off by default: PIXI opens straight to the bridge and typed commands always work. Voice identification still filters spoken commands. The PIN is stored as a hash locally.</p>
+      </section>
+
+      <section>
+        <h3>Proactive monitoring</h3>
+        <label class="check"><input id="set-monitor-enabled" type="checkbox" checked /> Enable background monitoring</label>
+        <div class="row">
+          <label class="field grow"><span>Check every (seconds)</span><input id="set-monitor-interval" type="number" min="5" max="86400" value="300" /></label>
+          <label class="field grow"><span>Calendar look-ahead (minutes)</span><input id="set-monitor-lookahead" type="number" min="1" max="1440" value="60" /></label>
+        </div>
+        <div class="row">
+          <label class="field grow"><span>Quiet hours start (HH:MM)</span><input id="set-monitor-quiet-start" placeholder="22:00" /></label>
+          <label class="field grow"><span>Quiet hours end (HH:MM)</span><input id="set-monitor-quiet-end" placeholder="07:00" /></label>
+        </div>
+        <label class="field"><span>Autonomy level</span>
+          <select id="set-monitor-autonomy">
+            <option value="1">Level 1 - Inform only</option>
+            <option value="2">Level 2 - Recommend (wait for approval)</option>
+            <option value="3">Level 3 - Approved automation (allow-listed scopes)</option>
+          </select>
+        </label>
+        <label class="field"><span>Project folders to watch (one path per line)</span><textarea id="set-monitor-projects" rows="2" placeholder="D:\Projects\MyApp"></textarea></label>
+        <label class="check"><input id="set-monitor-git-fetch" type="checkbox" checked /> Fetch remote Git state during project checks (bounded, non-interactive)</label>
+        <label class="field"><span>Remote fetch interval (seconds)</span><input id="set-monitor-git-fetch-interval" type="number" min="60" max="86400" value="900" /></label>
+        <label class="field"><span>GitHub repositories to watch (owner/repo, one per line; empty = auto-detect from project remotes)</span><textarea id="set-monitor-github-repos" rows="2" placeholder="owner/repo"></textarea></label>
+        <label class="field"><span>GitHub token (optional, stored locally; grants issue/PR/Actions checks)</span><input id="set-github-token" type="password" autocomplete="off" placeholder="ghp_..." /></label>
+        <p class="muted small" id="github-token-status">No GitHub token saved.</p>
+        <label class="field"><span>Approved automation scopes (comma separated)</span><input id="set-monitor-approved-actions" placeholder="calendar.open, project.open, github.issues" /></label>
+        <div class="row">
+          <button class="btn ghost" id="monitor-run-now" type="button">Check now</button>
+          <button class="btn ghost" id="monitor-open-world" type="button">View alerts</button>
+        </div>
+        <p class="muted small">Deterministic checks only (calendar, overdue intentions, failed background tasks, low battery/disk, local git projects with optional fetch, GitHub issues/PR reviews/failed workflows) - no continuous AI calls. Quiet hours pause normal notices. Level 3 automation only runs explicitly allow-listed scopes (calendar.open, project.open, github.issues, github.pulls, github.actions, github.repo) and still goes through PIXI's tool approval system.</p>
       </section>
 
       <section>

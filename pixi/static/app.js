@@ -2693,7 +2693,7 @@ async function enterApp(message = "", opts = {}) {
   } catch { /* state is best-effort */ }
   if (!S.token && !S.appLock) S.token = sessionStorage.getItem("pixi_token") || "local";
   applyPersona(S.personas.find(p => p.id === S.personaId));
-  await Promise.allSettled([loadHistory(), loadWorld(), loadSkills(), loadNotes(), loadTools(), loadTasks()]);
+  await Promise.allSettled([loadHistory(), loadWorld(), loadNotifications(), loadSkills(), loadNotes(), loadTools(), loadTasks()]);
   connectWs();
   connectWsWhatsApp();
   startClock();
@@ -3346,6 +3346,56 @@ async function loadWorld() {
   }
 }
 
+async function runMonitorNow() {
+  try {
+    const res = await api("/api/monitor/run", { method: "POST" });
+    if (res.enabled === false) toast("Background monitoring is disabled.", "bad");
+    else toast(`Proactive check complete: ${res.created || 0} new, ${res.suppressed || 0} held.`, "ok");
+    await Promise.allSettled([loadNotifications(), loadWorld()]);
+  } catch (err) { toast(err.message, "bad"); }
+}
+
+async function updateNotification(id, action) {
+  try {
+    await api(`/api/monitor/notifications/${encodeURIComponent(id)}/${action}`, { method: "POST" });
+    await loadNotifications();
+  } catch (err) { toast(err.message, "bad"); }
+}
+
+async function loadNotifications() {
+  if (!S.token) return;
+  const list = $("#proactive-list");
+  if (!list) return;
+  try {
+    const res = await api("/api/monitor/notifications?status=pending&limit=20");
+    const items = Array.isArray(res.notifications) ? res.notifications : [];
+    const count = $("#proactive-count");
+    if (count) count.textContent = String(res.pending ?? items.length);
+    list.innerHTML = "";
+    if (!items.length) {
+      list.innerHTML = `<div class="proactive-empty">Nothing needs your attention right now.</div>`;
+      return;
+    }
+    for (const n of items) {
+      const el = document.createElement("div");
+      const prio = String(n.priority || "normal").toLowerCase();
+      el.className = `proactive-item priority-${prio}`;
+      const when = n.created_at ? new Date(Number(n.created_at) * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "";
+      const reason = n.reason ? `<div class="proactive-item-reason">${escapeHtml(n.reason)}${when ? "  /  " + escapeHtml(when) : ""}</div>` : (when ? `<div class="proactive-item-reason">${escapeHtml(when)}</div>` : "");
+      el.innerHTML = `<div class="proactive-item-head"><span class="p-source">${escapeHtml(n.source || "monitor")}</span><span class="p-priority">${escapeHtml(prio)}</span></div>
+        <div class="proactive-item-msg">${escapeHtml(n.message || "")}</div>
+        ${reason}
+        <div class="proactive-item-actions">
+          <button class="btn ghost tiny" type="button" data-ack>Got it</button>
+          <button class="btn ghost tiny" type="button" data-dismiss>Dismiss</button>
+        </div>`;
+      el.querySelector("[data-ack]").onclick = () => updateNotification(n.id, "ack");
+      el.querySelector("[data-dismiss]").onclick = () => updateNotification(n.id, "dismiss");
+      list.appendChild(el);
+    }
+  } catch { /* notifications are best-effort */ }
+}
+
 async function loadSkills() {
   if (!S.token) return;
   try {
@@ -3693,6 +3743,19 @@ async function openSettings() {
     const fr = $("#set-face-required"); if (fr) fr.checked = !!s.face_required;
     const al = $("#set-app-lock"); if (al) al.checked = !!s.app_lock;
     const nt = $("#set-neural-tts"); if (nt) nt.checked = !!S.neuralTts;
+    const mEn = $("#set-monitor-enabled"); if (mEn) mEn.checked = s.monitor_enabled !== false;
+    const mInt = $("#set-monitor-interval"); if (mInt) mInt.value = Number(s.monitor_interval_sec ?? 300);
+    const mLook = $("#set-monitor-lookahead"); if (mLook) mLook.value = Number(s.monitor_calendar_lookahead_min ?? 60);
+    const mQs = $("#set-monitor-quiet-start"); if (mQs) mQs.value = s.monitor_quiet_start ?? "";
+    const mQe = $("#set-monitor-quiet-end"); if (mQe) mQe.value = s.monitor_quiet_end ?? "";
+    const mAut = $("#set-monitor-autonomy"); if (mAut) mAut.value = String(Number(s.monitor_autonomy_level ?? 1));
+    const mProj = $("#set-monitor-projects"); if (mProj) mProj.value = s.monitor_project_paths ?? "";
+    const mAct = $("#set-monitor-approved-actions"); if (mAct) mAct.value = s.monitor_approved_actions ?? "";
+    const mFetch = $("#set-monitor-git-fetch"); if (mFetch) mFetch.checked = s.monitor_git_fetch !== false;
+    const mFetchInt = $("#set-monitor-git-fetch-interval"); if (mFetchInt) mFetchInt.value = Number(s.monitor_git_fetch_interval_sec ?? 900);
+    const mGhRepos = $("#set-monitor-github-repos"); if (mGhRepos) mGhRepos.value = s.monitor_github_repos ?? "";
+    const mGhTok = $("#set-github-token"); if (mGhTok) mGhTok.value = "";
+    const mGhStatus = $("#github-token-status"); if (mGhStatus) mGhStatus.textContent = s.github_token_set ? "A GitHub token is saved locally." : "No GitHub token saved.";
     if (S.mood) setMood(S.mood, { pose: false });
     const fs = $("#face-state");
     if (fs) fs.textContent = st.face_models_ready
@@ -3717,6 +3780,18 @@ async function saveSettings() {
     google_client_id: $("#set-google-client-id")?.value.trim() || "",
     google_client_secret: $("#set-google-client-secret")?.value.trim() || "",
     fish_api_key: $("#set-fish-key")?.value.trim() || "",
+    monitor_enabled: !!$("#set-monitor-enabled")?.checked,
+    monitor_interval_sec: Number($("#set-monitor-interval")?.value || 300),
+    monitor_calendar_lookahead_min: Number($("#set-monitor-lookahead")?.value || 60),
+    monitor_quiet_start: $("#set-monitor-quiet-start")?.value.trim() || "",
+    monitor_quiet_end: $("#set-monitor-quiet-end")?.value.trim() || "",
+    monitor_autonomy_level: Number($("#set-monitor-autonomy")?.value || 1),
+    monitor_project_paths: $("#set-monitor-projects")?.value || "",
+    monitor_approved_actions: $("#set-monitor-approved-actions")?.value.trim() || "",
+    monitor_git_fetch: !!$("#set-monitor-git-fetch")?.checked,
+    monitor_git_fetch_interval_sec: Number($("#set-monitor-git-fetch-interval")?.value || 900),
+    monitor_github_repos: $("#set-monitor-github-repos")?.value || "",
+    github_token: $("#set-github-token")?.value.trim() || "",
   };
   const pin = $("#set-pin").value.trim();
   if (pin) body.pin = pin;
@@ -3727,7 +3802,7 @@ async function saveSettings() {
     await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
     toast("Settings saved.", "ok");
     $("#settings-modal").classList.add("hidden");
-    await loadState();
+    await Promise.allSettled([loadState(), loadNotifications()]);
     if (pin) S.hasPin = true;
   } catch (err) { toast(err.message, "bad"); }
 }
@@ -4219,6 +4294,17 @@ function connectWs() {
         body.appendChild(actions);
       }
       try { speak(summary, { name, voice_id: data.persona_id || "pixi" }); } catch {}
+    } else if (data.type === "monitor.notification") {
+      const n = data.notification || {};
+      S._notifSeen = S._notifSeen || new Set();
+      if (n.id && !S._notifSeen.has(n.id)) {
+        S._notifSeen.add(n.id);
+        const urgent = n.priority === "high" || n.priority === "critical";
+        if (n.message) toast((urgent ? "Alert: " : "Notice: ") + n.message, urgent ? "bad" : "ok");
+      }
+      loadNotifications();
+    } else if (data.type === "monitor.notification.updated") {
+      loadNotifications();
     } else if (data.type === "tool") {
       if (data.status === "start") {
         setTicker(`${data.tool}  /  running...`);
@@ -6003,7 +6089,15 @@ function bind() {
   refreshVisualGallery().catch(() => {});
 
   /* world */
-  $("#world-refresh").onclick = loadWorld;
+  $("#world-refresh").onclick = () => Promise.allSettled([loadWorld(), loadNotifications()]);
+  const runNow = () => runMonitorNow();
+  if ($("#proactive-check")) $("#proactive-check").onclick = runNow;
+  if ($("#monitor-run-now")) $("#monitor-run-now").onclick = runNow;
+  if ($("#monitor-open-world")) $("#monitor-open-world").onclick = () => {
+    $("#settings-modal").classList.add("hidden");
+    document.querySelector(".world-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+    loadNotifications();
+  };
 
   /* memory */
   let timer;
