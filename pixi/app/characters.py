@@ -63,12 +63,30 @@ def _infer_gender(brief: dict[str, Any]) -> str:
     if any(w in text for w in ["female","woman","girl","she ","her","lady","pixi","nova","mira"]): return "female"
     return "female"
 
+def _pitch_or_none(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 def _fallback_spec(brief: dict[str, Any]) -> dict[str, Any]:
     name = (brief.get("name") or "Nova").strip()
     ptype = (brief.get("type") or "companion").strip()
     looks = (brief.get("looks") or "cute game character, expressive eyes").strip()
     persona = (brief.get("persona") or "friendly, helpful, lively").strip()
     voice = (brief.get("voice_id") or "pixi").strip()
+    from . import voice_dsp
+    voice_tone, voice_pitch = voice_dsp.materialize_shaping(
+        voice, brief.get("voice_tone"), brief.get("voice_pitch")
+    )
     color = brief.get("color") or "#7dd3fc"
     palette = _pick_palette(color, name)
     gender = _infer_gender(brief)
@@ -83,6 +101,8 @@ def _fallback_spec(brief: dict[str, Any]) -> dict[str, Any]:
         "persona": persona,
         "looks": looks,
         "voice_id": voice,
+        "voice_tone": voice_tone,
+        "voice_pitch": voice_pitch,
         "color": color,
         "palette": palette,
         "gender": gender,
@@ -239,6 +259,11 @@ async def create_from_photo(image_path: str | Path, brief: dict[str, Any], char_
         photo_url = f"/api/characters/{char_id}/images/photo.webp"
     except Exception:
         photo_url = ""
+    from . import voice_dsp
+    tone, pitch = voice_dsp.materialize_shaping(
+        spec.get("voice_id") or char_id, spec.get("voice_tone"), spec.get("voice_pitch")
+    )
+    spec["voice_tone"], spec["voice_pitch"] = tone, pitch
     manifest = generate_assets(char_id, spec)
     if photo_url:
         manifest["photo"] = photo_url
@@ -555,6 +580,8 @@ def generate_assets(char_id: str, spec: dict[str, Any]) -> dict[str, Any]:
         "persona": spec.get("persona"),
         "looks": spec.get("looks"),
         "voice_id": spec.get("voice_id","pixi"),
+        "voice_tone": spec.get("voice_tone", ""),
+        "voice_pitch": spec.get("voice_pitch"),
         "color": spec.get("color","#7dd3fc"),
         "palette": spec.get("palette"),
         "gender": spec.get("gender",""),
@@ -596,7 +623,9 @@ def mood_pose(text: str) -> str:
 
 def _upsert_persona(char_id: str, spec: dict[str, Any], manifest: dict[str, Any], skillset: str) -> None:
     with db.connect() as conn:
-        existing = conn.execute("select id from personas where id=?", (char_id,)).fetchone()
+        existing = conn.execute(
+            "select id, voice_id, voice_tone, voice_pitch from personas where id=?", (char_id,)
+        ).fetchone()
         ts = db.now()
         gender = str(spec.get("gender") or "").strip().lower()
         mon_enabled = 1 if spec.get("monitor_enabled") else 0
@@ -608,17 +637,41 @@ def _upsert_persona(char_id: str, spec: dict[str, Any], manifest: dict[str, Any]
         if mon_enabled:
             role = role or "System monitor"
             tagline = tagline or "Watches for critical issues and alerts the manager."
+        existing_tone = ""
+        existing_pitch = None
+        existing_voice_id = ""
+        if existing is not None:
+            try:
+                existing_voice_id = existing["voice_id"] or ""
+                existing_tone = existing["voice_tone"] or ""
+                existing_pitch = existing["voice_pitch"]
+            except (KeyError, IndexError):
+                pass
+        if "voice_tone" in spec:
+            voice_tone = str(spec.get("voice_tone") or "").strip()
+        else:
+            voice_tone = existing_tone
+        if "voice_pitch" in spec:
+            voice_pitch = _pitch_or_none(spec.get("voice_pitch"))
+        else:
+            voice_pitch = existing_pitch
+        from . import voice_dsp
+        voice_tone, voice_pitch = voice_dsp.materialize_shaping(
+            spec.get("voice_id") or existing_voice_id or char_id,
+            voice_tone, voice_pitch,
+        )
         if existing:
             conn.execute("""update personas set name=?, role=?, tagline=?, system_prompt=?, voice_id=?, gender=?, language=?,
-                avatar=?, avatar_img=?, color=?, skillset=?, monitor_enabled=?, monitor_interval_min=?, monitor_prompt=?, updated_at=? where id=?""",
+                avatar=?, avatar_img=?, color=?, skillset=?, voice_tone=?, voice_pitch=?, monitor_enabled=?, monitor_interval_min=?, monitor_prompt=?, updated_at=? where id=?""",
                 (name, role, tagline, spec.get("persona",""),
                  spec.get("voice_id","pixi"), gender, "auto", (name[:1] or "C").upper(),
-                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, mon_enabled, mon_interval, mon_prompt, ts, char_id))
+                 manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, voice_tone, voice_pitch,
+                 mon_enabled, mon_interval, mon_prompt, ts, char_id))
         else:
-            conn.execute("""insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,monitor_enabled,monitor_interval_min,monitor_prompt,monitor_last_run,is_active,created_at,updated_at)
-                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            conn.execute("""insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,voice_tone,voice_pitch,gender,language,avatar,avatar_img,color,skillset,monitor_enabled,monitor_interval_min,monitor_prompt,monitor_last_run,is_active,created_at,updated_at)
+                values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (char_id, name, role, tagline, spec.get("persona",""),
-                 "", spec.get("voice_id","pixi"), gender, "auto", (name[:1] or "C").upper(),
+                 "", spec.get("voice_id","pixi"), voice_tone, voice_pitch, gender, "auto", (name[:1] or "C").upper(),
                  manifest["avatar_img"], spec.get("color","#7dd3fc"), skillset, mon_enabled, mon_interval, mon_prompt, 0, 0, ts, ts))
 
 
@@ -632,10 +685,20 @@ async def create_from_brief(brief: dict[str, Any]) -> dict[str, Any]:
         if not spec:
             spec = await enrich_spec(brief)
         for key in ("name", "role", "tagline", "persona", "looks", "type", "color", "voice_id",
-                    "gender", "hair_style", "outfit", "accessory", "monitor_enabled", "monitor_interval_min", "monitor_prompt"):
+                    "gender", "hair_style", "outfit", "accessory", "voice_tone",
+                    "monitor_enabled", "monitor_interval_min", "monitor_prompt"):
             value = (brief.get(key) or "").strip() if isinstance(brief.get(key), str) else brief.get(key)
             if value:
                 spec[key] = value
+        if "voice_pitch" in brief and brief.get("voice_pitch") is not None and str(brief.get("voice_pitch")).strip() != "":
+            parsed_pitch = _pitch_or_none(brief.get("voice_pitch"))
+            if parsed_pitch is not None:
+                spec["voice_pitch"] = parsed_pitch
+        from . import voice_dsp
+        tone, pitch = voice_dsp.materialize_shaping(
+            spec.get("voice_id") or asset_id, spec.get("voice_tone"), spec.get("voice_pitch")
+        )
+        spec["voice_tone"], spec["voice_pitch"] = tone, pitch
         if not (spec.get("name") or "").strip():
             spec["name"] = "Pixel"
         chosen_gender = str(brief.get("gender") or "").strip().lower()
@@ -661,6 +724,11 @@ async def create_from_brief(brief: dict[str, Any]) -> dict[str, Any]:
         return manifest
 
     spec = await enrich_spec(brief)
+    from . import voice_dsp
+    tone, pitch = voice_dsp.materialize_shaping(
+        spec.get("voice_id") or "pixi", brief.get("voice_tone"), brief.get("voice_pitch")
+    )
+    spec["voice_tone"], spec["voice_pitch"] = tone, pitch
     char_id = slug(spec.get("name") or "character")
     # avoid collisions
     base = char_id

@@ -35,11 +35,12 @@ from pydantic import BaseModel
 
 from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator
 from . import audio as audio_mod
+from . import speech
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="PIXI", version="5.2.2")
+app = FastAPI(title="PIXI", version="5.2.3")
 
 
 # --------------------------------------------------------------------------- #
@@ -698,6 +699,8 @@ class OnboardingIn(BaseModel):
     persona_avatar: str = ""
     persona_avatar_img: str = ""
     persona_voice_id: str = "pixi"
+    persona_voice_tone: str = ""
+    persona_voice_pitch: float | None = None
     app_lock: bool = False
     pin: str = ""
 
@@ -717,30 +720,52 @@ def complete_onboarding(body: OnboardingIn, token: str = Header("", alias="X-Pix
         "instead of guessing. Keep private things on this PC, and ask before doing "
         "anything destructive."
     )
+    tone_value = _clean_voice_tone(body.persona_voice_tone)
+    pitch_value = _clean_voice_pitch(body.persona_voice_pitch)
     with db.connect() as conn:
         row = conn.execute(
-            "select id from personas where is_active=1 order by created_at limit 1"
-        ).fetchone() or conn.execute("select id from personas where id='pixi'").fetchone()
+            "select id, voice_tone, voice_pitch from personas where is_active=1 order by created_at limit 1"
+        ).fetchone() or conn.execute(
+            "select id, voice_tone, voice_pitch from personas where id='pixi'"
+        ).fetchone()
         now = db.now()
         if row:
             persona_id = row["id"]
+            if not tone_value:
+                try:
+                    tone_value = row["voice_tone"] or ""
+                except (KeyError, IndexError):
+                    tone_value = ""
+            if pitch_value is None:
+                try:
+                    pitch_value = row["voice_pitch"]
+                except (KeyError, IndexError):
+                    pitch_value = None
+            tone_value, pitch_value = _materialize_voice_shaping(
+                body.persona_voice_id or "pixi", tone_value, pitch_value
+            )
             conn.execute(
                 "update personas set name=?, role=?, tagline=?, system_prompt=?, language=?, "
-                "avatar=?, avatar_img=?, voice_id=?, color=?, updated_at=? where id=?",
+                "avatar=?, avatar_img=?, voice_id=?, voice_tone=?, voice_pitch=?, color=?, updated_at=? where id=?",
                 (name, body.persona_role.strip() or "Personal companion",
                  body.persona_tagline.strip() or "A companion that lives inside your PC.",
                  prompt, body.language or "auto", (body.persona_avatar or name[:1]).upper()[:2],
                  body.persona_avatar_img, body.persona_voice_id or "pixi",
+                 tone_value, pitch_value,
                  body.persona_color or "#22d3ee", now, persona_id),
             )
         else:
             persona_id = db.uid()
+            tone_value, pitch_value = _materialize_voice_shaping(
+                body.persona_voice_id or "pixi", tone_value, pitch_value
+            )
             conn.execute(
-                "insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,"
-                "avatar,avatar_img,color,is_active,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
+                "insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,voice_tone,voice_pitch,language,"
+                "avatar,avatar_img,color,is_active,created_at,updated_at) values(?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
                 (persona_id, name, body.persona_role.strip() or "Personal companion",
                  body.persona_tagline.strip() or "A companion that lives inside your PC.",
-                 prompt, "", body.persona_voice_id or "pixi", body.language or "auto",
+                 prompt, "", body.persona_voice_id or "pixi", tone_value, pitch_value,
+                 body.language or "auto",
                  (body.persona_avatar or name[:1]).upper()[:2], body.persona_avatar_img,
                  body.persona_color or "#22d3ee", now, now),
             )
@@ -1713,6 +1738,8 @@ class PersonaIn(BaseModel):
     system_prompt: str = ""
     voice: str = ""
     voice_id: str = ""
+    voice_tone: str = ""
+    voice_pitch: float | None = None
     gender: str = ""
     language: str = "auto"
     avatar: str = ""
@@ -1722,6 +1749,39 @@ class PersonaIn(BaseModel):
     monitor_enabled: bool = False
     monitor_interval_min: int = 30
     monitor_prompt: str = ""
+
+
+def _clean_voice_tone(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    from . import voice_dsp
+    return voice_dsp.normalize_tone(raw)
+
+
+def _clean_voice_pitch(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    raw = str(value).strip()
+    if raw == "":
+        return None
+    try:
+        number = float(raw)
+    except ValueError:
+        return None
+    from . import voice_dsp
+    return max(voice_dsp.PITCH_MIN_HZ, min(voice_dsp.PITCH_MAX_HZ, number))
+
+
+def _materialize_voice_shaping(voice_id: Any, tone: Any,
+                               pitch: Any) -> tuple[str, float]:
+    """Resolve blank tone/null pitch to the selected voice's defaults."""
+    from . import voice_dsp
+    return voice_dsp.materialize_shaping(
+        voice_id,
+        _clean_voice_tone(tone),
+        _clean_voice_pitch(pitch),
+    )
 
 
 def _with_manager_flag(row: dict[str, Any]) -> dict[str, Any]:
@@ -1753,6 +1813,9 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
     monitor_enabled = 1 if body.monitor_enabled else 0
     monitor_interval = max(1, min(24 * 60, int(body.monitor_interval_min or 30)))
     monitor_prompt = (body.monitor_prompt or "").strip()
+    voice_tone, voice_pitch = _materialize_voice_shaping(
+        body.voice_id, body.voice_tone, body.voice_pitch
+    )
     name = (body.name or "New character").strip()
     role = (body.role or "").strip()
     tagline = (body.tagline or "").strip()
@@ -1762,10 +1825,11 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
         tagline = tagline or "Watches for critical issues and alerts the manager."
     with db.connect() as conn:
         conn.execute(
-            """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,monitor_enabled,monitor_interval_min,monitor_prompt,monitor_last_run,is_active,created_at,updated_at)
-               values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,voice_tone,voice_pitch,gender,language,avatar,avatar_img,color,skillset,monitor_enabled,monitor_interval_min,monitor_prompt,monitor_last_run,is_active,created_at,updated_at)
+               values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (pid, name, role, tagline, body.system_prompt,
-             body.voice, body.voice_id, (body.gender or "").strip().lower(), body.language,
+             body.voice, body.voice_id, voice_tone, voice_pitch,
+             (body.gender or "").strip().lower(), body.language,
              (body.avatar or (name or "A")[:1]).upper(),
              body.avatar_img, body.color, body.skillset, monitor_enabled, monitor_interval, monitor_prompt, 0, 0, ts, ts),
         )
@@ -1779,6 +1843,9 @@ def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", ali
     monitor_enabled = 1 if body.monitor_enabled else 0
     monitor_interval = max(1, min(24 * 60, int(body.monitor_interval_min or 30)))
     monitor_prompt = (body.monitor_prompt or "").strip()
+    voice_tone, voice_pitch = _materialize_voice_shaping(
+        body.voice_id, body.voice_tone, body.voice_pitch
+    )
     name = (body.name or "").strip()
     role = (body.role or "").strip()
     tagline = (body.tagline or "").strip()
@@ -1788,9 +1855,10 @@ def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", ali
         tagline = tagline or "Watches for critical issues and alerts the manager."
     with db.connect() as conn:
         conn.execute(
-            """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?, voice_id=?, gender=?,
+            """update personas set name=?, role=?, tagline=?, system_prompt=?, voice=?, voice_id=?, voice_tone=?, voice_pitch=?, gender=?,
                language=?, avatar=?, avatar_img=?, color=?, skillset=?, monitor_enabled=?, monitor_interval_min=?, monitor_prompt=?, updated_at=? where id=?""",
             (name, role, tagline, body.system_prompt, body.voice, body.voice_id,
+             voice_tone, voice_pitch,
              (body.gender or "").strip().lower(),
              body.language, (body.avatar or (name or "A")[:1]).upper(), body.avatar_img, body.color, body.skillset,
              monitor_enabled, monitor_interval, monitor_prompt, db.now(), persona_id),
@@ -1927,7 +1995,25 @@ async def chat(body: ChatIn, token: str = Header("", alias="X-Pixi-Token")) -> d
         traceback.print_exc()
         return {"ok": False, "error": str(e), "mood": current}
     mood.set_last(current)
-    return {"ok": True, "mood": current, **result}
+    payload: dict[str, Any] = {"ok": True, "mood": current, **result}
+    try:
+        reply_text = str(result.get("reply") or "")
+        if reply_text.strip():
+            planned = speech.plan_speech(
+                reply_text,
+                voice_id=(result.get("persona") or {}).get("voice_id"),
+                persona=result.get("persona"),
+                lang=body.lang or "auto",
+                mood=current,
+                style="",
+            )
+            payload["speech"] = {
+                "meta": planned["meta"],
+                "chunks": planned["chunk_meta"],
+            }
+    except Exception:
+        log.debug("speech plan metadata failed", exc_info=True)
+    return payload
 
 
 class MoodIn(BaseModel):
@@ -2227,153 +2313,45 @@ async def _transcribe_voice(raw: bytes, lang: str = "auto") -> tuple[str, str]:
 # --------------------------------------------------------------------------- #
 # neural character voices (Edge TTS; falls back to browser TTS in the UI)
 # --------------------------------------------------------------------------- #
-TTS_PROFILES: dict[str, dict[str, Any]] = {
-    "pixi": {"rate": "+2%", "pitch": "+3Hz", "voices": {
-        "en": "en-GB-SoniaNeural", "hi": "hi-IN-SwaraNeural",
-        "ur": "ur-PK-UzmaNeural", "roman": "en-IN-NeerjaNeural"}},
-    # Atlas: crisp, brisk British voice (not slow/lazy).
-    "atlas": {"rate": "+10%", "pitch": "-2Hz", "voices": {
-        "en": "en-GB-ThomasNeural", "hi": "hi-IN-MadhurNeural",
-        "ur": "ur-PK-AsadNeural", "roman": "en-IN-PrabhatNeural"}},
-    "nova": {"rate": "+11%", "pitch": "+9Hz", "voices": {
-        "en": "en-US-AvaNeural", "hi": "hi-IN-SwaraNeural",
-        "ur": "ur-PK-UzmaNeural", "roman": "en-IN-NeerjaNeural"}},
-    "kai": {"rate": "+0%", "pitch": "-2Hz", "voices": {
-        "en": "en-US-ChristopherNeural", "hi": "hi-IN-MadhurNeural",
-        "ur": "ur-PK-AsadNeural", "roman": "en-IN-PrabhatNeural"}},
-    "mira": {"rate": "-7%", "pitch": "+2Hz", "voices": {
-        "en": "en-US-MichelleNeural", "hi": "hi-IN-SwaraNeural",
-        "ur": "ur-PK-UzmaNeural", "roman": "en-IN-NeerjaNeural"}},
-}
-TTS_PROFILES["ember"] = TTS_PROFILES["nova"]
-TTS_PROFILES["sage"] = TTS_PROFILES["kai"]
+# TTS orchestration (providers, per-persona profiles, mood, caching, streaming)
+# lives in speech.py.  These names remain as compatibility delegations.
+TTS_PROFILES = speech.VOICE_PROFILES
 
-# --------------------------------------------------------------------------- #
-# voices installed on this laptop (Windows SAPI Desktop + OneCore)
-# --------------------------------------------------------------------------- #
-_LAPTOP_VOICES_CACHE: dict[str, Any] = {"ts": 0.0, "voices": []}
-_LAPTOP_VOICES_TTL = 300.0
+
+def _speech_text(text: str) -> str:
+    """Normalize names/terms for clearer TTS pronunciation without changing UI text."""
+    return speech.normalize_pronunciation(text)
 
 
 def _run_powershell_encoded(script: str, timeout: float = 25.0) -> str:
-    import base64
-
-    encoded = base64.b64encode(script.encode("utf-16le")).decode("ascii")
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    proc = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=timeout, creationflags=flags,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError((proc.stderr or proc.stdout or "PowerShell failed")[:200])
-    return (proc.stdout or "").strip()
+    return speech._run_powershell_encoded(script, timeout=timeout)
 
 
 def _list_laptop_voices() -> list[dict[str, Any]]:
-    """Enumerate speech voices actually installed on this Windows machine."""
-    script = r"""
-$ErrorActionPreference = 'SilentlyContinue'
-$out = New-Object System.Collections.ArrayList
-$seen = @{}
-try {
-  Add-Type -AssemblyName System.Speech
-  $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
-  foreach ($iv in $s.GetInstalledVoices()) {
-    if (-not $iv.Enabled) { continue }
-    $v = $iv.VoiceInfo
-    $seen[$v.Name.ToLower()] = $true
-    [void]$out.Add([PSCustomObject]@{ id = ('sapi:' + $v.Name); name = $v.Name; gender = $v.Gender.ToString(); culture = $v.Culture.Name; source = 'sapi' })
-  }
-  $s.Dispose()
-} catch {}
-foreach ($p in @('HKLM:\SOFTWARE\Microsoft\Speech_OneCore\Voices\Tokens')) {
-  if (Test-Path $p) {
-    foreach ($k in Get-ChildItem $p) {
-      $name = (Get-ItemProperty $k.PSPath).'(default)'
-      if (-not $name) { continue }
-      if ($seen.ContainsKey($name.ToLower())) { continue }
-      $seen[$name.ToLower()] = $true
-      $gender = ''; $culture = ''
-      $attr = Join-Path $k.PSPath 'Attributes'
-      if (Test-Path $attr) {
-        $props = Get-ItemProperty $attr
-        $gender = [string]$props.Gender
-        try { $lcid = [int]$props.Language; if ($lcid -gt 0) { $culture = [System.Globalization.CultureInfo]::GetCultureInfo($lcid).Name } } catch {}
-      }
-      [void]$out.Add([PSCustomObject]@{ id = ('onecore:' + $name); name = $name; gender = $gender; culture = $culture; source = 'onecore' })
-    }
-  }
-}
-if ($out.Count -eq 0) { '[]' } else { ConvertTo-Json -InputObject @($out) -Compress }
-"""
-    text = _run_powershell_encoded(script, timeout=15.0)
-    data = json.loads(text) if text else []
-    if isinstance(data, dict):
-        data = [data]
-    voices: list[dict[str, Any]] = []
-    for v in data or []:
-        name = str(v.get("name") or "").strip()
-        if not name:
-            continue
-        source = str(v.get("source") or "sapi")
-        gender = str(v.get("gender") or "").strip().lower()
-        culture = str(v.get("culture") or "").strip()
-        bits = [x for x in (gender.capitalize() if gender else "", culture) if x]
-        label = f"{name} - {' / '.join(bits)}" if bits else name
-        voices.append({
-            "id": str(v.get("id") or f"{source}:{name}"),
-            "name": name,
-            "label": label,
-            "gender": gender,
-            "culture": culture,
-            "source": source,
-        })
-    return voices
+    return speech.list_laptop_voices()
 
 
 def _laptop_voices(force: bool = False) -> list[dict[str, Any]]:
-    now = time.time()
-    cached = _LAPTOP_VOICES_CACHE.get("voices") or []
-    if not force and cached and now - float(_LAPTOP_VOICES_CACHE.get("ts") or 0) < _LAPTOP_VOICES_TTL:
-        return [dict(v) for v in cached]
+    return speech.laptop_voices(force=force)
+
+
+def _render_sapi_wav(text: str, voice_name: str, out: Path, rate: str = "+0%",
+                     pitch: str = "+0Hz", tone: str = "natural") -> None:
+    return speech.render_sapi_wav(text, voice_name, out, rate=rate, pitch=pitch, tone=tone)
+
+
+def _speech_persona(persona_id: str | None) -> dict[str, Any] | None:
+    pid = (persona_id or "").strip()
+    if not pid:
+        return None
     try:
-        voices = _list_laptop_voices()
-        _LAPTOP_VOICES_CACHE["ts"] = now
-        _LAPTOP_VOICES_CACHE["voices"] = voices
-        return [dict(v) for v in voices]
+        with db.connect() as conn:
+            row = conn.execute("select * from personas where id = ? limit 1", (pid,)).fetchone()
+        if row:
+            return dict(row)
     except Exception:
-        log.exception("laptop voice enumeration failed")
-        return [dict(v) for v in cached]
-
-
-def _render_sapi_wav(text: str, voice_name: str, out: Path) -> None:
-    """Render speech with an installed Windows SAPI voice into a WAV file."""
-    import base64
-
-    b64_text = base64.b64encode(text.encode("utf-8")).decode("ascii")
-    q_voice = voice_name.replace("'", "''")
-    q_out = str(out).replace("'", "''")
-    script = (
-        "Add-Type -AssemblyName System.Speech;"
-        "$ErrorActionPreference = 'Stop';"
-        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer;"
-        f"$s.SelectVoice('{q_voice}');"
-        f"$s.SetOutputToWaveFile('{q_out}');"
-        f"$t = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64_text}'));"
-        "$s.Speak($t);"
-        "$s.Dispose();"
-    )
-    try:
-        _run_powershell_encoded(script, timeout=35.0)
-    except Exception:
-        try:
-            out.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    if not out.exists() or out.stat().st_size < 128:
-        raise RuntimeError("SAPI voice produced no audio")
+        log.debug("speech persona lookup failed", exc_info=True)
+    return None
 
 
 @app.get("/api/voices")
@@ -2383,20 +2361,52 @@ def list_voices(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]
     return {"ok": True, "voices": voices, "count": len(voices)}
 
 
-def _speech_text(text: str) -> str:
-    """Normalize names/terms for clearer TTS pronunciation without changing UI text."""
-    if not text:
-        return text
-    # PIXI = "Pik-si" (not P-I-X-I). Mira = "Mee-ra".
-    text = re.sub(r"\bP\.?I\.?X\.?I\.?\b", "Piksee", text, flags=re.IGNORECASE)
-    text = re.sub(r"\bMira\b", "Meera", text)
-    return text
+@app.get("/api/speech/profiles")
+def speech_profiles() -> dict[str, Any]:
+    """Available persona voice profiles and TTS provider status (no secrets)."""
+    from . import voice_dsp
+    profiles = {
+        key: speech.public_profile(speech.voice_profile(key))
+        for key in speech.VOICE_PROFILES
+    }
+    return {
+        "ok": True,
+        "default_language": getattr(config, "TTS_DEFAULT_LANGUAGE", "en"),
+        "providers": speech.provider_status(),
+        "profiles": profiles,
+        "tones": voice_dsp.TONE_OPTIONS,
+        "presets": voice_dsp.VOICE_PRESETS,
+        "pitch_range": {
+            "min": voice_dsp.PITCH_MIN_HZ,
+            "max": voice_dsp.PITCH_MAX_HZ,
+            "default": 0,
+            "unit": "Hz",
+        },
+    }
 
 
 class TTSIn(BaseModel):
     text: str
     voice_id: str = "pixi"
     lang: str = "auto"
+    persona_id: str | None = None
+    mood: str | dict[str, Any] | None = None
+    style: str = ""
+    tone: str = ""
+    pitch: str = ""
+
+
+class SpeechIn(BaseModel):
+    text: str
+    voice_id: str | None = None
+    lang: str = "auto"
+    persona_id: str | None = None
+    mood: str | dict[str, Any] | None = None
+    style: str = ""
+    tone: str = ""
+    pitch: str = ""
+    max_chars: int | None = None
+    beat_chars: int | None = None
 
 
 @app.post("/api/tts")
@@ -2404,91 +2414,110 @@ async def tts(body: TTSIn) -> FileResponse:
     """Render one short reply with a character voice, cached on disk.
 
     Fast path: Edge neural TTS. Optional Fish Audio only when a key is set.
+    Installed Windows SAPI voices are rendered locally.
     """
-    text = _speech_text((body.text or "").strip())
-    if not text:
+    if not (body.text or "").strip():
         raise HTTPException(400, "Empty text.")
-    text = text[:900]
-    lang = body.lang if body.lang in ("en", "hi", "ur", "roman") else "en"
-    raw_voice_id = (body.voice_id or "pixi").strip()
-    key = raw_voice_id.lower()
-    # Installed laptop voice (Windows SAPI Desktop): render locally with System.Speech.
-    if key.startswith("sapi:"):
-        voice_name = raw_voice_id[5:].strip()
-        if not voice_name:
-            raise HTTPException(400, "Missing voice name.")
-        digest = hashlib.sha1(f"sapi|{voice_name.lower()}|{text}".encode("utf-8")).hexdigest()
-        out = config.TTS_CACHE / f"sapi-{digest}.wav"
-        if not out.exists():
-            try:
-                await asyncio.to_thread(_render_sapi_wav, text, voice_name, out)
-            except Exception as exc:
-                raise HTTPException(502, f"Laptop voice failed: {exc}") from exc
-        return FileResponse(out, media_type="audio/wav", filename="reply.wav")
-    prof = TTS_PROFILES.get(key) or TTS_PROFILES["pixi"]
-    voice = prof["voices"].get(lang) or prof["voices"]["en"]
+    persona = _speech_persona(body.persona_id)
+    voice_id = (body.voice_id or "").strip() or (persona or {}).get("voice_id") or "pixi"
+    try:
+        result = await speech.synthesize(
+            body.text,
+            voice_id=voice_id,
+            persona=persona,
+            lang=body.lang or "auto",
+            mood=body.mood,
+            style=body.style or "",
+            tone=body.tone or "",
+            pitch=body.pitch or "",
+            max_chars=900,
+        )
+    except speech.SpeechError as exc:
+        raise HTTPException(exc.status, str(exc)) from exc
+    filename = "reply.wav" if str(result.get("mime", "")).endswith("wav") else "reply.mp3"
+    return FileResponse(
+        result["path"],
+        media_type=result.get("mime") or "audio/mpeg",
+        filename=filename,
+        headers={
+            "X-Pixi-TTS-Provider": str(result.get("provider") or ""),
+            "X-Pixi-TTS-Cached": "1" if result.get("cached") else "0",
+        },
+    )
 
 
+@app.post("/api/speech/plan")
+async def speech_plan(body: SpeechIn) -> dict[str, Any]:
+    """Return cleaned text, ordered sentence chunks and playback metadata."""
+    if not (body.text or "").strip():
+        raise HTTPException(400, "Empty text.")
+    persona = _speech_persona(body.persona_id)
+    voice_id = (body.voice_id or "").strip() or (persona or {}).get("voice_id") or None
+    return speech.plan_speech(
+        body.text,
+        voice_id=voice_id,
+        persona=persona,
+        lang=body.lang or "auto",
+        mood=body.mood,
+        style=body.style or "",
+        tone=body.tone or "",
+        pitch=body.pitch or "",
+        max_chars=body.max_chars,
+        beat_chars=body.beat_chars,
+    )
 
-    # Optional Fish Audio voice clone. Requires user's own API key.
-    fish_ref = prof.get("fish_reference_id") if prof.get("provider") == "fish" else None
-    fish_key = (os.environ.get("FISH_API_KEY") or db.get_setting("fish_api_key", "")).strip()
-    use_fish = bool(fish_ref and fish_key and lang == "en")
 
-    cache_id = f"fish|{fish_ref}|{prof.get('fish_model','s1')}|{text}" if use_fish else f"{voice}|{prof['rate']}|{prof['pitch']}|{text}"
-    digest = hashlib.sha1(cache_id.encode("utf-8")).hexdigest()
-    out = config.TTS_CACHE / f"{digest}.mp3"
-    if not out.exists():
-        if use_fish:
-            try:
-                async with httpx.AsyncClient(timeout=20.0) as client:
-                    resp = await client.post(
-                        "https://api.fish.audio/v1/tts",
-                        headers={
-                            "Authorization": f"Bearer {fish_key}",
-                            "Content-Type": "application/json",
-                            "model": str(prof.get("fish_model", "s1")),
-                        },
-                        json={
-                            "text": text,
-                            "reference_id": fish_ref,
-                            "format": "mp3",
-                            "mp3_bitrate": 128,
-                            "normalize": True,
-                            "latency": "balanced",
-                        },
-                    )
-                    if resp.status_code >= 400:
-                        raise RuntimeError(f"Fish Audio {resp.status_code}: {resp.text[:200]}")
-                    out.write_bytes(resp.content)
-            except Exception:
-                # Fall back to Edge TTS so Atlas still speaks.
-                use_fish = False
-                voice = prof["voices"].get(lang) or prof["voices"]["en"]
-                digest = hashlib.sha1(f"{voice}|{prof['rate']}|{prof['pitch']}|{text}".encode("utf-8")).hexdigest()
-                out = config.TTS_CACHE / f"{digest}.mp3"
-        if not out.exists():
-            try:
-                import edge_tts
-            except Exception as exc:  # pragma: no cover
-                raise HTTPException(503, f"Neural voices unavailable: {exc}") from exc
-            last_exc: Exception | None = None
-            for _attempt in range(2):
-                try:
-                    comm = edge_tts.Communicate(text, voice, rate=prof["rate"], pitch=prof["pitch"])
-                    await asyncio.wait_for(comm.save(str(out)), timeout=10)
-                    last_exc = None
-                    break
-                except Exception as exc:
-                    last_exc = exc
-                    try:
-                        out.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    await asyncio.sleep(0.25)
-            if last_exc is not None:
-                raise HTTPException(502, f"Cloud voice failed: {last_exc}") from last_exc
-    return FileResponse(out, media_type="audio/mpeg", filename="reply.mp3")
+@app.post("/api/speech/stream")
+async def speech_stream(body: SpeechIn, request: Request) -> Response:
+    """Stream sentence-level audio chunks as NDJSON frames.
+
+    The first audio chunk is emitted as soon as it is rendered; subsequent
+    chunks are generated while earlier ones play.  When the client aborts
+    (barge-in / new request), generation stops at the next chunk boundary.
+    """
+    if not (body.text or "").strip():
+        raise HTTPException(400, "Empty text.")
+    persona = _speech_persona(body.persona_id)
+    voice_id = (body.voice_id or "").strip() or (persona or {}).get("voice_id") or None
+
+    async def _frames():
+        try:
+            async for frame in speech.stream_speech(
+                body.text,
+                voice_id=voice_id,
+                persona=persona,
+                lang=body.lang or "auto",
+                mood=body.mood,
+                style=body.style or "",
+                tone=body.tone or "",
+                pitch=body.pitch or "",
+                max_chars=body.max_chars,
+                beat_chars=body.beat_chars,
+                is_disconnected=request.is_disconnected,
+            ):
+                yield json.dumps(frame, ensure_ascii=False) + "\n"
+        except speech.SpeechError as exc:
+            yield json.dumps({
+                "type": "error", "ok": False, "error": str(exc), "code": exc.code,
+                "status": exc.status, "fallback": "browser",
+            }, ensure_ascii=False) + "\n"
+        except Exception as exc:  # never drop the connection without a frame
+            log.warning("speech stream failed: %s", exc)
+            yield json.dumps({
+                "type": "error", "ok": False, "error": str(exc), "code": "tts_error",
+                "status": 502, "fallback": "browser",
+            }, ensure_ascii=False) + "\n"
+
+    from fastapi.responses import StreamingResponse
+
+    return StreamingResponse(
+        _frames(),
+        media_type="application/x-ndjson",
+        headers={
+            "Cache-Control": "no-cache, no-transform",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # --------------------------------------------------------------------------- #
@@ -3155,7 +3184,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "5.2.2",
+    return {"ok": True, "app": "PIXI", "version": "5.2.3",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 
@@ -3187,6 +3216,8 @@ class CharacterCreateIn(BaseModel):
     skillset: str = ""
     gender: str = ""
     voice_id: str = "pixi"
+    voice_tone: str = ""
+    voice_pitch: float | None = None
     color: str = "#7dd3fc"
     hair_style: str = ""
     outfit: str = ""
@@ -3198,6 +3229,9 @@ class CharacterCreateIn(BaseModel):
 async def create_character(body: CharacterCreateIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
     brief = body.model_dump()
+    brief["voice_tone"], brief["voice_pitch"] = _materialize_voice_shaping(
+        brief.get("voice_id") or "pixi", brief.get("voice_tone"), brief.get("voice_pitch")
+    )
     manifest = await characters.create_from_brief(brief)
     return {"ok": True, "character": manifest}
 
@@ -3214,6 +3248,8 @@ async def create_character_from_photo(
     skillset: str = Form(""),
     gender: str = Form(""),
     voice_id: str = Form(""),
+    voice_tone: str = Form(""),
+    voice_pitch: str = Form(""),
     color: str = Form(""),
     token: str = Header("", alias="X-Pixi-Token"),
 ) -> dict[str, Any]:
@@ -3257,16 +3293,29 @@ async def create_character_from_photo(
                 "name": existing["name"], "type": "companion", "role": existing["role"],
                 "tagline": existing["tagline"], "persona": existing["system_prompt"],
                 "skillset": existing["skillset"], "voice_id": existing["voice_id"],
+                "voice_tone": existing["voice_tone"] if "voice_tone" in existing.keys() else "",
+                "voice_pitch": existing["voice_pitch"] if "voice_pitch" in existing.keys() else None,
                 "color": existing["color"], "gender": existing["gender"] if "gender" in existing.keys() else "",
             }
         else:
             pid = ""
     for key, value in {
         "name": name, "role": role, "tagline": tagline, "persona": persona,
-        "looks": looks, "skillset": skillset, "gender": gender, "voice_id": voice_id, "color": color,
+        "looks": looks, "skillset": skillset, "gender": gender, "voice_id": voice_id,
+        "voice_tone": voice_tone, "voice_pitch": voice_pitch, "color": color,
     }.items():
         if (value or "").strip():
             brief[key] = value.strip()
+    if not (voice_pitch or "").strip() and "voice_tone" in brief:
+        # Form sends empty strings for unchanged fields; keep existing pitch.
+        pass
+    elif (voice_pitch or "").strip():
+        parsed_pitch = _clean_voice_pitch(voice_pitch)
+        if parsed_pitch is not None:
+            brief["voice_pitch"] = parsed_pitch
+    brief["voice_tone"], brief["voice_pitch"] = _materialize_voice_shaping(
+        brief.get("voice_id") or "pixi", brief.get("voice_tone"), brief.get("voice_pitch")
+    )
 
     try:
         manifest = await characters.create_from_photo(photo_path, brief, char_id=pid)
@@ -3282,12 +3331,24 @@ async def create_character_from_photo(
         avatar_img = manifest.get("avatar_img") or ""
         manifest["skillset"] = brief.get("skillset") or existing["skillset"] or ""
         new_gender = (brief.get("gender") or spec.get("gender") or "").strip().lower()
+        new_tone = brief.get("voice_tone", manifest.get("voice_tone"))
+        new_pitch = brief.get("voice_pitch", manifest.get("voice_pitch"))
+        new_tone, new_pitch = _materialize_voice_shaping(
+            brief.get("voice_id") or existing["voice_id"] or pid, new_tone, new_pitch
+        )
         with db.connect() as conn:
             conn.execute(
-                "update personas set avatar=?, avatar_img=?, color=?, gender=?, updated_at=? where id=?",
-                (avatar, avatar_img, new_color, new_gender or (existing["gender"] if "gender" in existing.keys() else ""), db.now(), pid),
+                "update personas set avatar=?, avatar_img=?, color=?, gender=?, voice_tone=?, voice_pitch=?, updated_at=? where id=?",
+                (avatar, avatar_img, new_color,
+                 new_gender or (existing["gender"] if "gender" in existing.keys() else ""),
+                 new_tone, new_pitch, db.now(), pid),
             )
         manifest["persona_id"] = pid
+        manifest["voice_tone"] = new_tone
+        manifest["voice_pitch"] = new_pitch
+        if isinstance(spec, dict):
+            spec["voice_tone"] = new_tone
+            spec["voice_pitch"] = new_pitch
     return {"ok": True, "character": manifest, "avatar_img": manifest.get("avatar_img", ""),
             "avatar_face": manifest.get("avatar_face", ""), "url": manifest.get("avatar_img", ""),
             "asset_id": manifest.get("id", ""), "spec": manifest.get("spec") or {}}

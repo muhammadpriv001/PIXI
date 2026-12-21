@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-5.2.2-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.2.3-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -50,23 +50,24 @@ PIXI Version 5.1.0 incorporates several design ideas from [Jarvis](https://githu
 ## Table of Contents
 
 1. [What is PIXI?](#what-is-pixi)
-2. [What's new in Version 5.2.2](#whats-new-in-version-522)
-3. [What's new in Version 5.2.1](#whats-new-in-version-521)
-4. [What's new in Version 5.2.0](#whats-new-in-version-520)
-5. [What's new in Version 5.0.0](#whats-new-in-version-500)
-6. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
-7. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
-8. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
-9. [Features](#features)
-10. [AR / VR HUD mode](#ar--vr-hud-mode)
-11. [Desktop automation with Freefall](#desktop-automation-with-freefall)
-12. [Install & run on Windows](#install--run-on-windows)
-13. [Configuration](#configuration)
-14. [First run](#first-run)
-15. [Useful commands](#useful-commands)
-16. [Troubleshooting](#troubleshooting)
-17. [Project layout](#project-layout)
-18. [Version](#version)
+2. [What's new in Version 5.2.3](#whats-new-in-version-523)
+3. [What's new in Version 5.2.2](#whats-new-in-version-522)
+4. [What's new in Version 5.2.1](#whats-new-in-version-521)
+5. [What's new in Version 5.2.0](#whats-new-in-version-520)
+6. [What's new in Version 5.0.0](#whats-new-in-version-500)
+7. [The PIXI brain – how it thinks](#the-pixi-brain--how-it-thinks)
+8. [Sessions – one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
+9. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
+10. [Features](#features)
+11. [AR / VR HUD mode](#ar--vr-hud-mode)
+12. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+13. [Install & run on Windows](#install--run-on-windows)
+14. [Configuration](#configuration)
+15. [First run](#first-run)
+16. [Useful commands](#useful-commands)
+17. [Troubleshooting](#troubleshooting)
+18. [Project layout](#project-layout)
+19. [Version](#version)
 
 ---
 
@@ -97,6 +98,122 @@ routing brain, a manager, and isolated worker brains.
   fallback when Freefall is unavailable.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
+
+---
+
+## What's new in Version 5.2.3
+
+Version 5.2.3 adds **character voice shaping** across every server-rendered TTS
+provider and closes the limitations reported after the first voice-update pass:
+pitch and tone now apply consistently to Edge, Fish and SAPI voices, built-in
+characters have distinct defaults, persona tone/pitch controls exist in character
+creation/editing and onboarding, custom characters store concrete defaults instead
+of blank/null shaping, and old cached audio migrates safely with a one-time
+regeneration path.
+
+### Voice DSP engine (`pixi/app/voice_dsp.py`)
+
+- **Universal local DSP:** WAV, MP3, OGG and FLAC audio is post-processed with
+  existing `numpy`/`scipy`/`soundfile` dependencies - no new packages, model
+  downloads, ffmpeg, network calls or paid APIs.
+- **Duration-preserving pitch shift** (phase-vocoder time stretch + resampling)
+  using a `-24..+24 Hz` control range mapped through `1 + pitch_hz/100` and
+  clamped to safe ratio bounds. Mood pitch shifts are applied on top of the
+  persona/base pitch.
+- **Tone presets:** `natural`, `warm`, `soft`, `bright` and `crisp` via modest
+  EQ/shelf curves; output is peak-safe and never clips.
+- **Combined character presets:** `balanced`, `warm`, `soft`, `deep`, `bright`,
+  `playful`, `energetic` and `crisp`, each setting tone and pitch together.
+- **Resilient processing:** if DSP post-processing fails (for example invalid or
+  unsupported audio), PIXI logs a warning and keeps the raw provider audio so
+  speech output still works.
+
+### Provider coverage and voice resolution
+
+- **Edge (primary):** native Edge pitch is forced to `+0Hz` while Edge rate is
+  retained; local DSP applies the character's pitch/tone consistently.
+- **Fish Audio (optional):** Fish output also goes through the local DSP path;
+  Fish-to-Edge fallback still works.
+- **Windows SAPI/OneCore (optional):** local renderer keeps its own pitch/tone
+  processing; audio is not double-processed.
+- **Resolution priority:** explicit API `tone`/`pitch` overrides persona
+  `voice_tone`/`voice_pitch`, which overrides built-in profile defaults, which
+  override mood/style tone fallback.
+- **Distinct built-in character shaping** (tone / pitch Hz): Pixi `warm/+4`,
+  Atlas `crisp/-3`, Nova `bright/+10`, Kai `natural/-4`, Mira `soft/-3`,
+  Vega `bright/+6`, Ember `bright/+9`, Sage `natural/-2`; unknown/custom voices
+  default to `natural/0Hz`.
+
+### Persona, character and onboarding controls
+
+- `personas` gains `voice_tone` and `voice_pitch` columns with automatic
+  migration/backfill, and built-in personas are seeded with their explicit
+  defaults. User-tuned values are never overwritten.
+- Persona create/update, onboarding, character creation from a brief or photo,
+  and character editing persist tone/pitch. Blank tone or null pitch is
+  **materialized** to the selected voice's defaults; explicit `0` pitch is kept.
+  Existing custom characters with blank/null shaping are backfilled on startup.
+- Persona and onboarding UIs now include a tone selector, pitch slider/value,
+  preset buttons, a preview button, and live previews using the unsaved controls.
+  Onboarding summarizes the selected voice tone and pitch.
+
+### Speech API additions
+
+- Persona/onboarding/character/TTS/speech request models accept
+  `voice_tone`/`voice_pitch` (personas, onboarding, characters) or
+  `tone`/`pitch` overrides (speech endpoints).
+- `GET /api/speech/profiles` exposes available `tones`, combined `presets`,
+  `pitch_range` (`-24..+24`) and the cache version; `POST /api/tts`,
+  `/api/speech/plan`, `/api/speech/stream` and related speech endpoints forward
+  tone/pitch overrides.
+- Existing providers, API contracts, databases and paid/free provider behavior
+  are preserved.
+
+### Versioned TTS cache migration
+
+- Cache keys include provider, voice, rate, pitch, tone and text, so different
+  character shaping never collides.
+- On first use, pre-tone cache files are moved once into a `legacy/` subfolder
+  guarded by a `.cache-version` marker.
+- Legacy audio is promoted lazily only when equivalent to the requested shaping
+  (`natural` tone, `0Hz` pitch, and unchanged SAPI rate). Non-equivalent stale
+  entries are removed and regenerated **once** with the new pitch/tone DSP;
+  subsequent requests hit the normal cache. This also applies to the Fish-to-Edge
+  fallback path.
+
+### Desktop and browser playback
+
+- PIXI's main application runs in **Electron**, which plays the server-rendered
+  audio and therefore gets full DSP pitch/tone shaping for every provider.
+- Browser `SpeechSynthesis` remains an explicit fallback that supports only an
+  approximate pitch multiplier, not DSP-quality tone curves. That limitation is
+  intentional and does not affect the Electron path.
+
+### Tests
+
+`pixi/tests/test_speech_upgrade.py` covers text preparation, streaming TTS,
+profiles, mood delivery, universal DSP (WAV/MP3, duration/pitch checks), tone
+presets and clipping safety, provider coverage, cache keys, persona overrides,
+API persistence, default materialization, DB backfill, legacy cache migration,
+equivalent promotion, stale-cache regeneration and SAPI promotion.
+
+Full suite from `pixi/`:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -q
+node --check static\app.js
+```
+
+Result at release: **125 tests passed** and JavaScript syntax check passed.
+
+### Limitations
+
+- Browser `SpeechSynthesis` pitch remains approximate; use the Electron app for
+  full tone/pitch shaping.
+- DSP pitch is a duration-preserving phase-vocoder shift, not a trained voice
+  conversion model; very large shifts are clamped to avoid artifacts.
+- Legacy cache entries are only promoted when their shaping is equivalent;
+  other old audio is intentionally regenerated once.
 
 ---
 
@@ -330,6 +447,7 @@ WhatsApp flows.
 
 ### 🌐 Multilingual transcription and metadata
 - Preserves the existing free **Google Web Speech** integration in `stt.py`
+- Preserves the existing free **Google Web Speech** integration in `speech.py / voice_dsp.py   - TTS orchestration/profiles/cache + universal local pitch/tone DSP
   (no paid provider or API key added; there is no Whisper/Groq STT integration
   in the current codebase to preserve).
 - Supports **English, Urdu, Hindi, Roman Urdu, Roman Hindi, and mixed
@@ -836,7 +954,7 @@ sequenceDiagram
 | **WhatsApp** | Listen to the `PIXI` group, send messages/contacts, schedule messages, and receive replies back in the group. |
 | **Spotify** | Playback, playlists, loop/shuffle and implicit music commands via the Spotify Web API. |
 | **Visuals** | Vega generates, edits and loads interactive HTML visuals in a dedicated visual session. Visuals appear both in the hub panel and inside the AR box, with bounded model timeouts and elapsed progress instead of silent hangs. |
-| **Voice & face** | Optional microphone, speaker voiceprint gate, voice mood detection, and face enrollment. |
+| **Voice & face** | Optional microphone, speaker voiceprint gate, voice mood detection, face enrollment, and character voice shaping (tone/pitch controls, presets, previews, universal local DSP across Edge/Fish/SAPI, and versioned TTS cache migration). |
 | **Local data** | SQLite database for personas, turns, memories, schedules, user profile, perceptions and relationships. |
 
 ---
@@ -1380,9 +1498,13 @@ PIXI/
 
 ## Version
 
-**PIXI Version: 5.2.2**
+**PIXI Version: 5.2.3**
 
 - Local-first desktop AI companion for Windows
+- Character voice shaping: universal local DSP pitch/tone (natural/warm/soft/bright/crisp
+  and combined presets) for Edge/Fish/SAPI, distinct built-in character defaults,
+  persona/onboarding/character tone and pitch controls with previews, materialized
+  defaults for custom characters, and versioned one-time TTS cache migration
 - Long-term memory upgrade: five categories, provenance/quality controls, hybrid FTS5 +
   local embeddings (optional Sentence Transformers with built-in offline hashing
   fallback), contradiction/value-change detection with preserved history, prospective

@@ -63,6 +63,66 @@ const VOICE_CATALOG = [
   { id: "sage",  label: "Sage - neutral, steady",              gender: "neutral",hint: ["alex","davis","mark","guy","male"], rate: 0.98, pitch: 0.96, volume: 1 },
 ];
 
+const VOICE_TONES = [
+  { id: "natural", label: "Natural", description: "Clear, uncoloured voice" },
+  { id: "warm", label: "Warm", description: "Fuller lows, softer highs" },
+  { id: "soft", label: "Soft", description: "Gentle, rounded and calm" },
+  { id: "bright", label: "Bright", description: "Lively presence and clarity" },
+  { id: "crisp", label: "Crisp", description: "Sharp, precise and direct" },
+];
+
+const VOICE_PRESETS = [
+  { id: "balanced", label: "Balanced", tone: "natural", pitch: 0, description: "Clear and even" },
+  { id: "warm", label: "Warm", tone: "warm", pitch: -3, description: "Cozy and close" },
+  { id: "soft", label: "Soft", tone: "soft", pitch: -6, description: "Gentle and calm" },
+  { id: "deep", label: "Deep", tone: "warm", pitch: -10, description: "Low and steady" },
+  { id: "bright", label: "Bright", tone: "bright", pitch: 8, description: "Lively and clear" },
+  { id: "playful", label: "Playful", tone: "bright", pitch: 10, description: "Light and fun" },
+  { id: "energetic", label: "Energetic", tone: "bright", pitch: 14, description: "Upbeat and bold" },
+  { id: "crisp", label: "Crisp", tone: "crisp", pitch: 3, description: "Sharp and precise" },
+];
+
+const VOICE_TONE_DEFAULTS = {
+  pixi:  { tone: "warm", pitch: 4 },
+  atlas: { tone: "crisp", pitch: -3 },
+  nova:  { tone: "bright", pitch: 10 },
+  kai:   { tone: "natural", pitch: -4 },
+  mira:  { tone: "soft", pitch: -3 },
+  vega:  { tone: "bright", pitch: 6 },
+  ember: { tone: "bright", pitch: 9 },
+  sage:  { tone: "natural", pitch: -2 },
+};
+const VOICE_PITCH_MIN = -24;
+const VOICE_PITCH_MAX = 24;
+
+function clampVoicePitch(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(VOICE_PITCH_MIN, Math.min(VOICE_PITCH_MAX, Math.round(n)));
+}
+function clampBrowserPitch(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(0.55, Math.min(1.8, Math.round(n * 1000) / 1000));
+}
+function normalizeVoiceTone(tone) {
+  const raw = String(tone || "").trim().toLowerCase();
+  if (!raw) return "";
+  return VOICE_TONES.some(t => t.id === raw) ? raw : "natural";
+}
+function voiceDefaultsFor(voiceId) {
+  const id = String(voiceId || "").trim().toLowerCase();
+  const d = VOICE_TONE_DEFAULTS[id];
+  return d ? { tone: d.tone, pitch: d.pitch } : { tone: "natural", pitch: 0 };
+}
+function personaPitchValue(persona) {
+  if (!persona) return null;
+  const raw = persona.voice_pitch;
+  if (raw === null || raw === undefined || String(raw).trim() === "") return null;
+  const n = Number(raw);
+  return Number.isFinite(n) ? clampVoicePitch(n) : null;
+}
+
 function laptopVoiceProfile(v) {
   const rawId = String(v.id || "");
   const source = v.source || (rawId.startsWith("sapi:") ? "sapi" : rawId.startsWith("browser:") ? "browser" : "onecore");
@@ -103,24 +163,39 @@ function voiceProfileFor(persona) {
   const rawId = String(persona?.voice_id || persona?.id || "pixi");
   const id = rawId.toLowerCase();
   const cat = VOICE_CATALOG.find(v => v.id === id);
-  if (cat) return cat;
-  let lap = (S.laptopVoices || []).find(v => String(v.id).toLowerCase() === id);
-  if (!lap && id.startsWith("browser:")) {
-    const name = rawId.slice(8);
-    const bv = (window.speechSynthesis ? window.speechSynthesis.getVoices() : []).find(v => v.name === name);
-    lap = { id: rawId, name, label: name, gender: "", culture: bv?.lang || "", source: "browser" };
+  let base = null;
+  if (cat) base = { ...cat };
+  if (!base) {
+    let lap = (S.laptopVoices || []).find(v => String(v.id).toLowerCase() === id);
+    if (!lap && id.startsWith("browser:")) {
+      const name = rawId.slice(8);
+      const bv = (window.speechSynthesis ? window.speechSynthesis.getVoices() : []).find(v => v.name === name);
+      lap = { id: rawId, name, label: name, gender: "", culture: bv?.lang || "", source: "browser" };
+    }
+    if (!lap && id.startsWith("sapi:")) {
+      const name = rawId.slice(5);
+      lap = {
+        id: rawId, name, label: name,
+        gender: /zira|hazel|susan/i.test(name) ? "female" : "",
+        culture: /hazel|george|susan/i.test(name) ? "en-GB" : "en-US",
+        source: "sapi",
+      };
+    }
+    base = lap ? laptopVoiceProfile(lap) : { ...VOICE_CATALOG[0] };
   }
-  if (!lap && id.startsWith("sapi:")) {
-    const name = rawId.slice(5);
-    lap = {
-      id: rawId, name, label: name,
-      gender: /zira|hazel|susan/i.test(name) ? "female" : "",
-      culture: /hazel|george|susan/i.test(name) ? "en-GB" : "en-US",
-      source: "sapi",
-    };
-  }
-  if (lap) return laptopVoiceProfile(lap);
-  return VOICE_CATALOG[0];
+  const defaults = voiceDefaultsFor(base.id || id);
+  const tone = normalizeVoiceTone(persona?.voice_tone) || normalizeVoiceTone(defaults.tone) || "natural";
+  const savedPitch = personaPitchValue(persona);
+  const pitchHz = savedPitch !== null ? savedPitch : clampVoicePitch(defaults.pitch);
+  const browserPitch = clampBrowserPitch(1 + pitchHz / 100);
+  base.tone = tone;
+  base.voice_tone = tone;
+  base.voice_pitch = pitchHz;
+  base.pitch_hz = pitchHz;
+  base.pitch = browserPitch;
+  base.browser_pitch = browserPitch;
+  if (!Number.isFinite(Number(base.rate))) base.rate = 1;
+  return base;
 }
 
 function pickBrowserVoice(profile) {
@@ -255,10 +330,81 @@ async function loadLaptopVoices() {
   refreshVoiceSelects();
 }
 
-function playVoiceDemo(voiceId) {
+function playVoiceDemo(voiceId, extra = null) {
   if (!voiceId) return;
   stopSpeech();
-  speak("Hi! This is how my voice sounds. Nice to meet you.", { voice_id: voiceId }, { force: true });
+  const override = { voice_id: voiceId };
+  if (extra && typeof extra === "object") Object.assign(override, extra);
+  speak("Hi! This is how my voice sounds. Nice to meet you.", override, { force: true });
+}
+
+function fillVoiceShapingControls(prefix) {
+  const toneSel = document.getElementById(`${prefix}-tone`);
+  if (toneSel && !toneSel.options.length) {
+    toneSel.innerHTML = VOICE_TONES.map(t =>
+      `<option value="${escapeHtml(t.id)}">${escapeHtml(t.label)}</option>`).join("");
+  }
+  const presetsEl = document.getElementById(`${prefix}-voice-presets`);
+  if (presetsEl && !presetsEl.children.length) {
+    presetsEl.innerHTML = VOICE_PRESETS.map(p =>
+      `<button type="button" class="voice-preset-btn" data-preset="${escapeHtml(p.id)}" ` +
+      `data-tone="${escapeHtml(p.tone)}" data-pitch="${p.pitch}" ` +
+      `title="${escapeHtml(p.description || p.label)}">${escapeHtml(p.label)}</button>`).join("");
+  }
+}
+
+function syncVoiceShapingUI(prefix) {
+  const toneSel = document.getElementById(`${prefix}-tone`);
+  const pitchEl = document.getElementById(`${prefix}-pitch`);
+  const label = document.getElementById(`${prefix}-pitch-value`);
+  const desc = document.getElementById(`${prefix}-tone-desc`);
+  const tone = toneSel?.value || "natural";
+  const pitch = clampVoicePitch(pitchEl?.value ?? 0);
+  if (pitchEl) pitchEl.value = String(pitch);
+  if (label) label.textContent = `${pitch > 0 ? "+" : ""}${pitch} Hz`;
+  const t = VOICE_TONES.find(x => x.id === tone) || VOICE_TONES[0];
+  if (desc) desc.textContent = t.description || "";
+  document.querySelectorAll(`#${prefix}-voice-presets .voice-preset-btn`).forEach(btn => {
+    const active = btn.dataset.tone === tone && Number(btn.dataset.pitch) === pitch;
+    btn.classList.toggle("active", active);
+  });
+}
+
+function setVoiceShaping(prefix, tone, pitch) {
+  fillVoiceShapingControls(prefix);
+  const toneSel = document.getElementById(`${prefix}-tone`);
+  const pitchEl = document.getElementById(`${prefix}-pitch`);
+  const normalized = normalizeVoiceTone(tone) || "natural";
+  if (toneSel) toneSel.value = normalized;
+  if (pitchEl) pitchEl.value = String(clampVoicePitch(pitch ?? 0));
+  syncVoiceShapingUI(prefix);
+}
+
+function getVoiceShaping(prefix) {
+  const tone = normalizeVoiceTone(document.getElementById(`${prefix}-tone`)?.value) || "natural";
+  const pitch = clampVoicePitch(document.getElementById(`${prefix}-pitch`)?.value ?? 0);
+  return { tone, pitch };
+}
+
+function initVoiceShaping(prefix) {
+  fillVoiceShapingControls(prefix);
+  syncVoiceShapingUI(prefix);
+  const root = document.getElementById(`${prefix}-voice-shaping`);
+  if (!root || root.dataset.wired) return;
+  root.dataset.wired = "1";
+  root.addEventListener("click", (e) => {
+    const btn = e.target.closest(".voice-preset-btn");
+    if (!btn) return;
+    setVoiceShaping(prefix, btn.dataset.tone, Number(btn.dataset.pitch || 0));
+  });
+  document.getElementById(`${prefix}-tone`)?.addEventListener("change", () => syncVoiceShapingUI(prefix));
+  document.getElementById(`${prefix}-pitch`)?.addEventListener("input", () => syncVoiceShapingUI(prefix));
+  document.getElementById(`${prefix}-voice-preview`)?.addEventListener("click", () => {
+    const shaping = getVoiceShaping(prefix);
+    playVoiceDemo(document.getElementById(`${prefix}-voice`)?.value || "pixi", {
+      voice_tone: shaping.tone, voice_pitch: shaping.pitch,
+    });
+  });
 }
 
 
@@ -569,6 +715,7 @@ function setSpeaking(on) {
 }
 
 let _speechFinish = null;
+let _speechCleanup = null;
 let _pendingSpeak = null;
 
 function stopSpeech() {
@@ -576,6 +723,9 @@ function stopSpeech() {
   S.speechQueue = [];
   _pendingSpeak = null;
   if (S._ttsFetchCtrl) { try { S._ttsFetchCtrl.abort(); } catch { /* noop */ } S._ttsFetchCtrl = null; }
+  const cleanup = _speechCleanup;
+  _speechCleanup = null;
+  try { cleanup?.(); } catch { /* noop */ }
   // Stop the active audio element BEFORE resolving the speech promise.  The
   // old order let finish() null S.ttsAudio first, so the greeting kept playing
   // even after the user typed/sent another command.
@@ -603,7 +753,7 @@ function stopSpeech() {
 function bargeInSpeech() {
   S.inputSeq++;
   if (S.speechBusy || S.ttsAudio || (S.speechQueue && S.speechQueue.length)
-      || _pendingSpeak || _speechFinish || S._ttsFetchCtrl
+      || _pendingSpeak || _speechFinish || _speechCleanup || S._ttsFetchCtrl
       || document.body.classList.contains("speaking")) {
     stopSpeech();
   }
@@ -617,33 +767,103 @@ function normalizeSpeechText(text) {
     .replace(/\bmira\b/g, "Meera");
 }
 
-function browserSpeak(clean, profile, token = S.ttsToken) {
+function cleanSpeechMarkdown(text) {
+  return String(text || "")
+    .replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, " ")
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/https?:\/\/\S+|www\.\S+/gi, "")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/^\s{0,3}#{1,6}\s*/gm, "")
+    .replace(/^\s{0,3}(?:[-*+•]|\d{1,3}[.)])\s+/gm, "")
+    .replace(/\|/g, ", ")
+    .replace(/(\*\*|__|~~|(?<!\w)[*_](?=\S)|(?<=\S)[*_](?!\w))/g, "")
+    .replace(/\u2014|\u2013/g, ", ")
+    .replace(/[\u{1F000}-\u{1FAFF}\u2600-\u27BF\uFE0F\u200D]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function splitSpeechChunks(text, maxChars = 180) {
+  const s = String(text || "").trim();
+  if (!s) return [];
+  const parts = s.match(/[^.!?۔؟\n]+(?:[.!?۔؟]+["')\]]*)?\s*/g) || [s];
+  const sentences = [];
+  const abbrev = /^(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|no|fig|approx|dept|est|inc|ltd|co|e\.g|i\.e|a\.m|p\.m|u\.s|u\.k)\.$/i;
+  for (let i = 0; i < parts.length; i++) {
+    let part = parts[i].trim();
+    if (!part) continue;
+    if (abbrev.test(part) && i + 1 < parts.length) {
+      parts[i + 1] = part + " " + parts[i + 1];
+      continue;
+    }
+    sentences.push(part);
+  }
+  const out = [];
+  for (const sent of sentences) {
+    if (sent.length <= maxChars) { out.push(sent); continue; }
+    let cur = "";
+    for (const piece of sent.split(/(?<=[,;:،؛])\s+/)) {
+      if (!piece) continue;
+      if (cur && cur.length + 1 + piece.length > maxChars) {
+        out.push(cur.trim());
+        cur = piece;
+      } else {
+        cur = (cur ? cur + " " : "") + piece;
+      }
+      while (cur.length > maxChars) {
+        let cut = cur.lastIndexOf(" ", maxChars);
+        if (cut <= 0) cut = maxChars;
+        out.push(cur.slice(0, cut).trim());
+        cur = cur.slice(cut).trim();
+      }
+    }
+    if (cur.trim()) out.push(cur.trim());
+  }
+  return out.filter(Boolean);
+}
+
+function _browserMoodFactors() {
+  const label = S.mood?.label;
+  const table = {
+    calm: [0.96, -0.03], happy: [1.03, 0.03], excited: [1.05, 0.05],
+    playful: [1.03, 0.04], sad: [0.93, -0.04], tired: [0.92, -0.04],
+    stressed: [0.95, -0.03], anxious: [0.95, -0.03], angry: [0.97, -0.02],
+    curious: [1.02, 0.03], urgent: [1.06, 0.0],
+  };
+  return table[label] || [1.0, 0.0];
+}
+
+function _browserSpeakOne(clean, profile, token = S.ttsToken) {
   return new Promise((resolve) => {
-    if (!window.speechSynthesis) { resolve(); return; }
-    if (token !== S.ttsToken) { resolve(); return; }
+    if (!window.speechSynthesis) { resolve(false); return; }
+    if (token !== S.ttsToken) { resolve(false); return; }
     const u = new SpeechSynthesisUtterance(normalizeSpeechText(clean));
     u.lang = LANG_LOCALE[uiLang()] || "en-US";
     const match = pickBrowserVoice(profile);
     if (match) u.voice = match;
-    let rate = profile.rate ?? 1.0;
-    let pitch = profile.pitch ?? 1.0;
-    const moodLabel = S.mood?.label;
-    if (moodLabel === "tired" || moodLabel === "sad") { rate *= 0.92; pitch -= 0.04; }
-    else if (moodLabel === "stressed" || moodLabel === "anxious" || moodLabel === "angry") { rate *= 0.94; pitch -= 0.03; }
-    else if (moodLabel === "excited" || moodLabel === "happy") { rate *= 1.04; }
+    const [moodRate, moodPitch] = _browserMoodFactors();
+    let rate = (profile.rate ?? profile.browser_rate ?? 1.0) * moodRate;
+    let pitch = (profile.pitch ?? profile.browser_pitch ?? 1.0) + moodPitch;
+    if (profile.kind === "browser" || profile.kind === "sapi") {
+      rate = 1.0 * moodRate;
+      pitch = (profile.browser_pitch ?? 1.0) + moodPitch;
+    }
     u.rate = Math.max(0.7, Math.min(1.3, rate));
-    u.pitch = Math.max(0.6, Math.min(1.4, pitch));
+    u.pitch = Math.max(0.55, Math.min(1.8, pitch));
     u.volume = profile.volume ?? 1.0;
     let done = false;
+    let started = false;
     const finish = () => {
       if (done) return;
       done = true;
       if (_speechFinish === finish) _speechFinish = null;
       setSpeaking(false);
-      resolve();
+      resolve(started);
     };
     _speechFinish = finish;
-    u.onstart = () => setSpeaking(true);
+    u.onstart = () => { started = true; setSpeaking(true); };
     u.onend = finish;
     u.onerror = finish;
     setSpeaking(true);
@@ -651,86 +871,201 @@ function browserSpeak(clean, profile, token = S.ttsToken) {
   });
 }
 
+async function browserSpeak(clean, profile, token = S.ttsToken) {
+  const chunks = splitSpeechChunks(normalizeSpeechText(clean), 180);
+  let any = false;
+  for (const chunk of chunks) {
+    if (token !== S.ttsToken) break;
+    if (!chunk) continue;
+    const ok = await _browserSpeakOne(chunk, profile, token);
+    if (token !== S.ttsToken) break;
+    if (ok) any = true;
+  }
+  return any;
+}
+
 function prefetchTts(text, personaOverride = null) {
   if (!S.tts || !S.neuralTts) return;
-  const clean = normalizeSpeechText(String(text)
-    .replace(/```[\s\S]*?```/g, " code block ")
-    .replace(/[*_`#>]/g, "")
-    .replace(/\[(.*?)\]\(.*?\)/g, "$1")
-    .slice(0, 900).trim());
+  const clean = normalizeSpeechText(cleanSpeechMarkdown(text)).slice(0, 900).trim();
   if (!clean) return;
   const persona = personaOverride || (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
   const profile = voiceProfileFor(persona);
-  if (profile.kind === "browser" || profile.kind === "sapi") return;
+  if (profile.kind === "browser") return;
   fetch("/api/tts", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text: clean, voice_id: profile.id, lang: uiLang() }),
+    body: JSON.stringify({
+      text: clean, voice_id: profile.id, persona_id: persona?.id || undefined,
+      lang: uiLang(), mood: S.mood?.label || undefined,
+      tone: profile.voice_tone || undefined,
+      pitch: profile.voice_pitch != null ? `${profile.voice_pitch}Hz` : undefined,
+    }),
   }).catch(() => {});
 }
 
-async function _playSpeechItem(item) {
-  const { token, spoken, persona, profile } = item;
-  if (token !== S.ttsToken) return;
-  if (S.neuralTts && profile.kind !== "browser") {
-    const ctrl = new AbortController();
-    S._ttsFetchCtrl = ctrl;
-    // Edge neural TTS can take up to 18s on the backend; give it room so we
-    // don't silently fall back to a different browser voice (losing the
-    // character's voice/tone) or drop the line.
-    const timer = setTimeout(() => ctrl.abort(), 25000);
+function _b64ToBlob(b64, mime) {
+  const bin = atob(String(b64 || ""));
+  const len = bin.length;
+  const bytes = new Uint8Array(len);
+  for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type: mime || "audio/mpeg" });
+}
+
+function _playAudioUrl(url, token) {
+  return new Promise((resolve) => {
+    if (token !== S.ttsToken) {
+      try { URL.revokeObjectURL(url); } catch { /* noop */ }
+      resolve(false);
+      return;
+    }
+    const audio = new Audio(url);
+    audio.dataset.url = url;
+    S.ttsAudio = audio;
+    let done = false;
+    let played = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (_speechFinish === finish) _speechFinish = null;
+      try { URL.revokeObjectURL(url); } catch { /* noop */ }
+      if (S.ttsAudio === audio) S.ttsAudio = null;
+      setSpeaking(false);
+      resolve(played);
+    };
+    _speechFinish = finish;
+    audio.onended = finish;
+    audio.onerror = finish;
+    audio.onpause = () => { if (token !== S.ttsToken) finish(); };
+    setSpeaking(true);
+    audio.play().then(() => { played = true; }).catch(() => { finish(); });
+  });
+}
+
+async function _playSpeechStream(item) {
+  const { token, rawText, persona, profile } = item;
+  if (token !== S.ttsToken) return false;
+  const ctrl = new AbortController();
+  S._ttsFetchCtrl = ctrl;
+  const queue = [];
+  let waiter = null;
+  let producerDone = false;
+  let cancelled = false;
+  let audioStarted = false;
+  let watchdog = null;
+  const wake = () => { if (waiter) { const w = waiter; waiter = null; w(); } };
+  const cleanup = () => {
+    cancelled = true;
+    while (queue.length) {
+      const c = queue.shift();
+      try { URL.revokeObjectURL(c.url); } catch { /* noop */ }
+    }
+    wake();
+  };
+  _speechCleanup = cleanup;
+  const armWatchdog = () => {
+    if (watchdog) clearTimeout(watchdog);
+    watchdog = setTimeout(() => { try { ctrl.abort(); } catch { /* noop */ } }, 60000);
+  };
+  armWatchdog();
+  const producer = (async () => {
     try {
-      const res = await fetch("/api/tts", {
+      const res = await fetch("/api/speech/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: spoken, voice_id: profile.id, lang: uiLang() }),
+        body: JSON.stringify({
+          text: rawText,
+          voice_id: profile.id,
+          persona_id: persona?.id || S.personaId || undefined,
+          lang: uiLang(),
+          mood: S.mood?.label || undefined,
+          tone: profile.voice_tone || undefined,
+          pitch: profile.voice_pitch != null ? `${profile.voice_pitch}Hz` : undefined,
+        }),
         signal: ctrl.signal,
       });
-      clearTimeout(timer);
-      if (S._ttsFetchCtrl === ctrl) S._ttsFetchCtrl = null;
-      if (!res.ok) throw new Error(`tts ${res.status}`);
-      const blob = await res.blob();
-      if (token !== S.ttsToken) return;
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
-      audio.dataset.url = url;
-      S.ttsAudio = audio;
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        if (_speechFinish === finish) _speechFinish = null;
-        URL.revokeObjectURL(url);
-        if (S.ttsAudio === audio) S.ttsAudio = null;
-        setSpeaking(false);
-        item._resolve?.();
-      };
-      _speechFinish = finish;
-      let blocked = false;
-      await new Promise((resolve) => {
-        item._resolve = resolve;
-        audio.onended = finish;
-        audio.onerror = finish;
-        audio.onpause = () => { if (token !== S.ttsToken) finish(); };
-        setSpeaking(true);
-        audio.play().catch((err) => {
-          if (err?.name === "NotAllowedError") blocked = true;
-          finish();
-        });
-      });
-      if (blocked) {
-        queueSpeak(spoken, persona);
-        return;
+      if (!res.ok) throw new Error(`speech ${res.status}`);
+      if (!res.body) throw new Error("streaming unsupported");
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const part = await reader.read();
+        if (part.done) break;
+        if (token !== S.ttsToken || cancelled) {
+          try { await reader.cancel(); } catch { /* noop */ }
+          break;
+        }
+        armWatchdog();
+        buf += decoder.decode(part.value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          if (msg.type === "chunk" && msg.audio) {
+            try {
+              const url = URL.createObjectURL(_b64ToBlob(msg.audio, msg.mime));
+              if (cancelled || token !== S.ttsToken) {
+                try { URL.revokeObjectURL(url); } catch { /* noop */ }
+              } else {
+                queue.push({ url, index: msg.index });
+                wake();
+              }
+            } catch { /* skip one malformed chunk */ }
+          }
+        }
       }
-      return;
-    } catch (err) {
-      clearTimeout(timer);
+    } catch { /* aborted or offline: caller falls back to browser voice */ }
+    finally {
+      producerDone = true;
+      wake();
       if (S._ttsFetchCtrl === ctrl) S._ttsFetchCtrl = null;
-      if (token !== S.ttsToken) return;
-      // offline or cloud voice failed: fall through to the local browser voice
     }
+  })();
+  try {
+    while (token === S.ttsToken && !cancelled) {
+      if (!queue.length) {
+        if (producerDone) break;
+        await new Promise(res => { waiter = res; });
+        continue;
+      }
+      const next = queue.shift();
+      const ok = await _playAudioUrl(next.url, token);
+      if (ok) audioStarted = true;
+      if (token !== S.ttsToken || cancelled) break;
+      if (!ok && !audioStarted) {
+        // Browser refused or failed playback: stop generating and fall back.
+        while (queue.length) {
+          const c = queue.shift();
+          try { URL.revokeObjectURL(c.url); } catch { /* noop */ }
+        }
+        try { ctrl.abort(); } catch { /* noop */ }
+        break;
+      }
+    }
+  } finally {
+    if (watchdog) clearTimeout(watchdog);
+    if (_speechCleanup === cleanup) _speechCleanup = null;
+    cleanup();
+    try { await producer; } catch { /* noop */ }
   }
+  if (token !== S.ttsToken) return audioStarted;
+  if (!audioStarted) {
+    setSpeaking(false);
+    return await browserSpeak(item.spoken, profile, token);
+  }
+  return true;
+}
+
+async function _playSpeechItem(item) {
+  const { token, spoken, profile } = item;
   if (token !== S.ttsToken) return;
+  if (S.neuralTts && profile.kind !== "browser") {
+    await _playSpeechStream(item);
+    return;
+  }
   await browserSpeak(spoken, profile, token);
 }
 
@@ -745,25 +1080,25 @@ async function _drainSpeechQueue() {
     }
   } finally {
     S.speechBusy = false;
-    setSpeaking(false);
     if (S.speechQueue.length) _drainSpeechQueue();
+    else setSpeaking(false);
   }
 }
 
 function speak(text, personaOverride = null, opts = {}) {
   if (!S.tts && !opts.force) return;
-  const clean = String(text)
-    .replace(/```[\s\S]*?```/g, " code block ")
-    .replace(/[*_`#>]/g, "")
-    .replace(/\[(.*?)\]\(.*?\)/g, "$1")
-    .slice(0, 900);
-  if (!clean.trim()) return;
-  const spoken = normalizeSpeechText(clean);
+  const raw = String(text ?? "").trim();
+  if (!raw) return;
+  const cleaned = normalizeSpeechText(cleanSpeechMarkdown(raw)).slice(0, 4000);
+  if (!cleaned.trim()) return;
+  const rawText = raw.slice(0, 4000);
   const persona = personaOverride || (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
   const profile = voiceProfileFor(persona);
-  // Serialized speech: if someone is already talking, this character waits
-  // their turn and then speaks in their own voice.
-  S.speechQueue.push({ token: S.ttsToken, spoken, persona, profile });
+  // A new response always replaces any in-flight speech so two responses can
+  // never talk over each other and old audio never leaks into a new turn.
+  stopSpeech();
+  const token = S.ttsToken;
+  S.speechQueue.push({ token, rawText, spoken: cleaned, persona, profile });
   _drainSpeechQueue();
 }
 
@@ -3494,7 +3829,12 @@ async function openPersonaEditor(p = null) {
   const monPrompt = $("#p-monitor-prompt"); if (monPrompt) monPrompt.value = p?.monitor_prompt || "";
   $("#p-prompt").value = p?.system_prompt || "";
   $("#p-language").value = p?.language || "auto";
-  fillVoiceSelect("p-voice", p?.voice_id || (p?.name || "pixi").toLowerCase());
+  const voiceKey = p?.voice_id || (p?.name || "pixi").toLowerCase();
+  fillVoiceSelect("p-voice", voiceKey);
+  const voiceDef = voiceDefaultsFor(voiceKey);
+  const savedTone = normalizeVoiceTone(p?.voice_tone) || voiceDef.tone;
+  const savedPitch = personaPitchValue(p);
+  setVoiceShaping("p", savedTone, savedPitch !== null ? savedPitch : voiceDef.pitch);
   renderAvatarGallery("p-avatar-gallery", S.selectedAvatar);
   wireAvatarGallery("p-avatar-gallery", (url) => { S.selectedAvatar = url; const st=$("#p-avatar-status"); if(st) st.textContent = "Avatar selected."; });
   const st=$("#p-avatar-status"); if(st) st.textContent = "Pick a game-style avatar, or upload/capture a photo to stylize it into the same 2D style.";
@@ -3533,6 +3873,9 @@ async function stylizeAvatarFile(file) {
   fd.append("skillset", ($("#p-skillset")?.value || "").trim());
   fd.append("gender", $("#p-gender")?.value || "");
   fd.append("voice_id", $("#p-voice")?.value || "");
+  const shaping = getVoiceShaping("p");
+  fd.append("voice_tone", shaping.tone);
+  fd.append("voice_pitch", String(shaping.pitch));
   fd.append("color", ($("#p-color")?.value || "").trim());
   try {
     const r = await apiForm("/api/characters/photo", fd);
@@ -3600,6 +3943,7 @@ async function savePersona() {
     return;
   }
   const monitorEnabled = !!$("#p-monitor-enabled")?.checked;
+  const shaping = getVoiceShaping("p");
   const body = {
     name: monitorEnabled ? "System Monitor" : name,
     avatar: ($("#p-avatar").value || (monitorEnabled ? "S" : name[0])).toUpperCase(),
@@ -3612,6 +3956,8 @@ async function savePersona() {
     gender,
     language: $("#p-language").value,
     voice_id: $("#p-voice")?.value || "pixi",
+    voice_tone: shaping.tone,
+    voice_pitch: shaping.pitch,
     monitor_enabled: monitorEnabled,
     monitor_interval_min: Math.max(1, parseInt($("#p-monitor-interval")?.value || "30", 10) || 30),
     monitor_prompt: ($("#p-monitor-prompt")?.value || "").trim(),
@@ -3630,6 +3976,8 @@ async function savePersona() {
         skillset: body.skillset || "",
         gender: body.gender,
         voice_id: body.voice_id,
+        voice_tone: body.voice_tone,
+        voice_pitch: body.voice_pitch,
         color: body.color,
         asset_id: S.photoAssetId || "",
       };
@@ -4420,6 +4768,7 @@ function obHint(text) {
 function obCurrentProfile() {
   const key = S.obPersonaKey;
   const base = (key && OB_PRESETS[key]) || OB_PRESETS.pixi;
+  const shaping = getVoiceShaping("ob");
   return {
     ...base,
     id: base.voice_id || "pixi",
@@ -4428,6 +4777,8 @@ function obCurrentProfile() {
     tagline: ($("#ob-tagline")?.value || base.tagline || "").trim(),
     color: $("#ob-color")?.value || base.color || "#22d3ee",
     voice_id: $("#ob-voice")?.value || base.voice_id || "pixi",
+    voice_tone: shaping.tone,
+    voice_pitch: shaping.pitch,
   };
 }
 
@@ -4475,6 +4826,9 @@ function obApplyPreset(key, opts = {}) {
     wireAvatarGallery("ob-avatar-gallery", (url) => { S.selectedAvatar = url; S.obAvatarUrl = url; obUpdatePreview(); });
   }
   if (p.voice_id) fillVoiceSelect("ob-voice", p.voice_id);
+  const voiceKey = p.voice_id || p.name?.toLowerCase() || "pixi";
+  const voiceDef = voiceDefaultsFor(voiceKey);
+  setVoiceShaping("ob", voiceDef.tone, voiceDef.pitch);
   $$(".ob-preset").forEach(b => b.classList.toggle("active", b.dataset.preset === key));
   obUpdatePreview();
   if (!opts.silent) {
@@ -4942,7 +5296,15 @@ function showOnboarding() {
   } else {
     obApplyPreset("pixi", { silent: true });
   }
-  fillVoiceSelect("ob-voice", active.voice_id || OB_PRESETS[S.obPersonaKey || "pixi"].voice_id || "pixi");
+  const obVoiceKey = active.voice_id || OB_PRESETS[S.obPersonaKey || "pixi"].voice_id || "pixi";
+  fillVoiceSelect("ob-voice", obVoiceKey);
+  const obVoiceDef = voiceDefaultsFor(obVoiceKey);
+  const obSavedPitch = personaPitchValue(active);
+  setVoiceShaping(
+    "ob",
+    normalizeVoiceTone(active.voice_tone) || obVoiceDef.tone,
+    obSavedPitch !== null ? obSavedPitch : obVoiceDef.pitch,
+  );
   renderAvatarGallery("ob-avatar-gallery", S.obAvatarUrl);
   wireAvatarGallery("ob-avatar-gallery", (url) => { S.selectedAvatar = url; S.obAvatarUrl = url; obUpdatePreview(); });
   S.selectedAvatar = S.obAvatarUrl;
@@ -4991,10 +5353,14 @@ function obRenderSummary() {
   if (!box) return;
   const genderLabels = { male: "Male (he/him)", female: "Female (she/her)", prefer_not_to_say: "Prefer not to say (they/them)" };
   const g = $("#ob-gender")?.value || "prefer_not_to_say";
+  const shaping = getVoiceShaping("ob");
+  const toneLabel = VOICE_TONES.find(t => t.id === shaping.tone)?.label || "Natural";
+  const pitchLabel = `${shaping.pitch > 0 ? "+" : ""}${shaping.pitch} Hz`;
   const rows = [
     ["You", $("#ob-name").value.trim() || "-"],
     ["Pronouns", genderLabels[g] || genderLabels.prefer_not_to_say],
     ["Companion", $("#ob-persona-name").value.trim() || "Pixi"],
+    ["Voice tone", `${toneLabel} / ${pitchLabel}`],
     ["Voice", S.ob.voiceReady ? "ready" : "not added"],
     ["Face photos", S.ob.faceShots.length ? `${S.ob.faceShots.length} captured` : (S.faceEnrolled ? "already enrolled" : "skipped")],
     ["Privacy lock", $("#ob-app-lock").checked ? "on" : "off"],
@@ -5352,6 +5718,8 @@ async function obFinish() {
     persona_avatar: $("#ob-avatar").value.trim(),
     persona_avatar_img: S.selectedAvatar || "/api/characters/pixi/images/avatar.webp",
     persona_voice_id: $("#ob-voice")?.value || "pixi",
+    persona_voice_tone: getVoiceShaping("ob").tone,
+    persona_voice_pitch: getVoiceShaping("ob").pitch,
     app_lock: appLock,
     pin,
   };
@@ -5461,8 +5829,16 @@ function bind() {
     const btn = e.target.closest(".ob-preset");
     if (btn) obApplyPreset(btn.dataset.preset);
   });
-  $("#ob-voice")?.addEventListener("change", (e) => { playVoiceDemo(e.target.value); });
-  $("#p-voice")?.addEventListener("change", (e) => { playVoiceDemo(e.target.value); });
+  initVoiceShaping("p");
+  initVoiceShaping("ob");
+  [["ob", "#ob-voice"], ["p", "#p-voice"]].forEach(([prefix, sel]) => {
+    $(sel)?.addEventListener("change", (e) => {
+      const def = voiceDefaultsFor(e.target.value);
+      setVoiceShaping(prefix, def.tone, def.pitch);
+      const shaping = getVoiceShaping(prefix);
+      playVoiceDemo(e.target.value, { voice_tone: shaping.tone, voice_pitch: shaping.pitch });
+    });
+  });
   window.speechSynthesis?.addEventListener?.("voiceschanged", refreshVoiceSelects);
   ["#ob-persona-name", "#ob-role", "#ob-tagline", "#ob-color", "#ob-voice"].forEach((sel) => {
     const el = $(sel);

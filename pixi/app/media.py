@@ -287,3 +287,12 @@ async def control(action: str, scope: str = "auto") -> dict[str, Any]:
     except Exception as exc:
         return {"ok": False, "handled": False, "error": str(exc)}
     return {"ok": bool(res), "handled": bool(res), "app": chosen.get("app"), "is_spotify": chosen.get("is_spotify")}
+
+
+# --------------------------------------------------------------------------- #
+# TTS provider compatibility (providers now live in speech.py)
+# --------------------------------------------------------------------------- #
+def tts_provider_status() -> dict[str, Any]:
+    """Reuse the existing speech.py TTS providers without duplicating logic."""
+    from . import speech
+    return speech.provider_status()

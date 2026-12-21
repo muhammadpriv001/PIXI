@@ -38,6 +38,8 @@ create table if not exists personas (
   system_prompt text not null default '',
   voice text not null default '',
   voice_id text not null default '',
+  voice_tone text not null default '',
+  voice_pitch real,
   gender text not null default '',
   language text not null default 'auto',
   avatar text not null default '',
@@ -295,6 +297,8 @@ SEED_PERSONAS = [
         "color": "#7dd3fc",
         "voice": "",
         "voice_id": "pixi",
+        "voice_tone": "warm",
+        "voice_pitch": 4.0,
         "gender": "female",
         "language": "auto",
         "skillset": "General coordinator. Good at: quick questions, everyday conversation, planning, prioritizing tasks, coordinating other characters, light PC tasks, reminders, and giving clear status updates.",
@@ -316,6 +320,8 @@ SEED_PERSONAS = [
         "color": "#86efac",
         "voice": "",
         "voice_id": "atlas",
+        "voice_tone": "crisp",
+        "voice_pitch": -3.0,
         "gender": "male",
         "language": "auto",
         "skillset": "Systems/operator. Good at: Windows control, apps, files/folders, PowerShell/terminal commands, installs, troubleshooting, process management, settings like brightness/volume/network, and reliable step-by-step execution.",
@@ -335,6 +341,8 @@ SEED_PERSONAS = [
         "color": "#fbbf24",
         "voice": "",
         "voice_id": "nova",
+        "voice_tone": "bright",
+        "voice_pitch": 10.0,
         "gender": "female",
         "language": "auto",
         "skillset": "Creative/research. Good at: brainstorming, writing, rewriting, ideas, web/content tasks, research summaries, UI/copy suggestions, quick prototypes, and creative problem solving.",
@@ -354,6 +362,8 @@ SEED_PERSONAS = [
         "color": "#f9a8d4",
         "voice": "",
         "voice_id": "mira",
+        "voice_tone": "soft",
+        "voice_pitch": -3.0,
         "gender": "female",
         "language": "auto",
         "skillset": "Support/organization. Good at: explanations, calm guidance, summaries, notes, study/help, checklists, planning routines, careful step-by-step instructions, and emotionally aware conversation.",
@@ -373,6 +383,8 @@ SEED_PERSONAS = [
         "color": "#c4b5fd",
         "voice": "",
         "voice_id": "vega",
+        "voice_tone": "bright",
+        "voice_pitch": 6.0,
         "gender": "female",
         "language": "auto",
         "skillset": "Visual generation only. Good at: Three.js 3D scenes, editing an existing visual by id, lighting, cameras, animation, particles, shaders, HUD/UI inside visuals, and keeping a visual's identity across edits.",
@@ -599,6 +611,10 @@ def init() -> None:
             conn.execute("alter table personas add column avatar_img text not null default ''")
         if "voice_id" not in cols:
             conn.execute("alter table personas add column voice_id text not null default ''")
+        if "voice_tone" not in cols:
+            conn.execute("alter table personas add column voice_tone text not null default ''")
+        if "voice_pitch" not in cols:
+            conn.execute("alter table personas add column voice_pitch real")
         if "skillset" not in cols:
             conn.execute("alter table personas add column skillset text not null default ''")
         if "gender" not in cols:
@@ -640,8 +656,31 @@ def init() -> None:
             conn.execute(
                 "update personas set avatar_img=case when avatar_img='' then :avatar_img else avatar_img end, "
                 "voice_id=case when voice_id='' then :voice_id else voice_id end, "
+                "voice_tone=case when voice_tone='' or voice_tone is null then :voice_tone else voice_tone end, "
+                "voice_pitch=case when voice_pitch is null then :voice_pitch else voice_pitch end, "
                 "skillset=case when skillset='' then :skillset else skillset end where id=:id",
-                {"id": p["id"], "avatar_img": p.get("avatar_img", ""), "voice_id": p.get("voice_id", ""), "skillset": p.get("skillset", "")},
+                {"id": p["id"], "avatar_img": p.get("avatar_img", ""), "voice_id": p.get("voice_id", ""),
+                 "voice_tone": p.get("voice_tone", ""), "voice_pitch": p.get("voice_pitch", 0.0),
+                 "skillset": p.get("skillset", "")},
+            )
+        # Materialize voice shaping for every persona (including custom rows)
+        # so blank tone / null pitch never linger; user-tuned values stay put.
+        from . import voice_dsp
+        for row in conn.execute(
+            "select id, voice_id, voice_tone, voice_pitch from personas"
+        ).fetchall():
+            raw_tone = str(row["voice_tone"] or "").strip()
+            raw_pitch = row["voice_pitch"]
+            if raw_tone and raw_pitch is not None:
+                continue
+            default_tone, default_pitch = voice_dsp.default_shaping(
+                row["voice_id"] or row["id"]
+            )
+            conn.execute(
+                "update personas set voice_tone=?, voice_pitch=? where id=?",
+                (raw_tone or default_tone,
+                 raw_pitch if raw_pitch is not None else default_pitch,
+                 row["id"]),
             )
         # Vega (visual artist) is added to existing databases too.
         vega = next((p for p in SEED_PERSONAS if p["id"] == "vega"), None)
@@ -653,6 +692,10 @@ def init() -> None:
                 (vega["id"], vega["name"], vega["role"], vega["tagline"], vega["system_prompt"],
                  vega["voice"], vega.get("voice_id", ""), vega["language"], vega["avatar"],
                  vega.get("avatar_img", ""), vega["color"], vega.get("skillset", ""), ts, ts),
+            )
+            conn.execute(
+                "update personas set voice_tone=?, voice_pitch=? where id='vega'",
+                (vega.get("voice_tone", ""), vega.get("voice_pitch", 0.0)),
             )
         # defaults only: never overwrite a value the user has tuned
         conn.execute("insert or ignore into settings(key,value) values('voice_threshold','2.5')")
