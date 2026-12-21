@@ -1,6 +1,6 @@
 {
   "name": "pixi",
-  "version": "5.2.3",
+  "version": "5.2.4",
   "description": "A local AI companion that lives inside your Windows PC. It hears only its owner, remembers what matters, takes on a real personality, and can actually control the machine — open apps, run PowerShell, read and write files, take screenshots, send keys, and delegate bigger jobs to your local `opencode` agent.",
   "main": "electron/main.js",
   "scripts": {

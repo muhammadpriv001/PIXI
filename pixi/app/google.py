@@ -151,16 +151,33 @@ async def _access_token() -> str:
     return access
 
 
-async def list_upcoming_events(max_items: int = 5) -> list[dict[str, Any]]:
+async def list_upcoming_events(
+    max_items: int = 5,
+    *,
+    time_min: float | None = None,
+    time_max: float | None = None,
+) -> list[dict[str, Any]]:
+    """List upcoming primary-calendar events.
+
+    ``time_min``/``time_max`` are optional Unix timestamps used to request a
+    bounded window (for example the monitor's look-ahead window) instead of
+    only the next few events.
+    """
     if not connected():
         return []
     token = await _access_token()
     params = {
-        "maxResults": str(max_items),
+        "maxResults": str(max(1, int(max_items))),
         "singleEvents": "true",
         "orderBy": "startTime",
-        "timeMin": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "timeMin": (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(time_min)))
+            if time_min is not None else
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        ),
     }
+    if time_max is not None:
+        params["timeMax"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(time_max)))
     async with httpx.AsyncClient(timeout=20) as client:
         r = await client.get(CAL_EVENTS_URL, params=params, headers={"Authorization": f"Bearer {token}"})
         if r.status_code >= 400:

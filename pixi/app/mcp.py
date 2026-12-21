@@ -131,7 +131,7 @@ async def _stdio_rpc(server: dict[str, Any], method: str, params: dict[str, Any]
     try:
         await send({"jsonrpc": "2.0", "id": rid, "method": "initialize", "params": {
             "protocolVersion": "2024-11-05", "capabilities": {},
-            "clientInfo": {"name": "PIXI", "version": "5.2.3"},
+            "clientInfo": {"name": "PIXI", "version": "5.2.4"},
         }})
         await read_response(rid, timeout)
         await send({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})

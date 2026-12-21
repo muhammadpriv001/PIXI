@@ -58,7 +58,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 APP_NAME = "PIXI"
-VERSION = "5.2.3"
+VERSION = "5.2.4"
 PORT = int(os.environ.get("PIXI_PORT") or os.environ.get("AURA_PORT") or "8765")
 HOST = os.environ.get("PIXI_HOST") or os.environ.get("AURA_HOST") or "127.0.0.1"
 
@@ -253,6 +253,132 @@ MEMORY_EMBED_BATCH_LIMIT = _env_int("PIXI_MEMORY_EMBED_BATCH_LIMIT", 16)
 BACKUPS = ROOT / "backups"
 BACKUPS.mkdir(parents=True, exist_ok=True)
 
+# --------------------------------------------------------------------------- #
+# Proactive monitoring (see app/monitor.py).  Deterministic checks only; no
+# continuous LLM calls.  Settings overrides live in the SQLite settings table.
+# --------------------------------------------------------------------------- #
+MONITOR_ENABLED = (os.environ.get("PIXI_MONITOR_ENABLED", "1").strip().lower()
+                   not in ("0", "false", "no", "off"))
+MONITOR_INTERVAL_SECONDS = _env_int("PIXI_MONITOR_INTERVAL", 300)
+MONITOR_CALENDAR_LOOKAHEAD_MIN = _env_int("PIXI_MONITOR_CALENDAR_LOOKAHEAD_MIN", 60)
+MONITOR_QUIET_START = os.environ.get("PIXI_MONITOR_QUIET_START", "22:00").strip()
+MONITOR_QUIET_END = os.environ.get("PIXI_MONITOR_QUIET_END", "07:00").strip()
+MONITOR_AUTONOMY_LEVEL = _env_int("PIXI_MONITOR_AUTONOMY_LEVEL", 1)
+MONITOR_LOW_BATTERY_PCT = _env_float("PIXI_MONITOR_LOW_BATTERY_PCT", 20.0)
+MONITOR_LOW_DISK_GB = _env_float("PIXI_MONITOR_LOW_DISK_GB", 5.0)
+MONITOR_GIT_FETCH = (os.environ.get("PIXI_MONITOR_GIT_FETCH", "1").strip().lower()
+                     not in ("0", "false", "no", "off"))
+MONITOR_GIT_FETCH_INTERVAL_SECONDS = _env_int("PIXI_MONITOR_GIT_FETCH_INTERVAL", 900)
+MONITOR_GITHUB_LOOKBACK_HOURS = _env_int("PIXI_MONITOR_GITHUB_LOOKBACK_HOURS", 24)
+MONITOR_GITHUB_REPOS = []  # populated below after helpers are defined
+
+
+def _default_project_paths() -> list[str]:
+    """Default to the git checkout PIXI lives in, when there is one."""
+    for candidate in (ROOT, ROOT.parent):
+        try:
+            if (candidate / ".git").exists():
+                return [str(candidate)]
+        except OSError:
+            pass
+    return []
+
+
+def _parse_project_paths(raw: object) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        chunks = [str(x) for x in raw]
+    else:
+        text = str(raw or "")
+        chunks = []
+        parsed_ok = False
+        try:
+            parsed = _json.loads(text)
+            if isinstance(parsed, list):
+                chunks = [str(x) for x in parsed]
+                parsed_ok = True
+        except Exception:
+            pass
+        if not parsed_ok:
+            for piece in text.replace("\r", "\n").split("\n"):
+                chunks.extend(piece.split(";"))
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in chunks:
+        value = str(item or "").strip().strip('"').strip("'")
+        if not value:
+            continue
+        key = os.path.normcase(os.path.abspath(os.path.expanduser(value)))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(value)
+    return out[:20]
+
+
+MONITOR_PROJECT_PATHS = _parse_project_paths(
+    os.environ.get("PIXI_MONITOR_PROJECT_PATHS", "")
+    if "PIXI_MONITOR_PROJECT_PATHS" in os.environ else _default_project_paths()
+)
+
+
+def _parse_github_repos(raw: object) -> list[str]:
+    if isinstance(raw, (list, tuple)):
+        chunks = [str(x) for x in raw]
+    else:
+        text = str(raw or "")
+        chunks = []
+        try:
+            import json as _json
+            parsed = _json.loads(text)
+            if isinstance(parsed, list):
+                chunks = [str(x) for x in parsed]
+        except Exception:
+            text = text.replace("\r", "\n")
+            for piece in text.split("\n"):
+                chunks.extend(piece.split(","))
+    out: list[str] = []
+    for item in chunks:
+        value = str(item or "").strip().strip('"').strip("'")
+        if value.startswith("https://github.com/"):
+            value = value[len("https://github.com/"):]
+        elif value.startswith("git@github.com:"):
+            value = value[len("git@github.com:"):]
+        value = value.rstrip("/")
+        if value.endswith(".git"):
+            value = value[:-4]
+        parts = value.split("/")
+        if len(parts) == 2 and all(p and p not in (".", "..") for p in parts):
+            repo = f"{parts[0]}/{parts[1]}"
+            if repo.lower() not in [x.lower() for x in out]:
+                out.append(repo)
+    return out[:20]
+
+
+MONITOR_GITHUB_REPOS = _parse_github_repos(os.environ.get("PIXI_MONITOR_GITHUB_REPOS", ""))
+
+
+def monitor_project_roots() -> list[Path]:
+    """Project folders explicitly configured for deterministic project checks."""
+    values = list(MONITOR_PROJECT_PATHS)
+    try:
+        from . import db
+        raw = db.get_setting("monitor_project_paths", "")
+        if str(raw or "").strip():
+            values = _parse_project_paths(raw)
+    except Exception:
+        pass
+    roots: list[Path] = []
+    for item in values:
+        try:
+            roots.append(Path(os.path.expanduser(item)).resolve())
+        except OSError:
+            pass
+    return roots
+
 
 def safe_roots() -> list[Path]:
-    return [p.resolve() for p in SAFE_ROOTS]
+    roots = [p.resolve() for p in SAFE_ROOTS]
+    for p in monitor_project_roots():
+        if p not in roots:
+            roots.append(p)
+    return roots

@@ -231,6 +231,29 @@ async def time_weather_worker(
     return {"ok": True, "text": text, "data": {"time": now.strftime("%H:%M"), "weather": weather}}
 
 
+def proactive_worker(notifications: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Summarize pending proactive notifications deterministically (no LLM)."""
+    try:
+        if notifications is None:
+            from . import monitor
+            notifications = monitor.list_notifications(status="pending", limit=5)
+        items = [n for n in (notifications or []) if isinstance(n, dict)]
+        if not items:
+            return {"ok": True, "text": "", "data": {"notifications": []}}
+        first = str(items[0].get("message") or items[0].get("reason") or "").strip()
+        if not first:
+            return {"ok": True, "text": "", "data": {"notifications": items}}
+        if len(items) == 1:
+            text = f"One proactive notice: {first}"
+        else:
+            text = f"{len(items)} proactive notices, starting with: {first}"
+        if not text.endswith("."):
+            text += "."
+        return {"ok": True, "text": text, "data": {"notifications": items}}
+    except Exception:
+        return {"ok": False, "text": "", "data": {"notifications": []}}
+
+
 async def build_briefing(
     *,
     persona: dict[str, Any] | None = None,
@@ -238,6 +261,7 @@ async def build_briefing(
     weather_temp: int | float | None = None,
     weather_code: int | None = None,
     snapshot: dict[str, Any] | None = None,
+    notifications: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     persona = persona or {}
 
@@ -247,13 +271,17 @@ async def build_briefing(
     async def _conn() -> dict[str, Any]:
         return await asyncio.to_thread(connections_worker)
 
-    hw_res, conn_res, tw_res = await asyncio.gather(
-        _hw(), _conn(), time_weather_worker(weather_temp, weather_code),
+    async def _proactive() -> dict[str, Any]:
+        return await asyncio.to_thread(proactive_worker, notifications)
+
+    hw_res, conn_res, tw_res, pro_res = await asyncio.gather(
+        _hw(), _conn(), time_weather_worker(weather_temp, weather_code), _proactive(),
         return_exceptions=True,
     )
     hw = hw_res if isinstance(hw_res, dict) else {"ok": False, "text": ""}
     conn = conn_res if isinstance(conn_res, dict) else {"ok": False, "text": ""}
     tw = tw_res if isinstance(tw_res, dict) else {"ok": False, "text": ""}
+    pro = pro_res if isinstance(pro_res, dict) else {"ok": False, "text": ""}
 
     style = _style_for(persona)
     name = str(persona.get("name") or "PIXI").strip() or "PIXI"
@@ -274,6 +302,8 @@ async def build_briefing(
     parts = [opener]
     if tw.get("text"):
         parts.append(tw["text"])
+    if pro.get("text"):
+        parts.append(pro["text"])
     if conn.get("text"):
         parts.append(conn["text"])
     if hw.get("text"):
@@ -290,10 +320,12 @@ async def build_briefing(
             "connections": conn.get("text", ""),
             "hardware": hw.get("text", ""),
             "time_weather": tw.get("text", ""),
+            "proactive": pro.get("text", ""),
         },
         "data": {
             "connections": conn.get("data"),
             "hardware": hw.get("data"),
             "time_weather": tw.get("data"),
+            "proactive": pro.get("data"),
         },
     }

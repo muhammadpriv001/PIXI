@@ -33,18 +33,18 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor
 from . import audio as audio_mod
 from . import speech
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
 
-app = FastAPI(title="PIXI", version="5.2.3")
+app = FastAPI(title="PIXI", version="5.2.4")
 
 
 # --------------------------------------------------------------------------- #
-# cache-control middleware — forces browsers to revalidate every asset on each load
+# cache-control middleware â€” forces browsers to revalidate every asset on each load
 # --------------------------------------------------------------------------- #
 @app.middleware("http")
 async def no_cache_middleware(request: Request, call_next) -> Response:
@@ -96,7 +96,7 @@ def token_info(tok: str | None) -> dict[str, Any] | None:
 def app_lock_enabled() -> bool:
     """Optional privacy lock. Off by default: the app opens straight away.
 
-    Speaker identification is *not* an app lock — it filters who can command
+    Speaker identification is *not* an app lock â€” it filters who can command
     PIXI by voice. Typed commands work without any verification. Turning this
     on adds a launch/manual lock that accepts voice or PIN.
     """
@@ -118,7 +118,7 @@ def _monitor_summary(text: str, limit: int = 220) -> str:
     summary = lines[0] if lines else t
     summary = re.sub(r"\s+", " ", summary).strip()
     if len(summary) > limit:
-        summary = summary[: limit - 1].rstrip() + "…"
+        summary = summary[: limit - 1].rstrip() + "â€¦"
     return summary or "Critical issue detected."
 
 
@@ -218,6 +218,19 @@ async def _run_due_monitors() -> None:
                     )
             except Exception:
                 pass
+            ntf = None
+            try:
+                ntf, _nstate = await monitor.notify_async(
+                    dedupe_key=f"persona:{pid}:{signature}",
+                    source="persona",
+                    reason="Persona monitor reported a critical issue",
+                    message=f"{p.get('name') or 'System Monitor'}: {summary}",
+                    priority="critical",
+                    data={"persona_id": pid, "persona_name": p.get("name") or "System Monitor",
+                          "signature": signature, "text": reply[:1000]},
+                )
+            except Exception:
+                ntf = None
             await events.broadcast({
                 "type": "monitor.alert",
                 "persona_id": pid,
@@ -227,8 +240,12 @@ async def _run_due_monitors() -> None:
                 "text": reply,
                 "summary": summary,
                 "signature": signature,
+                "notification_id": (ntf or {}).get("id", ""),
                 "ts": db.now(),
             })
+
+
+_PERSONA_MONITOR_TASK: asyncio.Task | None = None
 
 
 async def _monitor_loop() -> None:
@@ -294,10 +311,19 @@ async def _startup() -> None:
     except Exception:
         pass
     # Periodic System Monitor checks (background).
+    global _PERSONA_MONITOR_TASK
     try:
-        _asyncio.create_task(_monitor_loop())
+        _PERSONA_MONITOR_TASK = _asyncio.create_task(_monitor_loop())
     except Exception:
-        pass
+        _PERSONA_MONITOR_TASK = None
+    # Proactive background monitor (deterministic checks, clean start/stop).
+    try:
+        monitor.set_snapshot_provider(
+            lambda: _SYSTEM_CACHE.get("data") or _refresh_system_cache()
+        )
+        await monitor.start()
+    except Exception:
+        log.exception("proactive monitor failed to start")
     # Native control overlay (hidden until Agent S3 takes control of the PC).
     try:
         agent_s.ensure_overlay(force=True)
@@ -305,7 +331,7 @@ async def _startup() -> None:
         pass
     # WhatsApp WebSocket bridge server: accepts connections from the Node.js
     # WhatsApp bridge (pixi/app/whatsapp_bridge.js) and forwards messages to
-    # PIXI's agent. No screenshots — messages flow directly over WebSocket.
+    # PIXI's agent. No screenshots â€” messages flow directly over WebSocket.
     try:
         asyncio.create_task(whatsapp_ws_server.start())
     except Exception:
@@ -336,6 +362,21 @@ async def _startup() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
+    global _PERSONA_MONITOR_TASK
+    try:
+        await monitor.stop()
+    except Exception:
+        pass
+    try:
+        if _PERSONA_MONITOR_TASK and not _PERSONA_MONITOR_TASK.done():
+            _PERSONA_MONITOR_TASK.cancel()
+            try:
+                await _PERSONA_MONITOR_TASK
+            except (asyncio.CancelledError, Exception):
+                pass
+        _PERSONA_MONITOR_TASK = None
+    except Exception:
+        pass
     try:
         await agent_s.stop_all()
     except Exception:
@@ -642,6 +683,7 @@ def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     for p in personas:
         p["is_manager"] = bool(str(p.get("id") or "") == manager_id)
     active = next((p for p in personas if p.get("is_active")), personas[0] if personas else None)
+    mcfg = monitor.get_settings()
     # An explicit onboarding flag always wins (so "run setup again" works).
     # A legacy install with a name/voice but no flag is treated as set up.
     if "onboarded" in s:
@@ -675,6 +717,22 @@ def state(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
             "google_connected": google.connected(),
             "google_email": s.get("google_email", ""),
             "google_configured": google.configured(),
+            "monitor_enabled": bool(mcfg["enabled"]),
+            "monitor_interval_sec": int(mcfg["interval_seconds"]),
+            "monitor_calendar_lookahead_min": int(mcfg["calendar_lookahead_min"]),
+            "monitor_quiet_start": mcfg["quiet_start"],
+            "monitor_quiet_end": mcfg["quiet_end"],
+            "monitor_autonomy_level": int(mcfg["autonomy_level"]),
+            "monitor_autonomy_mode": mcfg["autonomy_mode"],
+            "monitor_project_paths": "\n".join(mcfg["project_paths"]),
+            "monitor_approved_actions": ", ".join(monitor.approved_automations()),
+            "monitor_available_actions": sorted(monitor.AUTOMATION_ACTIONS.keys()),
+            "monitor_git_fetch": bool(mcfg["git_fetch"]),
+            "monitor_git_fetch_interval_sec": int(mcfg["git_fetch_interval_seconds"]),
+            "monitor_github_repos": "\n".join(mcfg["github_repos"]),
+            "github_token_set": bool(mcfg["github_configured"]),
+            "github_token": "",
+            "monitor_pending_notifications": monitor.pending_count(),
         },
         "voices": voice.enrolled(),
         "faces": face.profiles(),
@@ -716,7 +774,7 @@ def complete_onboarding(body: OnboardingIn, token: str = Header("", alias="X-Pix
     prompt = body.persona_prompt.strip() or (
         f"You are {name}, {user}'s personal companion living inside their Windows PC. "
         "Be warm, direct and concise. You can open apps, run PowerShell, read and write "
-        "files, take screenshots and delegate bigger jobs to opencode — use those tools "
+        "files, take screenshots and delegate bigger jobs to opencode â€” use those tools "
         "instead of guessing. Keep private things on this PC, and ask before doing "
         "anything destructive."
     )
@@ -869,12 +927,12 @@ async def world(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]
             cards.append({"title": (m.get("summary") or m.get("text") or "Memory")[:46],
                           "text": m.get("text", ""), "tag": "MEMORY"})
         if due and len(cards) < 3:
-            cards.append({"title": due[0]["text"][:46], "text": "Still open from earlier — want to close it today?",
+            cards.append({"title": due[0]["text"][:46], "text": "Still open from earlier â€” want to close it today?",
                           "tag": "FOLLOW-UP"})
         while len(cards) < 3:
             fallback = [
                 {"title": "Your space is ready", "text": "Voice gate is active and everything stays on this PC.", "tag": "SYSTEM"},
-                {"title": "Ask me anything", "text": "Talk or type — I can open apps, run commands and keep notes.", "tag": "PIXI"},
+                {"title": "Ask me anything", "text": "Talk or type â€” I can open apps, run commands and keep notes.", "tag": "PIXI"},
                 {"title": "Teach me a habit", "text": "Tell me what matters and I will remember it for next time.", "tag": "IDEA"},
             ][len(cards)]
             cards.append(fallback)
@@ -884,7 +942,7 @@ async def world(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]
 
 
 # --------------------------------------------------------------------------- #
-# world satellites — summaries from Gmail, Calendar and the local machine
+# world satellites â€” summaries from Gmail, Calendar and the local machine
 # --------------------------------------------------------------------------- #
 _WORLD_DATA_CACHE: dict[str, dict[str, Any]] = {}
 _WORLD_DATA_TTL = 45.0
@@ -1481,7 +1539,7 @@ async def voice_enroll(
         gated(token)
     raw = [await f.read() for f in files]
     if len(raw) < 2:
-        raise HTTPException(400, "Record at least 2 samples (3–5 is best).")
+        raise HTTPException(400, "Record at least 2 samples (3â€“5 is best).")
     try:
         result = await __import__("asyncio").to_thread(
             voice.enroll, name, raw, 16, profile_id or None
@@ -2162,7 +2220,7 @@ _DANGEROUS_MULTILINGUAL = (
     "delete karo", "remove karo", "uninstall karo", "format karo",
     "hata do", "hatao", "mita do", "mitao", "delete kar do", "remove kar do",
     "band karo", "bhej do", "bhejo", "kharid", "payment karo",
-    "حذف", "ڈیلیٹ", "مٹا", "بھیج", "खत्म", "हटा", "मिटा", "भेज",
+    "Ø­Ø°Ù", "ÚˆÛŒÙ„ÛŒÙ¹", "Ù…Ù¹Ø§", "Ø¨Ú¾ÛŒØ¬", "à¤–à¤¤à¥à¤®", "à¤¹à¤Ÿà¤¾", "à¤®à¤¿à¤Ÿà¤¾", "à¤­à¥‡à¤œ",
 )
 
 
@@ -2800,6 +2858,18 @@ class SettingsIn(BaseModel):
     face_required: bool | None = None
     app_lock: bool | None = None
     pin: str | None = None
+    monitor_enabled: bool | None = None
+    monitor_interval_sec: int | None = None
+    monitor_calendar_lookahead_min: int | None = None
+    monitor_quiet_start: str | None = None
+    monitor_quiet_end: str | None = None
+    monitor_autonomy_level: int | None = None
+    monitor_project_paths: str | list[str] | None = None
+    monitor_approved_actions: str | list[str] | None = None
+    monitor_git_fetch: bool | None = None
+    monitor_git_fetch_interval_sec: int | None = None
+    monitor_github_repos: str | list[str] | None = None
+    github_token: str | None = None
 
 
 @app.post("/api/settings")
@@ -2831,7 +2901,56 @@ def save_settings(body: SettingsIn, token: str = Header("", alias="X-Pixi-Token"
             db.set_setting(conn, "app_lock", "1" if body.app_lock else "0")
         if body.pin is not None and body.pin.strip():
             db.set_setting(conn, "pin_hash", pin_digest(body.pin.strip()))
-    db.log_event("settings.save", {"keys": [k for k, v in body.model_dump().items() if v is not None and k not in ("xai_api_key", "groq_api_key")]})
+        if body.monitor_enabled is not None:
+            db.set_setting(conn, "monitor_enabled", "1" if body.monitor_enabled else "0")
+        if body.monitor_interval_sec is not None:
+            db.set_setting(conn, "monitor_interval_sec",
+                           str(max(5, min(86400, int(body.monitor_interval_sec)))))
+        if body.monitor_calendar_lookahead_min is not None:
+            db.set_setting(conn, "monitor_calendar_lookahead_min",
+                           str(max(1, min(1440, int(body.monitor_calendar_lookahead_min)))))
+        if body.monitor_quiet_start is not None:
+            value = body.monitor_quiet_start.strip()
+            if value and not re.match(r"^\d{1,2}:\d{2}$", value):
+                raise HTTPException(400, "Quiet start must look like HH:MM.")
+            db.set_setting(conn, "monitor_quiet_start", value)
+        if body.monitor_quiet_end is not None:
+            value = body.monitor_quiet_end.strip()
+            if value and not re.match(r"^\d{1,2}:\d{2}$", value):
+                raise HTTPException(400, "Quiet end must look like HH:MM.")
+            db.set_setting(conn, "monitor_quiet_end", value)
+        if body.monitor_autonomy_level is not None:
+            db.set_setting(conn, "monitor_autonomy_level",
+                           str(max(1, min(3, int(body.monitor_autonomy_level)))))
+        if body.monitor_project_paths is not None:
+            paths = monitor._parse_path_list(body.monitor_project_paths)
+            if any(len(p) > 500 for p in paths):
+                raise HTTPException(400, "Project paths are too long.")
+            db.set_setting(conn, "monitor_project_paths", json.dumps(paths, ensure_ascii=False))
+        if body.monitor_approved_actions is not None:
+            actions = monitor.parse_approved_actions(body.monitor_approved_actions)
+            db.set_setting(conn, "monitor_approved_actions", json.dumps(actions))
+        if body.monitor_git_fetch is not None:
+            db.set_setting(conn, "monitor_git_fetch", "1" if body.monitor_git_fetch else "0")
+        if body.monitor_git_fetch_interval_sec is not None:
+            db.set_setting(conn, "monitor_git_fetch_interval_sec",
+                           str(max(60, min(86400, int(body.monitor_git_fetch_interval_sec)))))
+        if body.monitor_github_repos is not None:
+            repos = monitor._parse_github_repos(body.monitor_github_repos)
+            db.set_setting(conn, "monitor_github_repos", json.dumps(repos))
+        if body.github_token is not None and body.github_token.strip():
+            db.set_setting(conn, "github_token", body.github_token.strip())
+    if any(v is not None for v in (body.monitor_enabled, body.monitor_interval_sec,
+                                   body.monitor_quiet_start, body.monitor_quiet_end,
+                                   body.monitor_calendar_lookahead_min, body.monitor_autonomy_level,
+                                   body.monitor_project_paths, body.monitor_approved_actions,
+                                   body.monitor_git_fetch, body.monitor_github_repos,
+                                   body.github_token)):
+        try:
+            monitor.wake()
+        except Exception:
+            pass
+    db.log_event("settings.save", {"keys": [k for k, v in body.model_dump().items() if v is not None and k not in ("xai_api_key", "groq_api_key", "github_token", "google_client_secret", "fish_api_key")]})
     return {"ok": True}
 
 
@@ -2953,6 +3072,54 @@ def monitor_ignore(body: MonitorIgnoreIn, token: str = Header("", alias="X-Pixi-
         raise HTTPException(400, "signature required")
     _monitor_ignore(sig)
     return {"ok": True, "signature": sig}
+
+
+@app.get("/api/monitor/status")
+def monitor_status(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return monitor.status()
+
+
+@app.get("/api/monitor/notifications")
+def monitor_notifications(status: str = "pending", limit: int = 50, source: str = "",
+                          token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    items = monitor.list_notifications(status=status, limit=limit, source=source)
+    return {"ok": True, "notifications": items, "pending": monitor.pending_count()}
+
+
+@app.post("/api/monitor/notifications/{notification_id}/ack")
+async def monitor_notification_ack(notification_id: str,
+                                   token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    record = monitor.acknowledge_notification(notification_id)
+    if not record:
+        raise HTTPException(404, "Notification not found.")
+    try:
+        await events.broadcast({"type": "monitor.notification.updated", "notification": record})
+    except Exception:
+        pass
+    return {"ok": True, "notification": record}
+
+
+@app.post("/api/monitor/notifications/{notification_id}/dismiss")
+async def monitor_notification_dismiss(notification_id: str,
+                                       token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    record = monitor.dismiss_notification(notification_id)
+    if not record:
+        raise HTTPException(404, "Notification not found.")
+    try:
+        await events.broadcast({"type": "monitor.notification.updated", "notification": record})
+    except Exception:
+        pass
+    return {"ok": True, "notification": record}
+
+
+@app.post("/api/monitor/run")
+async def monitor_run(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return await monitor.run_once()
 
 
 @app.get("/api/google/events")
@@ -3184,7 +3351,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "5.2.3",
+    return {"ok": True, "app": "PIXI", "version": "5.2.4",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 

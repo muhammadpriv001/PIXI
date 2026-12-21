@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-5.2.3-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.2.4-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -50,24 +50,25 @@ PIXI Version 5.1.0 incorporates several design ideas from [Jarvis](https://githu
 ## Table of Contents
 
 1. [What is PIXI?](#what-is-pixi)
-2. [What's new in Version 5.2.3](#whats-new-in-version-523)
-3. [What's new in Version 5.2.2](#whats-new-in-version-522)
-4. [What's new in Version 5.2.1](#whats-new-in-version-521)
-5. [What's new in Version 5.2.0](#whats-new-in-version-520)
-6. [What's new in Version 5.0.0](#whats-new-in-version-500)
-7. [The PIXI brain – how it thinks](#the-pixi-brain--how-it-thinks)
-8. [Sessions – one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
-9. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
-10. [Features](#features)
-11. [AR / VR HUD mode](#ar--vr-hud-mode)
-12. [Desktop automation with Freefall](#desktop-automation-with-freefall)
-13. [Install & run on Windows](#install--run-on-windows)
-14. [Configuration](#configuration)
-15. [First run](#first-run)
-16. [Useful commands](#useful-commands)
-17. [Troubleshooting](#troubleshooting)
-18. [Project layout](#project-layout)
-19. [Version](#version)
+2. [What's new in Version 5.2.4](#whats-new-in-version-524)
+3. [What's new in Version 5.2.3](#whats-new-in-version-523)
+4. [What's new in Version 5.2.2](#whats-new-in-version-522)
+5. [What's new in Version 5.2.1](#whats-new-in-version-521)
+6. [What's new in Version 5.2.0](#whats-new-in-version-520)
+7. [What's new in Version 5.0.0](#whats-new-in-version-500)
+8. [The PIXI brain – how it thinks](#the-pixi-brain--how-it-thinks)
+9. [Sessions – one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
+10. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
+11. [Features](#features)
+12. [AR / VR HUD mode](#ar--vr-hud-mode)
+13. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+14. [Install & run on Windows](#install--run-on-windows)
+15. [Configuration](#configuration)
+16. [First run](#first-run)
+17. [Useful commands](#useful-commands)
+18. [Troubleshooting](#troubleshooting)
+19. [Project layout](#project-layout)
+20. [Version](#version)
 
 ---
 
@@ -98,6 +99,77 @@ routing brain, a manager, and isolated worker brains.
   fallback when Freefall is unavailable.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
+
+---
+
+## What's new in Version 5.2.4
+
+Version 5.2.4 adds the **PIXI Intelligence Upgrade: proactive background monitoring**
+plus project/remote integrations and safer approved automation. PIXI now runs
+deterministic background checks on a configurable interval, persists deduplicated
+notifications with quiet hours and acknowledgement/dismissal state, and surfaces
+proactive findings in startup briefings, the "Your World" alerts panel and WebSocket
+toasts - without continuous LLM calls.
+
+### Deterministic proactive monitor (`pixi/app/monitor.py`)
+
+- **Background checks** (no LLM polling):
+  - **Calendar:** bounded look-ahead window (default 60 minutes) over the connected
+    Google account, requesting up to 50 events in the window. Calendar unavailable or
+    disconnected is handled as a clean skip/error.
+  - **Overdue intentions/follow-ups:** open intentions past `due_at`.
+  - **Failed background tasks:** persisted orchestrator tasks, in-memory character
+    tasks and persisted background jobs.
+  - **System health:** low battery while unplugged and low free disk space from the
+    existing system snapshot provider.
+  - **Local Git projects:** uncommitted changes, unpushed commits, unresolved merge
+    conflicts, and being behind upstream. Watched project folders default to the PIXI
+    checkout, can be configured in Settings or with `PIXI_MONITOR_PROJECT_PATHS`, and
+    are added to PIXI's safe roots so approved project actions can open them.
+  - **GitHub projects:** open issues assigned to the connected user, pull requests
+    awaiting the user's review, and recent failed GitHub Actions workflow runs.
+    Repositories can be configured in Settings / `PIXI_MONITOR_GITHUB_REPOS` or
+    auto-detected from watched Git `origin` remotes; the optional token comes from
+    Settings, `GITHUB_TOKEN` or `PIXI_GITHUB_TOKEN` and is stored locally only.
+- **Bounded remote Git state:** project checks optionally run non-interactive
+  `git fetch --quiet --prune` with a timeout before computing ahead/behind counts.
+  Fetching is throttled per repository (default every 900 seconds), can be disabled
+  in Settings / `PIXI_MONITOR_GIT_FETCH=0`, and failures never discard local state.
+- **Persistent notifications:** SQLite schema v3 migration adds `monitor_notifications`
+  (unique `dedupe_key`, source, priority, reason, message, JSON data, status,
+  timestamps) and `monitor_state` (last-run timestamps, per-check failure counts,
+  fetch throttle state). Duplicate findings are suppressed across restarts.
+- **Priorities and quiet hours:** `low` findings are skipped; `normal` notices are
+  suppressed during configurable quiet hours; `high`/`critical` notices bypass quiet
+  hours. Every notification includes reason, timestamp, priority, source and concise
+  message plus acknowledge/dismiss state.
+- **Autonomy levels:**
+  - **Level 1 - Inform:** notification only.
+  - **Level 2 - Recommend:** notification includes a suggested action; still requires
+    the user.
+  - **Level 3 - Approved automation:** only explicitly allow-listed scopes run
+    (`calendar.open`, `project.open`, `github.repo`, `github.issues`, `github.pulls`,
+    `github.actions`). Every built-in scope dispatches through `tools.execute(...,
+    auto_approve=False)`, so PIXI's existing allow/ask/deny policy and approval UI
+    still apply. Project scope is restricted to watched folders; GitHub scopes accept
+    validated `https://github.com/...` URLs only.
+- **Startup briefing + UI:** startup greetings include a deterministic proactive
+  notice section; the "Your World" panel shows proactive alerts with acknowledge and
+  dismiss actions, a manual check button, live WebSocket updates, and Settings
+  controls for enable/interval/look-ahead/quiet hours/autonomy/project paths/Git
+  fetch/GitHub repos/token/approved scopes.
+- **Operations:** monitor service starts and stops cleanly with PIXI, records last-run
+  and failure state per check, and survives restart without re-sending notices.
+
+### Tests
+
+- Added `pixi/tests/test_monitor.py` covering startup briefing, upcoming calendar
+  events, overdue intentions, failed background tasks, disabled monitoring, quiet
+  hours, duplicate findings, monitor restart, unavailable external integrations,
+  acknowledgement/dismissal, clean shutdown, autonomy levels and allow-listed
+  automation, schema v3 migration, local Git project checks, bounded Git fetch,
+  GitHub issue/PR/workflow checks and settings API contracts.
+- Total suite: **154 tests passing** plus `node --check static/app.js`.
 
 ---
 
@@ -945,6 +1017,7 @@ sequenceDiagram
 | **Characters** | Create characters from a brief or a photo; each gets generated poses, profile art, voice, greeting lines, mood-aware replies, and its own session. |
 | **Decider routing & orchestration** | Six public routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with heuristic-first classification, LLM decider fallback, structured categories, explicit plans, reasoning-tier selection, approval/clarification handling, persisted local task lifecycle tracking (SQLite `orchestrator_tasks`), result verification and cancellation. |
 | **Long-term memory** | Five categories, provenance/quality controls, hybrid FTS5 + local embedding retrieval (optional Sentence Transformers, built-in offline hashing fallback), duplicate/contradiction handling with preserved history, prospective intentions, compact prompt context and a memory panel with filters/archive/importance/reindex controls. |
+| **Proactive monitoring** | Deterministic background checks for calendar events, overdue intentions, failed background tasks, low battery/disk, local Git projects (dirty/unpushed/behind/conflicts with optional bounded fetch) and GitHub issues/PR reviews/failed workflows; persistent deduplicated notifications with quiet hours, priorities, acknowledge/dismiss, startup briefing integration, autonomy levels 1-3 and explicitly allow-listed tool-safe automation. |
 | **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. Worker outputs are shown to the user and recorded in the manager's shared `team` context so follow-ups keep the teammate's result. |
 | **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box (New mode), the rendered office floor (Character Workspace), or the AR map card; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry, embeds them in the active mode's app area when possible, and clamps Freefall input to the rendered app-area bounds in all three modes. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
@@ -1447,6 +1520,7 @@ PIXI/
    │  ├─ main.py                   ← HTTP + WebSocket API, WhatsApp pipeline, startup
    │  ├─ agent.py                  ← brain: decider orchestration, sessions, manager/director, workers, models
    │  ├─ orchestrator.py           ← central request coordination: categories, plans, persisted lifecycle, approvals, specialists, verification
+   │  ├─ monitor.py                ← proactive background monitoring: deterministic checks, dedupe, quiet hours, autonomy, startup briefing
    │  ├─ tools.py                  ← PC tool dispatch + cleanup loop
    │  ├─ db.py                     ← SQLite storage (personas, turns, memories, tasks, settings), versioned migrations + backups
    │  ├─ memory.py                 ← transcript sessions, categories/provenance, hybrid recall, contradictions, intentions, compact context
@@ -1487,7 +1561,7 @@ PIXI/
    │  ├─ freefall/                 ← Freefall app data + screenshots
    │  ├─ freefall_runs/            ← Freefall run logs and artifacts
    │  └─ session_context/<key>/    ← generated rules.md + context.md per brain session
-   ├─ tests/                       ← unit tests (memory upgrade, memory API, orchestrator, voice upgrade)
+   ├─ tests/                       ← unit tests (proactive monitor, memory upgrade, memory API, orchestrator, voice upgrade)
    ├─ requirements.txt
    ├─ package.json                 ← Electron + WhatsApp bridge dependencies
    ├─ run.cmd / run.ps1            ← Windows launcher
@@ -1498,9 +1572,17 @@ PIXI/
 
 ## Version
 
-**PIXI Version: 5.2.3**
+**PIXI Version: 5.2.4**
 
 - Local-first desktop AI companion for Windows
+- Proactive intelligence: deterministic background monitoring for upcoming Google
+  Calendar events, overdue intentions, failed background tasks, low battery/disk,
+  local Git projects (uncommitted/unpushed/behind/conflicts with optional throttled
+  non-interactive fetch) and GitHub issues/PR reviews/failed Actions workflows;
+  persistent deduplicated SQLite notifications (schema v3), priorities, quiet hours,
+  acknowledge/dismiss, startup briefing integration, alerts panel + settings UI,
+  autonomy levels 1-3 with explicit allow-listed scopes dispatched through PIXI's
+  tool safety/approval system, and clean service shutdown
 - Character voice shaping: universal local DSP pitch/tone (natural/warm/soft/bright/crisp
   and combined presets) for Edge/Fish/SAPI, distinct built-in character defaults,
   persona/onboarding/character tone and pitch controls with previews, materialized

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (agent_s, config, db, events, freefall, google, grok, memory,
-               orchestrator, spotify, tools, whatsapp)
+               monitor, orchestrator, spotify, tools, whatsapp)
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -74,6 +74,12 @@ def _local_context() -> str:
         sb = secondbrain.context_prompt(2500)
         if sb:
             parts.append(sb)
+    except Exception:
+        pass
+    try:
+        line, _items = monitor.briefing_line(limit=3)
+        if line:
+            parts.append("Proactive notices: " + line)
     except Exception:
         pass
     return "\n\n".join(parts)
@@ -1815,6 +1821,11 @@ async def _brief_task_summary(rec: dict[str, Any], name: str, task: str, ok: boo
 
 async def _notify_task_completion(rec: dict[str, Any], ok: bool) -> None:
     """Send a final confirmation + brief summary back to the originating WhatsApp chat."""
+    if not ok:
+        try:
+            await monitor.notify_task_failure(rec)
+        except Exception:
+            log.debug("proactive task failure notification failed", exc_info=True)
     target = rec.get("_notify")
     if not isinstance(target, dict) or target.get("channel") != "whatsapp":
         return

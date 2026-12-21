@@ -19,7 +19,7 @@ from .config import DB_PATH
 
 # Bump when adding a versioned migration below.  Fresh databases get the full
 # schema from SCHEMA; existing databases are upgraded safely in init().
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 pragma journal_mode = wal;
@@ -138,6 +138,31 @@ create table if not exists memory_embeddings (
   created_at integer not null
 );
 create index if not exists memory_embeddings_model on memory_embeddings(model);
+
+-- v3: proactive monitor notifications (deduplicated, acknowledgable) and
+-- persistent per-check run state.
+create table if not exists monitor_notifications (
+  id text primary key,
+  dedupe_key text not null unique,
+  source text not null default '',
+  priority text not null default 'normal',
+  reason text not null default '',
+  message text not null default '',
+  data text not null default '{}',
+  status text not null default 'pending',
+  created_at integer not null,
+  delivered_at integer,
+  acknowledged_at integer,
+  dismissed_at integer
+);
+create index if not exists monitor_notifications_status on monitor_notifications(status, created_at desc);
+create index if not exists monitor_notifications_source on monitor_notifications(source, created_at desc);
+
+create table if not exists monitor_state (
+  key text primary key,
+  value text not null default '',
+  updated_at integer not null default 0
+);
 
 create table if not exists schema_migrations (
   version integer primary key,
@@ -575,9 +600,45 @@ def _migrate_v2_orchestrator_tasks(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v3_monitoring(conn: sqlite3.Connection) -> None:
+    """Proactive monitoring notifications and persistent run state."""
+    conn.execute(
+        """create table if not exists monitor_notifications (
+             id text primary key,
+             dedupe_key text not null unique,
+             source text not null default '',
+             priority text not null default 'normal',
+             reason text not null default '',
+             message text not null default '',
+             data text not null default '{}',
+             status text not null default 'pending',
+             created_at integer not null,
+             delivered_at integer,
+             acknowledged_at integer,
+             dismissed_at integer
+           )"""
+    )
+    conn.execute(
+        "create index if not exists monitor_notifications_status "
+        "on monitor_notifications(status, created_at desc)"
+    )
+    conn.execute(
+        "create index if not exists monitor_notifications_source "
+        "on monitor_notifications(source, created_at desc)"
+    )
+    conn.execute(
+        """create table if not exists monitor_state (
+             key text primary key,
+             value text not null default '',
+             updated_at integer not null default 0
+           )"""
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Any]] = [
     (1, "memory categories, provenance, expiry, supersession, embeddings", _migrate_v1_memories),
     (2, "persisted orchestrator task snapshots", _migrate_v2_orchestrator_tasks),
+    (3, "proactive monitoring notifications and run state", _migrate_v3_monitoring),
 ]
 
 
