@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-5.2.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.2.1-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -50,21 +50,22 @@ PIXI Version 5.1.0 incorporates several design ideas from [Jarvis](https://githu
 ## Table of Contents
 
 1. [What is PIXI?](#what-is-pixi)
-2. [What's new in Version 5.2.0](#whats-new-in-version-520)
-3. [What's new in Version 5.0.0](#whats-new-in-version-500)
-4. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
-5. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
-6. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
-7. [Features](#features)
-8. [AR / VR HUD mode](#ar--vr-hud-mode)
-9. [Desktop automation with Freefall](#desktop-automation-with-freefall)
-10. [Install & run on Windows](#install--run-on-windows)
-11. [Configuration](#configuration)
-12. [First run](#first-run)
-13. [Useful commands](#useful-commands)
-14. [Troubleshooting](#troubleshooting)
-15. [Project layout](#project-layout)
-16. [Version](#version)
+2. [What's new in Version 5.2.1](#whats-new-in-version-521)
+3. [What's new in Version 5.2.0](#whats-new-in-version-520)
+4. [What's new in Version 5.0.0](#whats-new-in-version-500)
+5. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
+6. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
+7. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
+8. [Features](#features)
+9. [AR / VR HUD mode](#ar--vr-hud-mode)
+10. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+11. [Install & run on Windows](#install--run-on-windows)
+12. [Configuration](#configuration)
+13. [First run](#first-run)
+14. [Useful commands](#useful-commands)
+15. [Troubleshooting](#troubleshooting)
+16. [Project layout](#project-layout)
+17. [Version](#version)
 
 ---
 
@@ -79,8 +80,11 @@ routing brain, a manager, and isolated worker brains.
 - **Multiple characters, multiple brains.** Each character (Pixi, Atlas, Nova, Mira,
   Vega, or any character you create) has its own art, voice, persona, memory — and its
   own persistent OpenCode session.
-- **A routing decider.** A dedicated decider brain classifies every input (WhatsApp,
-  Spotify, PC control, task, chat, visual) before anything runs.
+- **A routing decider backed by an orchestrator.** A lightweight central orchestrator
+  (`pixi/app/orchestrator.py`) classifies every input (WhatsApp, Spotify, PC control,
+  research, tasks, chat, visual) before anything runs. Heuristic rules resolve clear
+  requests first; the LLM decider brain is only invoked when the heuristic is
+  uncertain, preserving existing OpenCode session behavior.
 - **Manager that shares teammate results.** Manager character decides whether to reply
   itself or hand an action task to the best available character worker. Every worker's
   task output is shown to you and saved into the manager's shared context as a teammate
@@ -92,6 +96,95 @@ routing brain, a manager, and isolated worker brains.
   fallback when Freefall is unavailable.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
+
+---
+
+## What's new in Version 5.2.1
+
+Version 5.2.1 adds a **central intelligence / orchestration layer** in front of
+PIXI's existing brains. It introduces explicit request planning, task lifecycle
+tracking, permission and approval handling, specialist dispatch, outcome
+verification and cancellation — built as a small in-memory coordinator rather than
+a new agent framework, and without changing any existing integration, API contract,
+dependency set, database schema or paid-provider requirement.
+
+### 🧭 Central orchestrator (`pixi/app/orchestrator.py`)
+
+- **Classification into structured categories:** `conversation`, `pc_control`,
+  `research`, `memory`, `system_information`, `calendar`, `email`, `media`, `ar`,
+  `multi_step_task`, `clarification_required`, `messaging` and `visual` (the last
+  two map existing WhatsApp and Vega integrations cleanly). Each decision carries a
+  route, category, specialist, confidence and reasoning tier.
+- **Heuristic-first routing with LLM fallback:** `agent.decide_route()` now delegates
+  to `orchestrator.route_request()`. Clear requests are classified locally; the
+  existing `_llm_decide_route()` decider is retained and only consulted when the
+  heuristic is uncertain. The six public routes (`whatsapp`, `spotify`, `pc_control`,
+  `task`, `chat`, `visual`) are unchanged.
+- **Task lifecycle:** every request is tracked through
+  `received → planning → awaiting_confirmation → running → verifying → completed`
+  (or `failed` / `cancelled`), with task IDs, timestamps, plan steps, context,
+  result payloads and current action state.
+- **Clarification and approvals:** vague or unsafe requests are detected before
+  execution. Ambiguous commands (for example "open it" or a bare "schedule a
+  meeting") become `clarification_required` instead of guessing. Destructive or
+  sensitive actions pass through the existing policy checks and can pause in
+  `awaiting_confirmation` for explicit user approval.
+- **Context gathering:** relevant recent conversation turns and stored memories are
+  gathered per request/persona and attached to the task for planning.
+- **Planning separated from execution:** requests are turned into an explicit ordered
+  plan (`build_plan` / `plan_request`) before dispatch. The plan is visible on the
+  task record and updated as steps run or fail.
+- **Specialist layer over existing integrations:** dispatch targets specialist
+  handlers that call PIXI's existing code paths — memory recall/store, system /
+  environment / calendar / email information, research and multi-step tasks via the
+  existing task/worker flow, AR via `ar.py`, media/Spotify via `spotify.py`, WhatsApp
+  via `whatsapp.py`, and PC control / opening apps via the existing Freefall
+  supervisor (with Agent S3 fallback). No integration was rewritten.
+- **Reasoning-tier selection:** selects a reasoning tier/effort (`light` vs
+  `capable` profiles) from request complexity without probing models or adding
+  providers.
+- **Structured results and independent verification:** execution returns structured
+  results; an independent `verify_outcome()` step checks that the concrete result
+  matches what was requested before a task is marked `completed`. Failures from tools
+  are reported as `failed` rather than claimed as success.
+- **Cancellation:** tasks can be cancelled while queued or running; cancelled tasks
+  do not report completion.
+- **In-memory task registry:** the last 200 task snapshots are kept in memory (no new
+  database tables or migrations).
+
+### 🔌 API and agent integration
+
+- `POST /api/route` response is enriched with orchestrator classification details
+  (`category`, `specialist`, reasoning tier, message, verification) while preserving
+  existing keys (`route`, `source`, `reason`, etc.).
+- `GET /api/orchestrator/tasks` returns recent task snapshots.
+- `POST /api/orchestrator/cancel` cancels a task by `task_id`.
+- `agent.respond()` coordinates requests through the orchestrator while preserving
+  WhatsApp, Spotify, director/manager, character, visual and direct-handler flows and
+  their response keys. External direct handlers are tracked to completion.
+
+### 🧪 Tests (`pixi/tests/test_orchestrator.py`)
+
+22 new unit tests cover classification and routing, LLM fallback, clarification,
+planning, task lifecycle/statuses, approvals, permission checks, specialist dispatch,
+reasoning-tier selection, structured results, verification, cancellation, task
+listing and API helpers. Run from `pixi/`:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+All 43 tests pass (22 orchestrator + 21 existing voice-upgrade tests).
+
+### ⚠️ Limitations
+
+- Orchestrator tasks are **in-memory only** and do not persist across restarts.
+- The orchestrator is a lightweight coordinator, not a full multi-agent framework;
+  complex planning remains heuristic-driven.
+- Specialist execution still depends on the existing integrations and their own
+  availability (OpenCode, Freefall, WhatsApp bridge, network providers).
+- Calendar and email specialists surface existing available information/actions
+  rather than adding new calendar/email provider integrations.
 
 ---
 
@@ -427,7 +520,9 @@ Decider Brain ── OpenCode session: decider
 
 | Rule | What it means in code |
 | --- | --- |
-| **The decider only classifies.** | `agent.decide_route(text)` returns one of `whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual` using the hard-coded `_DECIDER_RULES` + `_PIXI_CONNECTIONS`. |
+| **The decider only classifies.** | `agent.decide_route(text)` delegates to `orchestrator.route_request()`, which resolves clear inputs heuristically using the hard-coded `_DECIDER_RULES` + `_PIXI_CONNECTIONS` and returns one of `whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`; the existing LLM decider is used only when the heuristic is uncertain. |
+| **The orchestrator plans and verifies.** | `orchestrator.py` classifies structured categories, gathers context, detects clarification/approval needs, builds an explicit plan, selects a reasoning tier, dispatches to specialists and verifies the result before marking a task `completed`. Task state is in-memory only. |
+| **Nothing is claimed without verification.** | Tasks move through `received → planning → awaiting_confirmation → running → verifying → completed` (or `failed` / `cancelled`); `verify_outcome()` must pass before completion, and cancellations never report success. |
 | **Direct channels stay direct.** | WhatsApp and Spotify commands are handled by their bridges/APIs — never through screen control. |
 | **Only the manager delegates.** | `agent.respond()` checks `is_manager(main)`. Other characters simply reply in their own persona and session. |
 | **The manager does not do delegated work.** | The Director prompt (`_director_decide`) returns `{action, target, task, reply}`. For `assign`, the manager picks a teammate and enqueues the task. |
@@ -559,7 +654,7 @@ sequenceDiagram
     autonumber
     actor U as User
     participant UI as PIXI UI / WhatsApp
-    participant D as Decider session
+    participant D as Decider / Orchestrator
     participant Direct as Direct handler
     participant M as Manager (Director session)
     participant W as Character worker (own session)
@@ -569,7 +664,8 @@ sequenceDiagram
         Note over U,Direct: Example 1 — "Tell Ali I'll be late"
         U->>UI: message
         UI->>D: POST /api/route
-        D-->>UI: WHATSAPP
+        D->>D: classify + plan (heuristic, LLM fallback if uncertain)
+        D-->>UI: WHATSAPP + orchestrator metadata
         UI->>Direct: route = whatsapp
         Direct-->>U: sent via WhatsApp bridge + reply
     end
@@ -578,6 +674,7 @@ sequenceDiagram
         Note over U,W: Example 2 — "Research this and write a summary"
         U->>UI: message
         UI->>D: POST /api/route
+        D->>D: classify + plan + verify result lifecycle
         D-->>UI: TASK
         UI->>M: POST /api/chat (route = task)
         M->>DB: load manager persona + director context
@@ -594,6 +691,7 @@ sequenceDiagram
         Note over U,W: Example 3 — PC control ("Open Calculator and calculate 1 + 1")
         U->>UI: message
         UI->>D: POST /api/route
+        D->>D: classify + plan + verify result lifecycle
         D-->>UI: PC_CONTROL
         UI->>M: POST /api/chat (route = pc_control)
         M->>W: assign to best free worker
@@ -618,7 +716,7 @@ sequenceDiagram
 | Area | What you get |
 | --- | --- |
 | **Characters** | Create characters from a brief or a photo; each gets generated poses, profile art, voice, greeting lines, mood-aware replies, and its own session. |
-| **Decider routing** | Six routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with hard-coded connections and model fallback. |
+| **Decider routing & orchestration** | Six public routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with heuristic-first classification, LLM decider fallback, structured categories, explicit plans, reasoning-tier selection, approval/clarification handling, in-memory task lifecycle tracking, result verification and cancellation. |
 | **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. Worker outputs are shown to the user and recorded in the manager's shared `team` context so follow-ups keep the teammate's result. |
 | **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box (New mode), the rendered office floor (Character Workspace), or the AR map card; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry, embeds them in the active mode's app area when possible, and clamps Freefall input to the rendered app-area bounds in all three modes. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
@@ -1101,7 +1199,8 @@ PIXI/
 └─ pixi/
    ├─ app/                         ← FastAPI backend
    │  ├─ main.py                   ← HTTP + WebSocket API, WhatsApp pipeline, startup
-   │  ├─ agent.py                  ← brain: decider, sessions, manager/director, workers, models
+   │  ├─ agent.py                  ← brain: decider orchestration, sessions, manager/director, workers, models
+   │  ├─ orchestrator.py           ← central request coordination: categories, plans, lifecycle, approvals, specialists, verification
    │  ├─ tools.py                  ← PC tool dispatch + cleanup loop
    │  ├─ db.py                     ← SQLite storage (personas, turns, memories, settings)
    │  ├─ memory.py                 ← transcript sessions + memory recall/chunking
@@ -1141,6 +1240,7 @@ PIXI/
    │  ├─ freefall/                 ← Freefall app data + screenshots
    │  ├─ freefall_runs/            ← Freefall run logs and artifacts
    │  └─ session_context/<key>/    ← generated rules.md + context.md per brain session
+   ├─ tests/                       ← unit tests (orchestrator, voice upgrade)
    ├─ requirements.txt
    ├─ package.json                 ← Electron + WhatsApp bridge dependencies
    ├─ run.cmd / run.ps1            ← Windows launcher
@@ -1151,9 +1251,12 @@ PIXI/
 
 ## Version
 
-**PIXI Version: 5.2.0**
+**PIXI Version: 5.2.1**
 
 - Local-first desktop AI companion for Windows
+- Central orchestration layer: heuristic-first routing with LLM fallback, structured
+  categories, explicit plans, task lifecycle and approvals, reasoning-tier selection,
+  specialist dispatch over existing integrations, verified results and cancellation
 - Full AR / VR HUD mode with navigation, map search, compass, voice, phone sensors
   and embedded app box
 - Voice input upgrade: audio validation, 16 kHz normalization, optional Silero VAD
