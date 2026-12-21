@@ -108,6 +108,20 @@
           <label class="field color-field"><span>Accent</span><input id="ob-color" type="color" value="#22d3ee" /></label>
           <label class="field grow"><span>Voice</span><select id="ob-voice"></select></label>
         </div>
+        <div class="voice-shaping" id="ob-voice-shaping">
+          <div class="voice-shaping-head">
+            <span class="voice-shaping-title">Voice tone &amp; pitch</span>
+            <button class="btn ghost tiny" id="ob-voice-preview" type="button">Preview voice</button>
+          </div>
+          <div class="voice-presets" id="ob-voice-presets"></div>
+          <div class="row voice-controls">
+            <label class="field grow"><span>Tone</span><select id="ob-tone"></select></label>
+            <label class="field grow voice-pitch-field"><span>Pitch <b id="ob-pitch-value">+0 Hz</b></span>
+              <input id="ob-pitch" type="range" min="-24" max="24" step="1" value="0" />
+            </label>
+          </div>
+          <p class="muted small voice-shaping-desc" id="ob-tone-desc"></p>
+        </div>
         <div class="avatar-picker">
           <div class="avatar-picker-head"><span>Avatar</span><span class="muted small">Same 2D game style for every character</span></div>
           <div class="avatar-gallery" id="ob-avatar-gallery"></div>
@@ -825,6 +839,20 @@
         <label class="field grow"><span>Voice <em class="muted">(plays a demo on selection)</em></span>
           <select id="p-voice"></select>
         </label>
+      </div>
+      <div class="voice-shaping" id="p-voice-shaping">
+        <div class="voice-shaping-head">
+          <span class="voice-shaping-title">Voice tone &amp; pitch</span>
+          <button class="btn ghost tiny" id="p-voice-preview" type="button">Preview voice</button>
+        </div>
+        <div class="voice-presets" id="p-voice-presets"></div>
+        <div class="row voice-controls">
+          <label class="field grow"><span>Tone</span><select id="p-tone"></select></label>
+          <label class="field grow voice-pitch-field"><span>Pitch <b id="p-pitch-value">+0 Hz</b></span>
+            <input id="p-pitch" type="range" min="-24" max="24" step="1" value="0" />
+          </label>
+        </div>
+        <p class="muted small voice-shaping-desc" id="p-tone-desc"></p>
       </div>
       <div class="avatar-picker">
         <div class="avatar-picker-head">

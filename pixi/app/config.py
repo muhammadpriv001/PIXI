@@ -58,7 +58,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 APP_NAME = "PIXI"
-VERSION = "5.2.1"
+VERSION = "5.2.3"
 PORT = int(os.environ.get("PIXI_PORT") or os.environ.get("AURA_PORT") or "8765")
 HOST = os.environ.get("PIXI_HOST") or os.environ.get("AURA_HOST") or "127.0.0.1"
 
@@ -171,6 +171,19 @@ STT_CONFIDENCE_THRESHOLD = _env_float("PIXI_STT_CONFIDENCE_THRESHOLD", 0.6)
 # Optional user-defined terms, comma-separated.  Entries may be plain terms
 # ("MyProject") or "Term=alias1|alias2" for safe alias normalisation.
 STT_VOCABULARY = [t.strip() for t in os.environ.get("PIXI_STT_VOCABULARY", "").split(",") if t.strip()]
+
+# --------------------------------------------------------------------------- #
+# Text-to-speech orchestration (existing Edge TTS primary; Fish/SAPI optional)
+# --------------------------------------------------------------------------- #
+TTS_PROVIDER = (os.environ.get("PIXI_TTS_PROVIDER", "auto") or "auto").strip().lower()
+TTS_DEFAULT_LANGUAGE = (os.environ.get("PIXI_TTS_DEFAULT_LANGUAGE", "en") or "en").strip().lower()
+# Total spoken characters per reply (long replies are streamed in sentence chunks).
+TTS_MAX_CHARS = _env_int("PIXI_TTS_MAX_CHARS", 4000)
+# Target sentence/beat size for streaming TTS chunks.
+TTS_CHUNK_CHARS = _env_int("PIXI_TTS_CHUNK_CHARS", 180)
+TTS_EDGE_TIMEOUT = _env_float("PIXI_TTS_EDGE_TIMEOUT", 10.0)
+TTS_FISH_TIMEOUT = _env_float("PIXI_TTS_FISH_TIMEOUT", 20.0)
+TTS_CACHE_MAX_FILES = _env_int("PIXI_TTS_CACHE_MAX_FILES", 500)
 
 # Agent S3 whole-PC control runtime: upstream ``gui-agents`` installed in its
 # own virtualenv under agent_s_runtime/.  Its planner and grounding models talk
