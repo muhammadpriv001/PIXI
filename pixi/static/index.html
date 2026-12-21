@@ -731,6 +731,22 @@
         <input id="memory-search" placeholder="Search memories" />
         <button class="icon-btn" id="memory-add" title="Add a memory"></button>
       </div>
+      <div class="memory-filters">
+        <select id="memory-category-filter" title="Filter by category">
+          <option value="">All categories</option>
+          <option value="semantic">Facts</option>
+          <option value="episodic">Events</option>
+          <option value="procedural">How-to</option>
+          <option value="prospective">Promises</option>
+          <option value="working">Working</option>
+        </select>
+        <label class="mem-check"><input type="checkbox" id="memory-show-archived"> Archived</label>
+        <label class="mem-check"><input type="checkbox" id="memory-show-superseded"> Superseded</label>
+      </div>
+      <div class="memory-embed-row">
+        <span class="muted small" id="memory-embed-info"></span>
+        <button class="btn ghost mem-reindex" id="memory-reindex" title="Rebuild local embeddings">Reindex</button>
+      </div>
       <div id="memory-list" class="memory-list"></div>
       <div class="row end"><button class="btn ghost" id="memory-chunk">Compress old history</button></div>
       <p class="muted small">Keeps what matters, clears the noise. Everything stays on this PC.</p>

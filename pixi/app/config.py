@@ -198,5 +198,48 @@ HOME = Path.home()
 SAFE_ROOTS = [HOME, ROOT]
 
 
+# --------------------------------------------------------------------------- #
+# Long-term memory: hybrid retrieval + optional local embeddings
+# --------------------------------------------------------------------------- #
+# Auto: use local Sentence Transformers when installed, otherwise FTS5-only.
+# Set PIXI_EMBEDDINGS=off to force FTS5-only or =on to require embeddings.
+MEMORY_EMBEDDINGS_MODE = (os.environ.get("PIXI_EMBEDDINGS", "auto") or "auto").strip().lower()
+MEMORY_EMBEDDINGS_ENABLED = MEMORY_EMBEDDINGS_MODE not in ("0", "off", "false", "no", "disabled")
+MEMORY_EMBEDDINGS_REQUIRED = MEMORY_EMBEDDINGS_MODE in ("1", "on", "true", "yes", "required")
+# Any Sentence Transformers model id or a local directory path.
+MEMORY_EMBEDDING_MODEL = (os.environ.get("PIXI_EMBEDDING_MODEL")
+                          or "sentence-transformers/all-MiniLM-L6-v2").strip()
+MEMORY_EMBEDDING_CACHE_DIR = MODELS / "embeddings"
+MEMORY_EMBEDDING_DEVICE = os.environ.get("PIXI_EMBEDDING_DEVICE", "").strip() or "cpu"
+MEMORY_EMBEDDING_HASH_DIM = _env_int("PIXI_EMBEDDING_HASH_DIM", 256)
+MEMORY_EMBEDDING_LOCAL_ONLY = (os.environ.get("PIXI_EMBEDDING_LOCAL_ONLY", "0").strip().lower()
+                               in ("1", "true", "yes", "on"))
+MEMORY_SEMANTIC_MIN_SIM = _env_float("PIXI_MEMORY_SEMANTIC_MIN_SIM", 0.35)
+MEMORY_SIMILAR_THRESHOLD = _env_float("PIXI_MEMORY_SIMILAR_THRESHOLD", 0.93)
+MEMORY_SIMILAR_JACCARD = _env_float("PIXI_MEMORY_SIMILAR_JACCARD", 0.85)
+
+# Hybrid retrieval score weights (normalized by their sum at runtime).
+MEMORY_W_LEXICAL = _env_float("PIXI_MEMORY_W_LEXICAL", 0.40)
+MEMORY_W_SEMANTIC = _env_float("PIXI_MEMORY_W_SEMANTIC", 0.28)
+MEMORY_W_IMPORTANCE = _env_float("PIXI_MEMORY_W_IMPORTANCE", 0.16)
+MEMORY_W_RECENCY = _env_float("PIXI_MEMORY_W_RECENCY", 0.09)
+MEMORY_W_USAGE = _env_float("PIXI_MEMORY_W_USAGE", 0.07)
+MEMORY_RECENCY_HALF_LIFE_DAYS = _env_float("PIXI_MEMORY_RECENCY_HALF_LIFE_DAYS", 90.0)
+# Shared (persona_id is NULL) memories are visible to every persona; set to 1
+# to also retrieve memories owned by other personas.
+MEMORY_SHARED_ACROSS_PERSONAS = (os.environ.get("PIXI_MEMORY_SHARED_ACROSS_PERSONAS", "0").strip().lower()
+                                 in ("1", "true", "yes", "on"))
+
+# Compact context package budget (characters) for prompts.
+MEMORY_CONTEXT_MAX_CHARS = _env_int("PIXI_MEMORY_CONTEXT_MAX_CHARS", 1800)
+MEMORY_CONTEXT_ITEM_CHARS = _env_int("PIXI_MEMORY_CONTEXT_ITEM_CHARS", 260)
+MEMORY_CONTEXT_MAX_PER_SECTION = _env_int("PIXI_MEMORY_CONTEXT_MAX_PER_SECTION", 5)
+# Max memories embedded/written per recall call when backfilling vectors.
+MEMORY_EMBED_BATCH_LIMIT = _env_int("PIXI_MEMORY_EMBED_BATCH_LIMIT", 16)
+
+BACKUPS = ROOT / "backups"
+BACKUPS.mkdir(parents=True, exist_ok=True)
+
+
 def safe_roots() -> list[Path]:
     return [p.resolve() for p in SAFE_ROOTS]

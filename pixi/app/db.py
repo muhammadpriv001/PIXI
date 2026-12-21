@@ -7,13 +7,19 @@ offline recall without a vector service.
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
 from typing import Any, Iterator
 
+from . import config
 from .config import DB_PATH
+
+# Bump when adding a versioned migration below.  Fresh databases get the full
+# schema from SCHEMA; existing databases are upgraded safely in init().
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 pragma journal_mode = wal;
@@ -105,10 +111,46 @@ create table if not exists memories (
   created_at integer not null,
   last_used_at integer,
   use_count integer not null default 0,
-  archived integer not null default 0
+  archived integer not null default 0,
+  -- v1 (memory upgrade): category is the five-category taxonomy; kind stays
+  -- for backward compatibility with existing callers.
+  category text not null default 'semantic',
+  provenance text not null default 'extracted',
+  confidence real not null default 0.6,
+  updated_at integer not null default 0,
+  expires_at integer,
+  superseded_by integer,
+  archived_reason text not null default ''
 );
 create index if not exists memories_persona on memories(persona_id, archived);
 create index if not exists memories_importance on memories(importance desc);
+-- Indexes on newer columns (category, superseded_by) are created by the
+-- versioned migration so legacy databases without those columns still load.
+
+-- Local vector store for optional semantic recall (one row per memory/model).
+create table if not exists memory_embeddings (
+  memory_id integer primary key references memories(id) on delete cascade,
+  model text not null,
+  dim integer not null,
+  vector blob not null,
+  created_at integer not null
+);
+create index if not exists memory_embeddings_model on memory_embeddings(model);
+
+create table if not exists schema_migrations (
+  version integer primary key,
+  applied_at integer not null,
+  note text not null default ''
+);
+
+-- Persisted orchestrator task snapshots (survive restarts; capped in code).
+create table if not exists orchestrator_tasks (
+  id text primary key,
+  data text not null,
+  created_at real not null,
+  updated_at real not null
+);
+create index if not exists orchestrator_tasks_created on orchestrator_tasks(created_at desc);
 
 create virtual table if not exists memories_fts using fts5(
   text, summary, content='memories', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
@@ -363,9 +405,194 @@ def connect() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+# --------------------------------------------------------------------------- #
+# Safe, versioned migrations
+# --------------------------------------------------------------------------- #
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    row = conn.execute(
+        "select 1 from sqlite_master where type='table' and name=?", (name,)
+    ).fetchone()
+    return row is not None
+
+
+def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    try:
+        return {r[1] for r in conn.execute(f"pragma table_info({table})").fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+def _schema_version(conn: sqlite3.Connection) -> int:
+    if not _table_exists(conn, "schema_migrations"):
+        return 0
+    row = conn.execute("select coalesce(max(version), 0) from schema_migrations").fetchone()
+    return int(row[0] or 0)
+
+
+def _backup_before_migration(version: int) -> str:
+    """Copy the database (via SQLite's backup API, WAL-safe) before ALTERs."""
+    try:
+        if not os.path.exists(DB_PATH) or os.path.getsize(DB_PATH) == 0:
+            return ""
+        backups = getattr(config, "BACKUPS", None)
+        if backups is None:
+            return ""
+        backups.mkdir(parents=True, exist_ok=True)
+        target = backups / f"pixi-pre-v{SCHEMA_VERSION}-from-v{version}-{time.strftime('%Y%m%d-%H%M%S')}.db"
+        if target.exists():
+            target = target.with_name(target.stem + f"-{uuid.uuid4().hex[:6]}.db")
+        src = sqlite3.connect(DB_PATH, timeout=30)
+        try:
+            dst = sqlite3.connect(str(target))
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+        return str(target)
+    except Exception:
+        # A failed backup must not corrupt or block the database; migration
+        # steps are individually idempotent so next start can retry safely.
+        return ""
+
+
+def _migrate_v1_memories(conn: sqlite3.Connection) -> None:
+    """Memory upgrade: category/provenance/confidence/expiry/supersession."""
+    cols = _columns(conn, "memories")
+    additions = [
+        ("category", "text not null default 'semantic'"),
+        ("provenance", "text not null default 'extracted'"),
+        ("confidence", "real not null default 0.6"),
+        ("updated_at", "integer not null default 0"),
+        ("expires_at", "integer"),
+        ("superseded_by", "integer"),
+        ("archived_reason", "text not null default ''"),
+    ]
+    for name, ddl in additions:
+        if name not in cols:
+            conn.execute(f"alter table memories add column {name} {ddl}")
+    conn.execute(
+        "create index if not exists memories_category on memories(category, archived)"
+    )
+    conn.execute(
+        "create index if not exists memories_superseded on memories(superseded_by)"
+    )
+    conn.execute(
+        """create table if not exists memory_embeddings (
+             memory_id integer primary key references memories(id) on delete cascade,
+             model text not null,
+             dim integer not null,
+             vector blob not null,
+             created_at integer not null
+           )"""
+    )
+    conn.execute(
+        "create index if not exists memory_embeddings_model on memory_embeddings(model)"
+    )
+    conn.execute(
+        """create table if not exists schema_migrations (
+             version integer primary key,
+             applied_at integer not null,
+             note text not null default ''
+           )"""
+    )
+    # Backfill category from the legacy kind without deleting or rewriting text.
+    kind_case = (
+        "case lower(coalesce(kind,'')) "
+        "when 'event' then 'episodic' "
+        "when 'promise' then 'prospective' "
+        "when 'reminder' then 'prospective' "
+        "when 'intention' then 'prospective' "
+        "when 'followup' then 'prospective' "
+        "when 'workflow' then 'procedural' "
+        "when 'procedure' then 'procedural' "
+        "when 'instruction' then 'procedural' "
+        "when 'skill' then 'procedural' "
+        "when 'task' then 'working' "
+        "when 'working' then 'working' "
+        "when 'interaction' then 'episodic' "
+        "when 'note' then 'semantic' "
+        "else 'semantic' end"
+    )
+    # condition is written so an interrupted migration can safely resume.
+    conn.execute(
+        f"""update memories set category = {kind_case}
+            where category is null or category = ''
+               or (category = 'semantic' and lower(coalesce(kind,'')) in (
+                    'event','promise','reminder','intention','followup','workflow',
+                    'procedure','instruction','skill','task','working','interaction'))"""
+    )
+    prov_case = (
+        "case lower(coalesce(source,'')) "
+        "when 'user' then 'explicit' "
+        "when 'explicit' then 'explicit' "
+        "when 'assistant' then 'explicit' "
+        "when 'digest' then 'extracted' "
+        "when 'chat' then 'extracted' "
+        "when 'extracted' then 'extracted' "
+        "when 'ai' then 'inferred' "
+        "when 'inferred' then 'inferred' "
+        "when 'import' then 'imported' "
+        "when 'imported' then 'imported' "
+        "else 'extracted' end"
+    )
+    conn.execute(f"update memories set provenance = {prov_case} where provenance is null or provenance = '' or provenance = 'extracted'")
+    conn.execute(
+        """update memories set confidence = case provenance
+             when 'explicit' then 0.85
+             when 'inferred' then 0.4
+             else confidence end
+           where confidence = 0.6"""
+    )
+    conn.execute("update memories set updated_at = coalesce(nullif(updated_at,0), created_at)")
+
+
+def _migrate_v2_orchestrator_tasks(conn: sqlite3.Connection) -> None:
+    """Persist orchestrator task snapshots across restarts."""
+    conn.execute(
+        """create table if not exists orchestrator_tasks (
+             id text primary key,
+             data text not null,
+             created_at real not null,
+             updated_at real not null
+           )"""
+    )
+    conn.execute(
+        "create index if not exists orchestrator_tasks_created on orchestrator_tasks(created_at desc)"
+    )
+
+
+MIGRATIONS: list[tuple[int, str, Any]] = [
+    (1, "memory categories, provenance, expiry, supersession, embeddings", _migrate_v1_memories),
+    (2, "persisted orchestrator task snapshots", _migrate_v2_orchestrator_tasks),
+]
+
+
+def _apply_migrations(conn: sqlite3.Connection, current: int) -> list[int]:
+    applied: list[int] = []
+    for version, note, fn in MIGRATIONS:
+        if version <= current:
+            continue
+        fn(conn)
+        conn.execute(
+            "insert or replace into schema_migrations(version, applied_at, note) values(?,?,?)",
+            (version, now(), note),
+        )
+        conn.commit()
+        applied.append(version)
+    return applied
+
+
 def init() -> None:
     with connect() as conn:
+        existing_memories = _table_exists(conn, "memories")
+        current_version = _schema_version(conn)
+        if existing_memories and current_version < SCHEMA_VERSION:
+            _backup_before_migration(current_version)
         conn.executescript(SCHEMA)
+        if current_version < SCHEMA_VERSION:
+            _apply_migrations(conn, current_version)
         # migrations for existing DBs
         cols = {r["name"] for r in conn.execute("pragma table_info(personas)").fetchall()}
         if "avatar_img" not in cols:
@@ -620,7 +847,7 @@ def remember_user(text: str, kind: str = "fact",
         cur = conn.execute(
             """insert into user_memories(uid,kind,text,summary,importance,source,tags,created_at)
                values(?,?,?,?,?,?,?,?)""",
-            (db.uid(), kind, text, text[:160], importance, source,
+            (uid(), kind, text, text[:160], importance, source,
              json.dumps(tags or [], ensure_ascii=False), now()),
         )
         return {"id": int(cur.lastrowid), "duplicate": False}

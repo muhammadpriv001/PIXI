@@ -905,9 +905,26 @@ body.classic .orb-copy { display: flex; }
 .search-row { display: flex; gap: 7px; }
 .memory-list { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow-y: auto; }
 .memory-item { position: relative; border: 1px solid var(--line); border-radius: 9px; padding: 8px 30px 8px 10px; background: rgba(8, 22, 32, 0.6); font-size: 12px; line-height: 1.5; }
-.memory-item .kind { font-size: 9px; color: var(--accent); letter-spacing: 0.08em; margin-bottom: 3px; text-transform: uppercase; }
+.memory-item .kind { font-size: 9px; color: var(--accent); letter-spacing: 0.08em; margin-bottom: 3px; text-transform: uppercase; display: flex; flex-wrap: wrap; gap: 4px; align-items: center; }
 .memory-item .del { position: absolute; top: 6px; right: 6px; border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 11px; }
 .memory-item .del:hover { color: var(--danger); }
+.memory-item .mem-badge { font-size: 8.5px; letter-spacing: 0.06em; padding: 2px 6px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); text-transform: uppercase; }
+.memory-item .mem-badge.cat { color: var(--accent); border-color: rgba(34, 211, 238, 0.35); }
+.memory-item .mem-badge.inferred { color: var(--m-amber, #ffd98a); border-color: rgba(255, 217, 138, 0.4); }
+.memory-item .mem-badge.archived { color: #a9b5ad; border-color: rgba(169, 181, 173, 0.3); }
+.memory-item .mem-badge.superseded { color: #fca5a5; border-color: rgba(252, 165, 165, 0.35); }
+.memory-item .mem-text { word-break: break-word; }
+.memory-item.is-archived { opacity: 0.62; }
+.memory-item .mem-tags { margin-top: 3px; font-size: 10px; color: var(--muted); }
+.memory-item .mem-actions { display: flex; gap: 4px; margin-top: 5px; flex-wrap: wrap; }
+.memory-item .mem-actions button { border: 1px solid var(--line); background: rgba(8, 22, 32, 0.6); color: var(--muted); border-radius: 6px; padding: 2px 7px; font-size: 10px; cursor: pointer; }
+.memory-item .mem-actions button:hover { color: var(--accent); border-color: rgba(34, 211, 238, 0.35); }
+.memory-item .mem-actions button.danger:hover { color: var(--danger); border-color: rgba(248, 113, 113, 0.4); }
+.memory-filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.memory-filters select { flex: 1; min-width: 120px; }
+.memory-filters .mem-check { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--muted); cursor: pointer; white-space: nowrap; }
+.memory-embed-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.memory-embed-row .mem-reindex { padding: 3px 8px; font-size: 10px; }
 .skills-list { display: flex; flex-direction: column; gap: 8px; }
 .skill-item { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: rgba(8, 22, 32, 0.55); }
 .skill-item h4 { margin: 0 0 5px; font-size: 12px; color: #baf0ff; letter-spacing: 0.03em; }

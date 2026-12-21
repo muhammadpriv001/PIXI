@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-5.2.1-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-5.2.2-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -50,22 +50,23 @@ PIXI Version 5.1.0 incorporates several design ideas from [Jarvis](https://githu
 ## Table of Contents
 
 1. [What is PIXI?](#what-is-pixi)
-2. [What's new in Version 5.2.1](#whats-new-in-version-521)
-3. [What's new in Version 5.2.0](#whats-new-in-version-520)
-4. [What's new in Version 5.0.0](#whats-new-in-version-500)
-5. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
-6. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
-7. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
-8. [Features](#features)
-9. [AR / VR HUD mode](#ar--vr-hud-mode)
-10. [Desktop automation with Freefall](#desktop-automation-with-freefall)
-11. [Install & run on Windows](#install--run-on-windows)
-12. [Configuration](#configuration)
-13. [First run](#first-run)
-14. [Useful commands](#useful-commands)
-15. [Troubleshooting](#troubleshooting)
-16. [Project layout](#project-layout)
-17. [Version](#version)
+2. [What's new in Version 5.2.2](#whats-new-in-version-522)
+3. [What's new in Version 5.2.1](#whats-new-in-version-521)
+4. [What's new in Version 5.2.0](#whats-new-in-version-520)
+5. [What's new in Version 5.0.0](#whats-new-in-version-500)
+6. [The PIXI brain — how it thinks](#the-pixi-brain--how-it-thinks)
+7. [Sessions — one independent brain per role and character](#sessions--one-independent-brain-per-role-and-character)
+8. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
+9. [Features](#features)
+10. [AR / VR HUD mode](#ar--vr-hud-mode)
+11. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+12. [Install & run on Windows](#install--run-on-windows)
+13. [Configuration](#configuration)
+14. [First run](#first-run)
+15. [Useful commands](#useful-commands)
+16. [Troubleshooting](#troubleshooting)
+17. [Project layout](#project-layout)
+18. [Version](#version)
 
 ---
 
@@ -96,6 +97,113 @@ routing brain, a manager, and isolated worker brains.
   fallback when Freefall is unavailable.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
+
+---
+
+## What's new in Version 5.2.2
+
+Version 5.2.2 finalizes the **long-term memory upgrade** and closes the limitations
+reported after 5.2.0/5.2.1: memory management now has complete frontend-facing API
+endpoints and UI controls, embeddings work offline without extra packages, contradiction
+detection catches value changes and negation updates, and orchestrator tasks persist
+across restarts.
+
+### 🧠 Memory system (`pixi/app/memory.py`, `pixi/app/db.py`)
+
+- **Five memory categories:** `semantic` (facts), `episodic` (events), `procedural`
+  (how-to), `prospective` (promises/intentions) and `working` (current task context).
+- **Provenance & quality:** every memory records `explicit`, `extracted`, `inferred`
+  or `imported` provenance plus confidence, importance, tags, summary, optional expiry
+  and usage metadata. Inferred memories are capped (importance/confidence ≤ 0.5),
+  treated as "AI-inferred, unconfirmed" in prompts/context, and can never supersede an
+  explicit user fact.
+- **Hybrid retrieval:** FTS5 lexical search + local vector similarity + importance,
+  recency, usage and persona factors, with per-result explanations. Duplicate memories
+  are consolidated, superseded facts stay inspectable as history (`superseded_by`) and
+  excluded from default recall.
+- **Compact context builder:** deduplicated, sectioned, character-budgeted context
+  (relevant memories, open promises, current projects, preferences, recent events,
+  working memory, durable facts) injected into agent prompts.
+- **Versioned migrations with backups:** `db.init()` backs up existing SQLite databases
+  before structural changes, preserves memories/turns/FTS5, and applies idempotent
+  migrations (`schema_migrations`). Never deletes memories.
+
+### 🔎 Local embeddings that work out of the box (`pixi/app/embeddings.py`)
+
+- **Optional Sentence Transformers** (`sentence-transformers`) is still supported for
+  full semantic embeddings and loaded lazily when installed.
+- **Built-in hashing embedder fallback:** when the optional package is missing or a
+  model fails to load, PIXI automatically uses a dependency-free local hashing embedder
+  (word stems, bigrams and character n-grams, normalized vectors stored as float32
+  blobs in SQLite `memory_embeddings`). No cloud API, no downloads and no extra
+  packages are required.
+- **Modes:** `PIXI_EMBEDDINGS=auto` (default: ST if available, else hashing),
+  `local`/`hash`/`builtin` (always hashing), `required`/`on`/`sentence` (require ST;
+  fails soft without it) and `off` (FTS5-only).
+- `GET /api/memory/embeddings/status` reports the resolved backend/model and
+  embedded/missing counts; `POST /api/memory/embeddings/reindex` backfills vectors.
+
+### 🔁 Improved contradiction / supersede detection
+
+- Detects **state changes** (change cues), **negation polarity changes**
+  ("I like tea" → "I do not like tea") and **same-frame value changes**
+  ("favorite color is teal" → "... navy", "prefers dark mode" → "... light mode",
+  "uses Groq for PIXI" → "... OpenRouter for PIXI").
+- Avoids common false positives: compatible double-negations, additive value
+  extensions and different predicate frames ("favorite color" vs "favorite food") do
+  not supersede each other.
+- Still a deterministic heuristic (plus optional embeddings), not a truth oracle:
+  nuanced statements may be missed or flagged, and history is always preserved so
+  superseded facts remain recoverable.
+
+### 💾 Orchestrator task persistence (`pixi/app/orchestrator.py`)
+
+- Tasks are now persisted to SQLite (`orchestrator_tasks`, schema migration v2) on
+  create/update/step/cancel/complete; the 200 most recent snapshots are restored at
+  startup. `GET /api/orchestrator/tasks` and `POST /api/orchestrator/cancel` now see
+  tasks after a restart. Persistence is best-effort so orchestration still works if
+  the database is unavailable.
+- Specialist execution still depends on the existing integrations and their
+  availability (OpenCode, Freefall, WhatsApp bridge, network providers).
+
+### 🖥️ Memory panel UI (`pixi/static/`)
+
+- Memory cards now show category, provenance (with an unconfirmed warning for
+  inferred memories), kind, importance, confidence, tags, timestamp and
+  archived/superseded state.
+- Added category filter, "Archived" and "Superseded" toggles, importance +/− buttons,
+  Archive/Restore and Delete actions, plus an embeddings index status line with a
+  **Reindex** button.
+- Notes view only lists active (non-archived) notes.
+
+### 🔌 Memory API surface (`pixi/app/main.py`)
+
+`GET/POST /api/memory`, `GET/PATCH/PUT/DELETE /api/memory/{id}`,
+`GET /api/memory/recall`, `GET /api/memory/similar`,
+`GET /api/memory/embeddings/status`, `POST /api/memory/embeddings/reindex`,
+`POST /api/memory/{id}/archive`, `POST /api/memory/{id}/importance`,
+`GET/POST /api/memory/intentions`, `POST /api/memory/intentions/{id}/resolve`,
+`POST /api/memory/chunk`. Existing endpoints and auth behavior are preserved.
+
+### 🧪 Tests
+
+`pixi/tests/test_memory_upgrade.py`, `pixi/tests/test_memory_api.py`,
+`pixi/tests/test_orchestrator.py` and `pixi/tests/test_voice_upgrade.py`.
+Run from `pixi/`:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -v
+```
+
+### ⚠️ Limitations
+
+- The built-in hashing embedder provides dependency-free lexical/vector similarity,
+  not full neural semantic understanding; install `sentence-transformers` (or point
+  `PIXI_EMBEDDING_MODEL` at a local model) for true semantic embeddings.
+- Contradiction/supersede detection remains heuristic; review superseded history if a
+  nuanced update is misclassified.
+- Orchestrator task persistence is local SQLite only; in-flight work is not resumed
+  after restart (completed/cancelled/failed snapshots are restored).
 
 ---
 
@@ -178,7 +286,8 @@ All 43 tests pass (22 orchestrator + 21 existing voice-upgrade tests).
 
 ### ⚠️ Limitations
 
-- Orchestrator tasks are **in-memory only** and do not persist across restarts.
+- Orchestrator tasks were **in-memory only** in 5.2.1 and did not persist across
+  restarts (fixed in 5.2.2 with SQLite persistence).
 - The orchestrator is a lightweight coordinator, not a full multi-agent framework;
   complex planning remains heuristic-driven.
 - Specialist execution still depends on the existing integrations and their own
@@ -521,7 +630,7 @@ Decider Brain ── OpenCode session: decider
 | Rule | What it means in code |
 | --- | --- |
 | **The decider only classifies.** | `agent.decide_route(text)` delegates to `orchestrator.route_request()`, which resolves clear inputs heuristically using the hard-coded `_DECIDER_RULES` + `_PIXI_CONNECTIONS` and returns one of `whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`; the existing LLM decider is used only when the heuristic is uncertain. |
-| **The orchestrator plans and verifies.** | `orchestrator.py` classifies structured categories, gathers context, detects clarification/approval needs, builds an explicit plan, selects a reasoning tier, dispatches to specialists and verifies the result before marking a task `completed`. Task state is in-memory only. |
+| **The orchestrator plans and verifies.** | `orchestrator.py` classifies structured categories, gathers context, detects clarification/approval needs, builds an explicit plan, selects a reasoning tier, dispatches to specialists and verifies the result before marking a task `completed`. Task state is persisted locally in `orchestrator_tasks` (last 200 snapshots restored at startup). |
 | **Nothing is claimed without verification.** | Tasks move through `received → planning → awaiting_confirmation → running → verifying → completed` (or `failed` / `cancelled`); `verify_outcome()` must pass before completion, and cancellations never report success. |
 | **Direct channels stay direct.** | WhatsApp and Spotify commands are handled by their bridges/APIs — never through screen control. |
 | **Only the manager delegates.** | `agent.respond()` checks `is_manager(main)`. Other characters simply reply in their own persona and session. |
@@ -716,7 +825,8 @@ sequenceDiagram
 | Area | What you get |
 | --- | --- |
 | **Characters** | Create characters from a brief or a photo; each gets generated poses, profile art, voice, greeting lines, mood-aware replies, and its own session. |
-| **Decider routing & orchestration** | Six public routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with heuristic-first classification, LLM decider fallback, structured categories, explicit plans, reasoning-tier selection, approval/clarification handling, in-memory task lifecycle tracking, result verification and cancellation. |
+| **Decider routing & orchestration** | Six public routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with heuristic-first classification, LLM decider fallback, structured categories, explicit plans, reasoning-tier selection, approval/clarification handling, persisted local task lifecycle tracking (SQLite `orchestrator_tasks`), result verification and cancellation. |
+| **Long-term memory** | Five categories, provenance/quality controls, hybrid FTS5 + local embedding retrieval (optional Sentence Transformers, built-in offline hashing fallback), duplicate/contradiction handling with preserved history, prospective intentions, compact prompt context and a memory panel with filters/archive/importance/reindex controls. |
 | **Manager & workers** | Manager character delegates action tasks to the most suitable free teammate; per-character task queues with live progress in the UI. Worker outputs are shown to the user and recorded in the manager's shared `team` context so follow-ups keep the teammate's result. |
 | **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box (New mode), the rendered office floor (Character Workspace), or the AR map card; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry, embeds them in the active mode's app area when possible, and clamps Freefall input to the rendered app-area bounds in all three modes. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
@@ -1013,6 +1123,24 @@ Persona names are added to the contextual vocabulary automatically. The active
 STT integration remains the existing free Google Web Speech path; no paid
 speech provider is required.
 
+### Long-term memory & embeddings (optional)
+
+```env
+# auto = Sentence Transformers if installed, else built-in hashing fallback
+# local = always built-in hashing; required/on = require Sentence Transformers
+# off = FTS5-only (no embeddings)
+PIXI_EMBEDDINGS=auto
+PIXI_EMBEDDING_MODEL=sentence-transformers/all-MiniLM-L6-v2
+PIXI_EMBEDDING_DEVICE=cpu
+# Vector size for the built-in hashing fallback (32-2048)
+PIXI_EMBEDDING_HASH_DIM=256
+PIXI_EMBEDDING_LOCAL_ONLY=0
+```
+
+All modes are local; no cloud embedding API is used. Memory database migrations run
+automatically on startup with a WAL-safe backup written to `pixi/data/backups/`
+before structural changes.
+
 ### OpenCode model chain
 
 ```env
@@ -1200,10 +1328,11 @@ PIXI/
    ├─ app/                         ← FastAPI backend
    │  ├─ main.py                   ← HTTP + WebSocket API, WhatsApp pipeline, startup
    │  ├─ agent.py                  ← brain: decider orchestration, sessions, manager/director, workers, models
-   │  ├─ orchestrator.py           ← central request coordination: categories, plans, lifecycle, approvals, specialists, verification
+   │  ├─ orchestrator.py           ← central request coordination: categories, plans, persisted lifecycle, approvals, specialists, verification
    │  ├─ tools.py                  ← PC tool dispatch + cleanup loop
-   │  ├─ db.py                     ← SQLite storage (personas, turns, memories, settings)
-   │  ├─ memory.py                 ← transcript sessions + memory recall/chunking
+   │  ├─ db.py                     ← SQLite storage (personas, turns, memories, tasks, settings), versioned migrations + backups
+   │  ├─ memory.py                 ← transcript sessions, categories/provenance, hybrid recall, contradictions, intentions, compact context
+   │  ├─ embeddings.py             ← optional local Sentence Transformers + built-in offline hashing embedding fallback
    │  ├─ characters.py             ← character generation (art, poses, persona)
    │  ├─ whatsapp.py               ← WhatsApp actions, directory merge, schedules
    │  ├─ whatsapp_ws_server.py     ← WebSocket relay between UI, bridge and agent
@@ -1240,7 +1369,7 @@ PIXI/
    │  ├─ freefall/                 ← Freefall app data + screenshots
    │  ├─ freefall_runs/            ← Freefall run logs and artifacts
    │  └─ session_context/<key>/    ← generated rules.md + context.md per brain session
-   ├─ tests/                       ← unit tests (orchestrator, voice upgrade)
+   ├─ tests/                       ← unit tests (memory upgrade, memory API, orchestrator, voice upgrade)
    ├─ requirements.txt
    ├─ package.json                 ← Electron + WhatsApp bridge dependencies
    ├─ run.cmd / run.ps1            ← Windows launcher
@@ -1251,12 +1380,18 @@ PIXI/
 
 ## Version
 
-**PIXI Version: 5.2.1**
+**PIXI Version: 5.2.2**
 
 - Local-first desktop AI companion for Windows
+- Long-term memory upgrade: five categories, provenance/quality controls, hybrid FTS5 +
+  local embeddings (optional Sentence Transformers with built-in offline hashing
+  fallback), contradiction/value-change detection with preserved history, prospective
+  intentions, compact context, versioned migrations with backups, complete memory API
+  and memory panel controls
 - Central orchestration layer: heuristic-first routing with LLM fallback, structured
-  categories, explicit plans, task lifecycle and approvals, reasoning-tier selection,
-  specialist dispatch over existing integrations, verified results and cancellation
+  categories, explicit plans, persisted local task lifecycle (SQLite) and approvals,
+  reasoning-tier selection, specialist dispatch over existing integrations, verified
+  results and cancellation
 - Full AR / VR HUD mode with navigation, map search, compass, voice, phone sensors
   and embedded app box
 - Voice input upgrade: audio validation, 16 kHz normalization, optional Silero VAD

@@ -146,6 +146,50 @@ the browser's speech synthesis; speech-to-text uses the browser's recognition
 PIXI is a personal companion with real system access, not a sandbox toy. Keep
 the API key private and review approval cards before clicking.
 
+## Memory
+
+PIXI's memory layer (`app/memory.py`) stores five categories — facts, preferences,
+episodic events, projects and prospective intentions/open promises — with provenance
+(`explicit`, `extracted`, `inferred`, `imported`) and quality metadata. Recall is
+hybrid: FTS5/keyword matching plus optional local semantic embeddings (no cloud
+required), with explanations, deduplication, contradiction/supersede handling and a
+compact context builder for prompts.
+
+- **Offline embeddings with a built-in fallback.** `sentence-transformers` is
+  optional for full semantic embeddings; when absent, disabled or a model fails to
+  load, PIXI uses a dependency-free local hashing embedder (word stems, bigrams and
+  character n-grams). FTS5 recall always works. Vectors are stored locally in
+  `memory_embeddings` (model, dimension, float32 blob).
+- **Modes (`PIXI_EMBEDDINGS`):** `auto` (default: Sentence Transformers if available,
+  else hashing), `local`/`hash`/`builtin` (always hashing), `required`/`on`/`sentence`
+  (require Sentence Transformers; fails soft if missing), `off` (FTS5-only).
+- **Schema migrations are versioned.** `db.init()` backs up the SQLite database to
+  `pixi/data/backups/` before structural changes, preserves existing memories, turns,
+  FTS5 tables/triggers and never deletes memories during migration.
+- **Quality controls.** Duplicate memories are consolidated; changed facts supersede
+  older ones while keeping history (`superseded_by`); detection covers change cues,
+  negation polarity flips and same-frame value changes (e.g. "favorite color is teal"
+  → "... navy"), while avoiding additive extensions and different predicate frames.
+  Archived memories are hidden but retained; inferred memories are capped and labelled
+  unconfirmed; importance can be adjusted; expiring memories are supported.
+- **Prospective memory.** Open promises/follow-ups live in `intentions` and appear in
+  context until resolved.
+- **Memory panel UI:** category/provenance/importance/confidence badges, category,
+  archived and superseded filters, importance +/-, archive/restore/delete actions,
+  and an embeddings status line with a Reindex button.
+
+Relevant environment settings (see `.env.example`): `PIXI_EMBEDDINGS`,
+`PIXI_EMBEDDING_MODEL`, `PIXI_EMBEDDING_DEVICE`, `PIXI_EMBEDDING_HASH_DIM`,
+`PIXI_EMBEDDING_LOCAL_ONLY`, retrieval weight/threshold and
+`MEMORY_CONTEXT_MAX_CHARS` options.
+
+## Orchestrator tasks
+
+Task snapshots are persisted locally in SQLite (`orchestrator_tasks`, schema migration
+v2) on create/update/step/cancel/complete; the 200 most recent tasks are restored at
+startup. Persistence is best-effort, and in-flight work is not automatically resumed
+after a restart. Specialist execution still depends on the existing integrations.
+
 ## API surface
 
 `GET /api/state`, `GET /api/health`,
@@ -155,9 +199,15 @@ the API key private and review approval cards before clicking.
 `POST /api/chat`, `POST /api/chat/voice`, `GET /api/history`,
 `POST /api/history` (clear), `POST /api/unlock/pin`, `GET /api/world`,
 `GET /api/skills`, `POST /api/visual`, `GET /api/awareness`,
-`GET/POST/DELETE /api/memory…`, `POST /api/memory/chunk`, `GET /api/tools/runs`,
+`GET/POST /api/memory`, `GET/PATCH/PUT/DELETE /api/memory/{id}`,
+`GET /api/memory/recall`, `GET /api/memory/similar`,
+`GET /api/memory/embeddings/status`, `POST /api/memory/embeddings/reindex`,
+`POST /api/memory/{id}/archive`, `POST /api/memory/{id}/importance`,
+`GET/POST /api/memory/intentions`, `POST /api/memory/intentions/{id}/resolve`,
+`POST /api/memory/chunk`, `GET /api/tools/runs`,
 `POST /api/approvals/{id}`, `POST /api/settings`, `POST /api/settings/test`,
-`GET /api/screenshot/{name}`, `WS /ws`.
+`GET /api/screenshot/{name}`, `POST /api/route`,
+`GET /api/orchestrator/tasks`, `POST /api/orchestrator/cancel`, `WS /ws`.
 
 ## Notes
 

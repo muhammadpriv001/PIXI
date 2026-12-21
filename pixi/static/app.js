@@ -2782,11 +2782,53 @@ function renderStats(stats) {
   });
 }
 
+const MEMORY_CATEGORY_LABELS = {
+  semantic: "Fact",
+  episodic: "Event",
+  procedural: "How-to",
+  prospective: "Promise",
+  working: "Working",
+};
+const MEMORY_PROVENANCE_LABELS = {
+  explicit: "Explicit",
+  extracted: "Extracted",
+  inferred: "AI-inferred \u00b7 unconfirmed",
+  imported: "Imported",
+};
+
+function renderEmbedInfo(info) {
+  const el = $("#memory-embed-info");
+  const btn = $("#memory-reindex");
+  if (!el) return;
+  if (!info) { el.textContent = ""; return; }
+  const backend = info.backend === "sentence-transformers"
+    ? "Sentence Transformers"
+    : (info.backend === "local-hash" ? "local hashing" : "off");
+  const active = Number(info.active_memories ?? 0);
+  const embedded = Number(info.embedded_memories ?? 0);
+  let text = `Embeddings: ${backend} \u00b7 ${embedded}/${active} indexed`;
+  if (info.backend === "local-hash") text += " (built-in fallback)";
+  if (info.error && !info.available) text += ` \u00b7 ${info.error}`;
+  el.textContent = text;
+  if (btn) {
+    btn.disabled = !info.available || embedded >= active;
+    btn.title = info.available
+      ? "Index memories that do not have a vector yet"
+      : "Embeddings unavailable";
+  }
+}
+
 async function loadMemory(query = "") {
   if (!S.token) return [];
   try {
-    const res = await api(`/api/memory?persona_id=${encodeURIComponent(S.personaId || "")}&q=${encodeURIComponent(query)}&limit=200`);
+    const cat = $("#memory-category-filter")?.value || "";
+    const archived = !!$("#memory-show-archived")?.checked;
+    const superseded = !!$("#memory-show-superseded")?.checked;
+    let url = `/api/memory?persona_id=${encodeURIComponent(S.personaId || "")}&q=${encodeURIComponent(query)}&limit=200&include_archived=${archived}&include_superseded=${superseded}`;
+    if (cat) url += `&category=${encodeURIComponent(cat)}`;
+    const res = await api(url);
     renderStats(res.stats);
+    renderEmbedInfo(res.embeddings);
     const items = res.memories || [];
     const list = $("#memory-list");
     if (list) {
@@ -2796,20 +2838,71 @@ async function loadMemory(query = "") {
       } else {
         for (const m of items) {
           const el = document.createElement("div");
-          el.className = "memory-item";
-          el.innerHTML = `<div class="kind">${escapeHtml(m.kind || "fact")}  /  ${Number(m.importance || 0).toFixed(1)}  /  ${escapeHtml(fmtTime(m.created_at))}</div>
-            <div>${escapeHtml(m.text)}</div><button class="del" title="Delete">x</button>`;
+          const isArchived = !!Number(m.archived);
+          const isSuperseded = m.superseded_by != null && m.superseded_by !== "";
+          el.className = "memory-item" + (isArchived ? " is-archived" : "");
+          const catKey = m.category || "semantic";
+          const catLabel = MEMORY_CATEGORY_LABELS[catKey] || catKey;
+          const provKey = m.provenance || "extracted";
+          const provLabel = MEMORY_PROVENANCE_LABELS[provKey] || provKey;
+          const tags = Array.isArray(m.tags) ? m.tags : [];
+          const badges = [
+            `<span class="mem-badge cat">${escapeHtml(catLabel)}</span>`,
+            `<span class="mem-badge ${escapeHtml(provKey)}">${escapeHtml(provLabel)}</span>`,
+            `<span>${escapeHtml(m.kind || "fact")}</span>`,
+            `<span>imp ${Number(m.importance || 0).toFixed(1)}</span>`,
+            `<span>conf ${Number(m.confidence ?? 0).toFixed(1)}</span>`,
+            `<span>${escapeHtml(fmtTime(m.created_at))}</span>`,
+          ];
+          if (isArchived) badges.push(`<span class="mem-badge archived">archived</span>`);
+          if (isSuperseded) badges.push(`<span class="mem-badge superseded">superseded \u2192 #${escapeHtml(String(m.superseded_by))}</span>`);
+          el.innerHTML = `<div class="kind">${badges.join("")}</div>
+            <div class="mem-text">${escapeHtml(m.text)}</div>
+            ${m.summary && m.summary !== m.text ? `<div class="muted small">${escapeHtml(m.summary)}</div>` : ""}
+            ${tags.length ? `<div class="mem-tags">#${tags.map(t => escapeHtml(String(t))).join(" #")}</div>` : ""}
+            <div class="mem-actions">
+              <button class="up" title="Increase importance">+ imp</button>
+              <button class="down" title="Decrease importance">\u2212 imp</button>
+              ${isArchived
+                ? `<button class="restore" title="Restore memory">Restore</button>`
+                : `<button class="archive" title="Archive (kept, hidden from recall)">Archive</button>`}
+              <button class="del danger" title="Delete permanently">Delete</button>
+            </div>`;
+          const refresh = async () => {
+            await loadMemory($("#memory-search").value.trim());
+            loadNotes();
+          };
+          el.querySelector(".up").onclick = async () => {
+            await api(`/api/memory/${m.id}/importance`, { method: "POST", body: JSON.stringify({ delta: 0.1 }) });
+            refresh();
+          };
+          el.querySelector(".down").onclick = async () => {
+            await api(`/api/memory/${m.id}/importance`, { method: "POST", body: JSON.stringify({ delta: -0.1 }) });
+            refresh();
+          };
+          const archiveBtn = el.querySelector(".archive");
+          if (archiveBtn) {
+            archiveBtn.onclick = async () => {
+              await api(`/api/memory/${m.id}/archive`, { method: "POST", body: JSON.stringify({ reason: "archived from memory panel" }) });
+              refresh();
+            };
+          }
+          const restoreBtn = el.querySelector(".restore");
+          if (restoreBtn) {
+            restoreBtn.onclick = async () => {
+              await api(`/api/memory/${m.id}`, { method: "PATCH", body: JSON.stringify({ archived: false }) });
+              refresh();
+            };
+          }
           el.querySelector(".del").onclick = async () => {
             await api(`/api/memory/${m.id}`, { method: "DELETE" });
-            el.remove();
-            loadMemory($("#memory-search").value.trim());
-            loadNotes();
+            refresh();
           };
           list.appendChild(el);
         }
       }
     }
-    const notes = items.filter(m => (m.kind || "") === "note");
+    const notes = items.filter(m => (m.kind || "") === "note" && !Number(m.archived));
     renderNotes(notes);
     if (res.stats) $("#node-memory-count").textContent = res.stats.memories ?? 0;
     return items;
@@ -5538,9 +5631,21 @@ function bind() {
 
   /* memory */
   let timer;
+  const reloadMemoryFiltered = () => loadMemory($("#memory-search").value.trim());
   $("#memory-search").addEventListener("input", () => {
     clearTimeout(timer);
-    timer = setTimeout(() => loadMemory($("#memory-search").value.trim()), 350);
+    timer = setTimeout(reloadMemoryFiltered, 350);
+  });
+  $("#memory-category-filter")?.addEventListener("change", reloadMemoryFiltered);
+  $("#memory-show-archived")?.addEventListener("change", reloadMemoryFiltered);
+  $("#memory-show-superseded")?.addEventListener("change", reloadMemoryFiltered);
+  $("#memory-reindex")?.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/memory/embeddings/reindex", { method: "POST", body: JSON.stringify({}) });
+      if (res.ok) toast(`Indexed ${res.embedded || 0} memories (${res.remaining || 0} remaining).`, "ok");
+      else toast(res.error || "Embeddings unavailable.", "bad");
+      await reloadMemoryFiltered();
+    } catch (err) { toast(err.message, "bad"); }
   });
   $("#memory-add").onclick = () => addMemory("fact");
   $("#note-add").onclick = () => addMemory("note");
