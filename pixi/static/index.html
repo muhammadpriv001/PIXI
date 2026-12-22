@@ -781,16 +781,36 @@
 </div>
 
 <div class="modal hidden" id="memory-modal">
-  <div class="modal-card wide">
-    <header><h2>Memory</h2><button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button></header>
+  <div class="modal-card wide memory-card">
+    <header>
+      <div class="memory-head">
+        <h2>Memory</h2>
+        <p class="muted small">What PIXI has learned about you — it grows with every conversation.</p>
+      </div>
+      <button class="icon-btn close" data-close aria-label="Close"><svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+    </header>
     <div class="modal-body">
+      <section class="memory-growth" id="memory-growth" aria-label="Companion growth">
+        <div class="memory-growth-head">
+          <div class="memory-growth-title-wrap">
+            <span class="memory-growth-kicker">Companion growth</span>
+            <b id="memory-growth-title">New companion</b>
+          </div>
+          <span class="pill" id="memory-growth-level">Level 1</span>
+        </div>
+        <div class="memory-growth-bar" role="progressbar" aria-label="Progress to next stage"><span id="memory-growth-fill"></span></div>
+        <div class="memory-growth-meta muted small" id="memory-growth-meta"></div>
+        <div class="memory-growth-traits" id="memory-growth-traits"></div>
+      </section>
       <div class="memory-stats" id="memory-stats"></div>
       <div class="search-row">
-        <input id="memory-search" placeholder="Search memories" />
-        <button class="icon-btn" id="memory-add" title="Add a memory"></button>
+        <input id="memory-search" placeholder="Search memories" aria-label="Search memories" />
+        <button class="icon-btn" id="memory-add" title="Add a memory" aria-label="Add a memory">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M11 5h2v6h6v2h-6v6h-2v-6H5v-2h6V5Z"/></svg>
+        </button>
       </div>
       <div class="memory-filters">
-        <select id="memory-category-filter" title="Filter by category">
+        <select id="memory-category-filter" title="Filter by category" aria-label="Filter by category">
           <option value="">All categories</option>
           <option value="semantic">Facts</option>
           <option value="episodic">Events</option>
@@ -806,8 +826,12 @@
         <button class="btn ghost mem-reindex" id="memory-reindex" title="Rebuild local embeddings">Reindex</button>
       </div>
       <div id="memory-list" class="memory-list"></div>
-      <div class="row end"><button class="btn ghost" id="memory-chunk">Compress old history</button></div>
-      <p class="muted small">Keeps what matters, clears the noise. Everything stays on this PC.</p>
+      <div class="memory-toolbar">
+        <button class="btn ghost mem-action" id="memory-calendar-sync" title="Import important upcoming calendar events">Sync calendar</button>
+        <button class="btn ghost mem-action" id="memory-reflect" title="Reflect on recent conversations">Reflect now</button>
+        <button class="btn ghost mem-action" id="memory-chunk">Compress old history</button>
+      </div>
+      <p class="muted small memory-footnote">Keeps what matters, clears the noise. PIXI learns automatically as you talk; everything stays on this PC.</p>
     </div>
   </div>
 </div>

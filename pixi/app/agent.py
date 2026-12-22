@@ -87,7 +87,26 @@ def _local_context() -> str:
 
 async def _add(role: str, text: str, persona_id: str) -> None:
     sid = memory.ensure_session(persona_id)
-    memory.add_turn(sid, persona_id, role, text)
+    tid = memory.add_turn(sid, persona_id, role, text)
+    if str(role or "").lower() == "user":
+        try:
+            learned = await asyncio.to_thread(
+                memory.observe_turn, persona_id, role, text, turn_id=int(tid)
+            )
+            ids = (learned or {}).get("learned") or []
+            if ids:
+                try:
+                    await events.broadcast({
+                        "type": "memory.updated",
+                        "persona_id": persona_id,
+                        "learned": ids,
+                        "count": len(ids),
+                        "ts": db.now(),
+                    })
+                except Exception:
+                    pass
+        except Exception:
+            log.debug("automatic memory observation failed", exc_info=True)
 
 
 _MODEL_COOLDOWN: dict[str, float] = {}
@@ -1594,6 +1613,12 @@ async def _maybe_context(text: str = "", persona_id: str = "") -> str:
                 parts.append(mem_ctx)
         except Exception:
             log.debug("memory context build failed", exc_info=True)
+        try:
+            growth_ctx = memory.growth_context(str(persona_id or ""))
+            if growth_ctx:
+                parts.append(growth_ctx)
+        except Exception:
+            log.debug("growth context build failed", exc_info=True)
         return "\n\n".join(parts)
 
     try:

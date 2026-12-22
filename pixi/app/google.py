@@ -186,6 +186,9 @@ async def list_upcoming_events(
     out = []
     for it in items:
         start = (it.get("start") or {})
+        attendees = it.get("attendees") or []
+        if not isinstance(attendees, list):
+            attendees = []
         out.append({
             "id": it.get("id"),
             "summary": it.get("summary") or "(no title)",
@@ -193,6 +196,10 @@ async def list_upcoming_events(
             "end": ((it.get("end") or {}).get("dateTime") or (it.get("end") or {}).get("date") or ""),
             "location": it.get("location") or "",
             "link": it.get("htmlLink") or "",
+            "status": it.get("status") or "",
+            "event_type": it.get("eventType") or "",
+            "description": it.get("description") or "",
+            "attendees": attendees,
         })
     return out
 

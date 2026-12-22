@@ -19,7 +19,7 @@ from .config import DB_PATH
 
 # Bump when adding a versioned migration below.  Fresh databases get the full
 # schema from SCHEMA; existing databases are upgraded safely in init().
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 pragma journal_mode = wal;
@@ -126,6 +126,17 @@ create table if not exists memories (
 );
 create index if not exists memories_persona on memories(persona_id, archived);
 create index if not exists memories_importance on memories(importance desc);
+
+-- Companion growth: how PIXI matures with the user over time.
+create table if not exists companion_growth (
+  persona_id text primary key,
+  xp integer not null default 0,
+  interactions integer not null default 0,
+  last_turn_id integer not null default 0,
+  last_reflection_at integer not null default 0,
+  traits text not null default '{}',
+  updated_at integer not null default 0
+);
 -- Indexes on newer columns (category, superseded_by) are created by the
 -- versioned migration so legacy databases without those columns still load.
 
@@ -693,11 +704,27 @@ def _migrate_v4_action_audit(conn: sqlite3.Connection) -> None:
     conn.execute("update tool_runs set execution_result = output where execution_result = ''")
 
 
+def _migrate_v5_companion_growth(conn: sqlite3.Connection) -> None:
+    """Companion growth / maturity state per persona."""
+    conn.execute(
+        """create table if not exists companion_growth (
+             persona_id text primary key,
+             xp integer not null default 0,
+             interactions integer not null default 0,
+             last_turn_id integer not null default 0,
+             last_reflection_at integer not null default 0,
+             traits text not null default '{}',
+             updated_at integer not null default 0
+           )"""
+    )
+
+
 MIGRATIONS: list[tuple[int, str, Any]] = [
     (1, "memory categories, provenance, expiry, supersession, embeddings", _migrate_v1_memories),
     (2, "persisted orchestrator task snapshots", _migrate_v2_orchestrator_tasks),
     (3, "proactive monitoring notifications and run state", _migrate_v3_monitoring),
     (4, "action verification, approval binding and audit trail", _migrate_v4_action_audit),
+    (5, "companion growth and maturity state", _migrate_v5_companion_growth),
 ]
 
 
