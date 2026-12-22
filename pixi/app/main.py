@@ -33,7 +33,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification
 from . import audio as audio_mod
 from . import speech
 
@@ -416,7 +416,8 @@ class ControlIn(BaseModel):
 def control_state() -> dict[str, Any]:
     """State polled by the desktop overlay and the UI (no auth: localhost only)."""
     return {"ok": True, **agent_s.get_state(), "available": agent_s.available(),
-            "freefall": freefall.get_state(), "freefall_available": freefall.available()}
+            "freefall": freefall.get_state(), "freefall_available": freefall.available(),
+            "desktop_mode": automation.desktop_mode_state()}
 
 
 @app.post("/api/apps/catalog")
@@ -450,6 +451,32 @@ async def automation_app_ready(request: Request) -> dict[str, Any]:
         raise HTTPException(400, "Invalid payload.")
     accepted = freefall.resolve_app_ready(body)
     return {"ok": True, "accepted": accepted}
+
+
+class DesktopModeIn(BaseModel):
+    active: bool = False
+
+
+@app.post("/api/automation/desktop-mode")
+async def automation_desktop_mode(
+    body: DesktopModeIn, token: str = Header("", alias="X-Pixi-Token")
+) -> dict[str, Any]:
+    """The UI reports whether Desktop (Whole Screen) mode is active so all
+    automation stays restricted to the primary desktop area."""
+    gated(token)
+    automation.set_desktop_mode(bool(body.active))
+    return {"ok": True, **automation.desktop_mode_state()}
+
+
+@app.post("/api/automation/interrupt")
+async def automation_interrupt(
+    token: str = Header("", alias="X-Pixi-Token")
+) -> dict[str, Any]:
+    """Early voice-input hook: stop running automation immediately while the
+    utterance is still being recorded/transcribed.  The final transcript sent to
+    /api/chat then decides stop / resume / modify / answer."""
+    gated(token)
+    return await agent.interrupt_active_automation("voice_input")
 
 
 @app.post("/api/control/start")

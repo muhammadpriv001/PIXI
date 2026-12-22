@@ -43,6 +43,8 @@ _RUN_LOG = None
 # hosting the app (passed in by the parent).  App "open" and "switch" requests
 # reuse this window instead of spawning a new browser window/profile picker.
 _PIXI_HWND = 0
+_PRIMARY_ONLY = False
+_PRIMARY_BOUNDS = (0, 0, 1920, 1080)
 _BROWSER_ALIASES = {
     "chrome": "chrome",
     "google chrome": "chrome",
@@ -80,6 +82,223 @@ def _ensure_dpi_aware() -> None:
         pass
 
 
+def _primary_bounds() -> tuple[int, int, int, int]:
+    """Physical-pixel bounds (left, top, right, bottom) of the primary monitor."""
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            w = int(user32.GetSystemMetrics(0))
+            h = int(user32.GetSystemMetrics(1))
+            if w > 0 and h > 0:
+                return 0, 0, w, h
+        except Exception:
+            pass
+    return _PRIMARY_BOUNDS
+
+
+def _rect_intersects_primary(hwnd: int) -> bool:
+    if not _PRIMARY_ONLY:
+        return True
+    if sys.platform != "win32":
+        return False
+    try:
+        class _RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                        ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        r = _RECT()
+        if not user32.GetWindowRect(int(hwnd), ctypes.byref(r)):
+            return False
+        left, top, right, bottom = _primary_bounds()
+        ix = min(int(r.right), right) - max(int(r.left), left)
+        iy = min(int(r.bottom), bottom) - max(int(r.top), top)
+        return ix > 0 and iy > 0
+    except Exception:
+        return False
+
+
+def _install_primary_pyautogui_guard(pyautogui: Any) -> None:
+    """Clamp every PyAutoGUI capture/action to the primary desktop area."""
+    global _PRIMARY_BOUNDS
+    left, top, right, bottom = _primary_bounds()
+    _PRIMARY_BOUNDS = (left, top, right, bottom)
+    min_x, min_y = float(left), float(top)
+    max_x, max_y = float(max(left, right - 1)), float(max(top, bottom - 1))
+    width, height = max(1, right - left), max(1, bottom - top)
+
+    orig_position = pyautogui.position
+    orig_move_to = pyautogui.moveTo
+
+    def _cur() -> tuple[float, float]:
+        try:
+            p = orig_position()
+            return float(p[0]), float(p[1])
+        except Exception:
+            return (min_x + max_x) / 2.0, (min_y + max_y) / 2.0
+
+    def _clamp(x: Any, y: Any) -> tuple[float, float]:
+        cx = min(max(float(x), min_x), max_x)
+        cy = min(max(float(y), min_y), max_y)
+        return cx, cy
+
+    def _unpack(x: Any, y: Any) -> tuple[Any, Any]:
+        if y is None and isinstance(x, (tuple, list)) and len(x) >= 2:
+            return x[0], x[1]
+        return x, y
+
+    def _fix_cursor() -> None:
+        cx, cy = _cur()
+        nx, ny = _clamp(cx, cy)
+        if abs(nx - cx) > 0.5 or abs(ny - cy) > 0.5:
+            try:
+                orig_move_to(nx, ny)
+            except Exception:
+                pass
+
+    def _resolve(x: Any, y: Any) -> tuple[float, float]:
+        x, y = _unpack(x, y)
+        if x is None or y is None:
+            _fix_cursor()
+            cx, cy = _cur()
+            if x is None:
+                x = cx
+            if y is None:
+                y = cy
+        return _clamp(x, y)
+
+    def _wrap_xy(name: str) -> None:
+        orig = getattr(pyautogui, name, None)
+        if orig is None:
+            return
+
+        def wrapper(*args: Any, **kwargs: Any) -> Any:
+            a = list(args)
+            if len(a) >= 1:
+                x = a[0]
+            else:
+                x = kwargs.pop("x", None)
+            if len(a) >= 2:
+                y = a[1]
+            else:
+                y = kwargs.pop("y", None)
+            # Image-filename clicks are handled by PyAutoGUI itself against the
+            # (already primary-only) screenshot.
+            if isinstance(x, str):
+                if len(a) >= 2:
+                    a[0], a[1] = x, y
+                    return orig(*a, **kwargs)
+                if len(a) == 1:
+                    a[0] = x
+                    if y is None:
+                        return orig(*a, **kwargs)
+                    a.append(y)
+                    return orig(*a, **kwargs)
+                if y is None:
+                    return orig(x, **kwargs)
+                return orig(x, y, **kwargs)
+            nx, ny = _resolve(x, y)
+            if len(a) >= 2:
+                a[0], a[1] = nx, ny
+                return orig(*a, **kwargs)
+            if len(a) == 1:
+                a[0] = nx
+                a.append(ny)
+                return orig(*a, **kwargs)
+            return orig(nx, ny, **kwargs)
+
+        wrapper.__name__ = name
+        wrapper.__doc__ = getattr(orig, "__doc__", "")
+        setattr(pyautogui, name, wrapper)
+
+    def _wrap_scroll(name: str) -> None:
+        orig = getattr(pyautogui, name, None)
+        if orig is None:
+            return
+
+        def wrapper(clicks: Any, x: Any = None, y: Any = None, *args: Any, **kwargs: Any) -> Any:
+            nx, ny = _resolve(x, y)
+            return orig(clicks, nx, ny, *args, **kwargs)
+
+        wrapper.__name__ = name
+        wrapper.__doc__ = getattr(orig, "__doc__", "")
+        setattr(pyautogui, name, wrapper)
+
+    def _wrap_rel(name: str) -> None:
+        orig = getattr(pyautogui, name, None)
+        if orig is None:
+            return
+
+        def wrapper(xOffset: Any = None, yOffset: Any = None, *args: Any, **kwargs: Any) -> Any:
+            xOffset, yOffset = _unpack(xOffset, yOffset)
+            cx, cy = _cur()
+            if xOffset is None:
+                xOffset = 0
+            if yOffset is None:
+                yOffset = 0
+            tx, ty = _clamp(cx + float(xOffset), cy + float(yOffset))
+            return orig(tx - cx, ty - cy, *args, **kwargs)
+
+        wrapper.__name__ = name
+        wrapper.__doc__ = getattr(orig, "__doc__", "")
+        setattr(pyautogui, name, wrapper)
+
+    for _name in ("moveTo", "dragTo", "click", "leftClick", "rightClick", "middleClick",
+                  "doubleClick", "tripleClick", "mouseDown", "mouseUp"):
+        _wrap_xy(_name)
+    for _name in ("scroll", "hscroll", "vscroll"):
+        _wrap_scroll(_name)
+    for _name in ("moveRel", "move", "dragRel", "drag"):
+        _wrap_rel(_name)
+
+    def _guarded_size() -> tuple[int, int]:
+        l, t, r, b = _primary_bounds()
+        return max(1, r - l), max(1, b - t)
+
+    def _guarded_on_screen(x: Any, y: Any = None) -> bool:
+        try:
+            x, y = _unpack(x, y)
+            if y is None:
+                return False
+            return left <= float(x) <= max_x and top <= float(y) <= max_y
+        except Exception:
+            return False
+
+    orig_screenshot = pyautogui.screenshot
+
+    def _guarded_screenshot(*args: Any, **kwargs: Any) -> Any:
+        region = kwargs.get("region")
+        if region is None and len(args) >= 2:
+            region = args[1]
+        if region is not None:
+            try:
+                rx, ry, rw, rh = (int(v) for v in list(region)[:4])
+                x1 = max(left, rx)
+                y1 = max(top, ry)
+                x2 = min(right, rx + rw)
+                y2 = min(bottom, ry + rh)
+                if x2 <= x1:
+                    x1 = min(max(left, rx), max(left, right - 1))
+                    x2 = min(right, x1 + 1)
+                if y2 <= y1:
+                    y1 = min(max(top, ry), max(top, bottom - 1))
+                    y2 = min(bottom, y1 + 1)
+                region = (x1, y1, x2 - x1, y2 - y1)
+            except Exception:
+                region = (left, top, width, height)
+        else:
+            region = (left, top, width, height)
+        if len(args) >= 2:
+            args = (args[0], region) + tuple(args[2:])
+        else:
+            kwargs["region"] = region
+        return orig_screenshot(*args, **kwargs)
+
+    pyautogui.size = _guarded_size
+    pyautogui.onScreen = _guarded_on_screen
+    pyautogui.screenshot = _guarded_screenshot
+
+
 def _focus_window(hwnd: int) -> bool:
     if sys.platform != "win32" or not hwnd:
         return False
@@ -88,6 +307,9 @@ def _focus_window(hwnd: int) -> bool:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         target = int(hwnd)
         if not user32.IsWindow(target):
+            return False
+        if _PRIMARY_ONLY and not _rect_intersects_primary(target):
+            print(f"[agent_s_runner] refusing to focus off-primary window {target}")
             return False
         if user32.IsIconic(target):
             user32.ShowWindow(target, 9)  # SW_RESTORE
@@ -303,7 +525,7 @@ def _launch_target(target: str) -> bool:
 
 
 def main() -> int:
-    global _RUN_LOG, _PIXI_HWND
+    global _RUN_LOG, _PIXI_HWND, _PRIMARY_ONLY
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", required=True)
     ap.add_argument("--log-file", default="")
@@ -314,8 +536,11 @@ def main() -> int:
     ap.add_argument("--max-trajectory", type=int, default=8)
     ap.add_argument("--tesseract", default="")
     ap.add_argument("--pixi-hwnd", type=int, default=0)
+    ap.add_argument("--primary-only", action="store_true",
+                    help="Restrict capture, cursor, focus and input to the primary monitor.")
     args = ap.parse_args()
     _PIXI_HWND = int(args.pixi_hwnd or 0)
+    _PRIMARY_ONLY = bool(args.primary_only)
 
     if args.log_file:
         try:
@@ -394,6 +619,10 @@ def main() -> int:
 
     pyautogui.FAILSAFE = False
     pyautogui.PAUSE = 0.05
+    if _PRIMARY_ONLY:
+        _install_primary_pyautogui_guard(pyautogui)
+        _pl, _pt, _pr, _pb = _primary_bounds()
+        print(f"[agent_s_runner] primary-only guard active: {_pr - _pl}x{_pb - _pt}")
 
     tesseract = (args.tesseract or "").strip()
     if not tesseract:
@@ -558,7 +787,11 @@ def main() -> int:
         "grounding_height": scaled_height,
     }
 
-    emit("status", f"Agent S3 starting on a {screen_width}x{screen_height} desktop...")
+    emit("status", (
+        f"Agent S3 starting on the primary {screen_width}x{screen_height} desktop (primary desktop only)..."
+        if _PRIMARY_ONLY else
+        f"Agent S3 starting on a {screen_width}x{screen_height} desktop..."
+    ))
 
     try:
         grounding_agent = PixiWindowsACI(
@@ -582,9 +815,18 @@ def main() -> int:
         traceback.print_exc()
         return 2
 
+    primary_rule = ""
+    if _PRIMARY_ONLY:
+        _pl, _pt, _pr, _pb = _primary_bounds()
+        primary_rule = (
+            f"- Desktop (Whole Screen) mode is active. ALL automation must stay strictly inside the primary "
+            f"desktop area: x={_pl}..{_pr - 1}, y={_pt}..{_pb - 1}. Never click, drag, scroll, move the cursor, "
+            "focus or capture windows outside the primary desktop; ignore any secondary monitors.\n"
+        )
     guidance = (
         "\n\nPIXI desktop-control rules:\n"
         "- You are already controlling the real Windows desktop. PIXI's own desktop window is currently in the foreground.\n"
+        + primary_rule +
         "- Do NOT click inside the PIXI window or repeat clicks on it. Use agent.open('AppName') to launch applications (for example agent.open('Spotify') or agent.open('Notepad')).\n"
         "- Treat PIXI's window as the user's control panel: leave it running, never navigate it away from the PIXI app, and work in other windows.\n"
         "- Use agent.hotkey([...]) for shortcuts, agent.type(...) to enter text, and agent.done() only after verifying the result on screen.\n"

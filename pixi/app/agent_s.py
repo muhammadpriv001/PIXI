@@ -57,6 +57,7 @@ STATE: dict[str, Any] = {
     # overlay confirms WDA_EXCLUDEFROMCAPTURE this stays false and the user
     # keeps seeing the teal border/cursor in Agent S3 screenshots.
     "capture": False,
+    "desktop_mode": False,
 }
 
 _PROC: asyncio.subprocess.Process | None = None
@@ -634,6 +635,7 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
     if not task:
         return {"ok": False, "error": "No task text."}
     from . import automation, policy
+    desktop_mode = automation.is_desktop_mode()
     off_limits = automation.hands_off(task)
     if off_limits:
         return {"ok": False, "blocked": True,
@@ -708,6 +710,8 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         "--tesseract", tesseract,
         "--pixi-hwnd", str(int(original_pixi or 0)),
     ]
+    if desktop_mode:
+        cmd.append("--primary-only")
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
     env.setdefault("PYTHONUTF8", "1")
@@ -722,10 +726,15 @@ async def run_task(task: str, *, task_id: str = "", provider: str | None = None,
         "provider": provider or "pixi-gui (Copilot GPT-4.1 / Groq Qwen fallback)",
         "pid": 0, "started_at": started, "finished_at": 0.0, "updated_at": started,
         "capture": not capture_excluded, "foreground_hwnd": original_foreground,
-        "pixi_hwnd": int(original_pixi or 0),
+        "pixi_hwnd": int(original_pixi or 0), "desktop_mode": desktop_mode,
     })
     await _broadcast("started")
-    await _emit_update(on_update, {"kind": "status", "text": "Agent S3 desktop control started.", "state": get_state()})
+    await _emit_update(on_update, {
+        "kind": "status",
+        "text": ("Agent S3 desktop control started (primary desktop only)." if desktop_mode
+                 else "Agent S3 desktop control started."),
+        "state": get_state(),
+    })
 
     result_text = ""
     error_text = ""

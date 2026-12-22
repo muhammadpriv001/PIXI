@@ -10,11 +10,120 @@ Independent PIXI implementation of reliability ideas:
 """
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import re
+import sys
+import time
 from dataclasses import dataclass, field
 from typing import Any, Iterable
+
+# --------------------------------------------------------------------------- #
+# desktop mode (Desktop / Whole Screen preview in the PIXI app box)
+# --------------------------------------------------------------------------- #
+_DESKTOP_MODE = False
+_DESKTOP_MODE_UPDATED = 0.0
+_DPI_AWARE_ATTEMPTED = False
+
+
+def _ensure_dpi_aware() -> None:
+    """Work in physical screen pixels so bounds match GDI/automation coords."""
+    global _DPI_AWARE_ATTEMPTED
+    if _DPI_AWARE_ATTEMPTED or sys.platform != "win32":
+        return
+    _DPI_AWARE_ATTEMPTED = True
+    try:
+        user32 = ctypes.windll.user32
+        try:
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                try:
+                    user32.SetProcessDPIAware()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def set_desktop_mode(active: bool) -> bool:
+    """Record whether the frontend currently has Desktop (Whole Screen) open."""
+    global _DESKTOP_MODE, _DESKTOP_MODE_UPDATED
+    _DESKTOP_MODE = bool(active)
+    _DESKTOP_MODE_UPDATED = time.time()
+    return _DESKTOP_MODE
+
+
+def is_desktop_mode() -> bool:
+    return bool(_DESKTOP_MODE)
+
+
+def desktop_mode_state() -> dict[str, Any]:
+    return {
+        "desktop_mode": bool(_DESKTOP_MODE),
+        "updated": _DESKTOP_MODE_UPDATED,
+        "primary": primary_desktop_bounds(),
+    }
+
+
+def primary_desktop_bounds() -> tuple[int, int, int, int]:
+    """Physical-pixel bounds (left, top, right, bottom) of the primary desktop."""
+    if sys.platform != "win32":
+        return (0, 0, 1920, 1080)
+    _ensure_dpi_aware()
+    try:
+        user32 = ctypes.windll.user32
+        w = int(user32.GetSystemMetrics(0))
+        h = int(user32.GetSystemMetrics(1))
+        if w > 0 and h > 0:
+            return (0, 0, w, h)
+    except Exception:
+        pass
+    try:
+        user32 = ctypes.windll.user32
+        rect = (ctypes.c_long * 4)()
+        if user32.SystemParametersInfoW(0x0030, 0, rect, 0) and rect[2] > rect[0] and rect[3] > rect[1]:
+            return (0, 0, int(rect[2]), int(rect[3]))
+    except Exception:
+        pass
+    return (0, 0, 1920, 1080)
+
+
+def primary_desktop_rect() -> dict[str, int]:
+    l, t, r, b = primary_desktop_bounds()
+    return {"x": l, "y": t, "width": max(1, r - l), "height": max(1, b - t)}
+
+
+def intersect_bounds(bounds: Iterable[float] | None,
+                     area: tuple[float, float, float, float] | None = None) -> list[int] | None:
+    """Intersect (left, top, right, bottom) bounds with the primary desktop."""
+    if bounds is None:
+        return list(primary_desktop_bounds()) if area is None else [int(v) for v in area]
+    try:
+        l, t, r, b = (int(round(float(v))) for v in list(bounds)[:4])
+    except Exception:
+        return None
+    al, at, ar, ab = area if area is not None else primary_desktop_bounds()
+    nl, nt, nr, nb = max(l, int(round(al))), max(t, int(round(at))), min(r, int(round(ar))), min(b, int(round(ab)))
+    if nr <= nl or nb <= nt:
+        return None
+    return [nl, nt, nr, nb]
+
+
+def primary_only_instruction(kind: str = "automation") -> str:
+    """Prompt constraint added whenever the Desktop (Whole Screen) view is open."""
+    if not is_desktop_mode():
+        return ""
+    l, t, r, b = primary_desktop_bounds()
+    return (
+        f"Desktop (Whole Screen) mode is active. Restrict ALL {kind} activity strictly to the "
+        f"primary desktop area: x from {l} to {r}, y from {t} to {b} (primary monitor only). "
+        "Never move, click, drag, scroll, type into, or capture anything on secondary monitors "
+        "or outside the primary desktop bounds."
+    )
 
 # Executables we never automate: typing/clicking inside them can expose
 # credentials or run arbitrary commands.  Users can still use them manually.

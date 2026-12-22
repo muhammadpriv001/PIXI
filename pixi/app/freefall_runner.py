@@ -71,6 +71,21 @@ def parse_bounds(raw: str) -> tuple[int, int, int, int] | None:
     return x, y, x + w, y + h
 
 
+def primary_monitor() -> tuple[int, int, int, int] | None:
+    """Physical-pixel bounds (left, top, right, bottom) of the primary monitor."""
+    if sys.platform != "win32":
+        return None
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        w = int(user32.GetSystemMetrics(0))
+        h = int(user32.GetSystemMetrics(1))
+        if w > 0 and h > 0:
+            return 0, 0, w, h
+    except Exception:
+        pass
+    return None
+
+
 def work_area() -> tuple[int, int, int, int] | None:
     if sys.platform != "win32":
         return None
@@ -249,6 +264,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pid", type=int, default=0)
     parser.add_argument("--model", default="pixi-planner")
     parser.add_argument("--max-turns", type=int, default=12)
+    parser.add_argument("--primary-only", action="store_true",
+                        help="Restrict capture, cursor and input to the primary monitor.")
     args = parser.parse_args(argv)
     enable_dpi_awareness()
 
@@ -256,13 +273,24 @@ def main(argv: list[str] | None = None) -> int:
     if not b:
         emit("error", "Invalid application bounds for Freefall.")
         return 2
+    if args.primary_only:
+        primary = primary_monitor()
+        if primary:
+            b = intersect(b, primary)
+        if b[2] <= b[0] or b[3] <= b[1]:
+            emit("error", "Requested automation bounds are outside the primary desktop area.")
+            return 2
     b = intersect(b, work_area())
     if b[2] <= b[0] or b[3] <= b[1]:
         emit("error", "Application window is outside the usable desktop area.")
         return 2
     width, height = b[2] - b[0], b[3] - b[1]
-    emit("step", f"Constraining Freefall input to the {args.app_name} window "
-                 f"({b[0]},{b[1]}) {width}x{height} above the taskbar.")
+    if args.primary_only:
+        emit("step", f"Desktop mode: constraining Freefall input and captures to the primary desktop "
+                     f"({b[0]},{b[1]}) {width}x{height}.")
+    else:
+        emit("step", f"Constraining Freefall input to the {args.app_name} window "
+                     f"({b[0]},{b[1]}) {width}x{height} above the taskbar.")
 
     focus_window(args.hwnd, args.pid)
     move_cursor_inside(b)
@@ -294,14 +322,25 @@ def main(argv: list[str] | None = None) -> int:
     sy0 = max(0, min(shot_h - 1, round(y0 * scale)))
     sx1 = max(sx0 + 1, min(shot_w, round(x1 * scale)))
     sy1 = max(sy0 + 1, min(shot_h, round(y1 * scale)))
-    prompt = (
-        f"You are controlling the '{args.app_name}' application that is ALREADY OPEN and focused on this Windows PC. "
-        "Work only inside this application window. Do NOT open, launch, close or switch to another application. "
-        f"In the screenshots you receive ({shot_w}x{shot_h} pixels) the application window is exactly "
-        f"x={sx0}..{sx1 - 1}, y={sy0}..{sy1 - 1}. Use screenshot pixel coordinates for every click/drag; "
-        "never click or drag outside that rectangle (outside coordinates are clamped to the physical window). "
-        f"Complete this task inside {args.app_name}: {args.task}"
-    )
+    if args.primary_only:
+        prompt = (
+            "You are controlling the primary Windows desktop of this PC in Desktop (Whole Screen) mode. "
+            "Work ONLY inside the primary desktop area and never use secondary monitors. "
+            f"In the screenshots you receive ({shot_w}x{shot_h} pixels) the allowed primary desktop area is "
+            f"x={sx0}..{sx1 - 1}, y={sy0}..{sy1 - 1}. Use screenshot pixel coordinates for every click/drag; "
+            "never click, drag, scroll, move or type outside that rectangle (outside coordinates are clamped "
+            "to the primary desktop). "
+            f"Complete this task inside the primary desktop area: {args.task}"
+        )
+    else:
+        prompt = (
+            f"You are controlling the '{args.app_name}' application that is ALREADY OPEN and focused on this Windows PC. "
+            "Work only inside this application window. Do NOT open, launch, close or switch to another application. "
+            f"In the screenshots you receive ({shot_w}x{shot_h} pixels) the application window is exactly "
+            f"x={sx0}..{sx1 - 1}, y={sy0}..{sy1 - 1}. Use screenshot pixel coordinates for every click/drag; "
+            "never click or drag outside that rectangle (outside coordinates are clamped to the physical window). "
+            f"Complete this task inside {args.app_name}: {args.task}"
+        )
     cli_argv = [
         "run",
         "--live",
@@ -314,6 +353,9 @@ def main(argv: list[str] | None = None) -> int:
         "--max-turns", str(max(1, int(args.max_turns or 12))),
         "--text", prompt,
     ]
+    if args.primary_only:
+        # Displays are sorted main-first, so index 1 is the primary monitor.
+        cli_argv.extend(["--display", "1"])
 
     from freefall import cli
 
