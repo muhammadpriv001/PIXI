@@ -1980,6 +1980,7 @@ body.classic #ws-floor.has-app::before {
 .world-app-spacer { flex: 1; }
 .world-app-btn { width: 28px; height: 28px; border-radius: 8px; }
 .world-app-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.9; stroke-linecap: round; stroke-linejoin: round; }
+.world-app-host.desktop-mode #world-app-maximize { display: none; }
 .world-app-viewport {
   position: relative;
   flex: 1;

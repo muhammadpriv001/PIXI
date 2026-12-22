@@ -338,6 +338,7 @@ function createWindow() {
     backgroundColor: '#06070b',
     autoHideMenuBar: true,
     maximized: true,
+    alwaysOnTop: true,
     icon: fs.existsSync(iconPath) ? iconPath : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -800,8 +801,9 @@ async function openEmbeddedApp(payload) {
       appId: String(appRecord.appId || ''),
       name: String(appRecord.name || ''),
       scaled: !!res.scaled,
+      desktop: !!res.desktop,
     };
-    return { ok: true, hwnd: res.hwnd, title: res.title || appRecord.name || '', scaled: !!res.scaled };
+    return { ok: true, hwnd: res.hwnd, title: res.title || appRecord.name || '', scaled: !!res.scaled, desktop: !!res.desktop };
   }
   if (res && res.standalone) {
     let bounds = null;
