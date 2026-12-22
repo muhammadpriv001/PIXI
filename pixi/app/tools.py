@@ -367,17 +367,31 @@ def _run_shell(command: str, cwd: str | None = None, timeout: int = TOOL_TIMEOUT
 def _screenshot() -> dict[str, Any]:
     from PIL import ImageGrab
 
+    from . import automation
+
     SCREENSHOTS.mkdir(parents=True, exist_ok=True)
     name = f"shot-{time.strftime('%Y%m%d-%H%M%S')}.png"
     path = SCREENSHOTS / name
-    try:
-        img = ImageGrab.grab(all_screens=True)
-    except Exception:
-        img = ImageGrab.grab()
+    if automation.is_desktop_mode():
+        l, t, r, b = automation.primary_desktop_bounds()
+        bbox = (l, t, r, b)
+        try:
+            img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        except Exception:
+            try:
+                img = ImageGrab.grab(bbox=bbox)
+            except Exception:
+                img = ImageGrab.grab()
+    else:
+        try:
+            img = ImageGrab.grab(all_screens=True)
+        except Exception:
+            img = ImageGrab.grab()
     img.save(path)
     _ACTIVE_SCREENSHOTS.add(path)
     return {"ok": True, "path": str(path), "url": f"/api/screenshot/{name}",
-            "width": img.width, "height": img.height}
+            "width": img.width, "height": img.height,
+            "primary_only": bool(automation.is_desktop_mode())}
 
 
 def _send_keys(keys: str) -> dict[str, Any]:
@@ -459,7 +473,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "screenshot",
-            "description": "Capture all screens and return the image path/URL. Use it when you need to see the current screen state.",
+            "description": "Capture the screen and return the image path/URL. Use it when you need to see the current screen state. In Desktop (Whole Screen) mode only the primary desktop area is captured.",
             "parameters": {"type": "object", "properties": {}},
         },
     },
@@ -487,7 +501,7 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pc_control",
-            "description": "Open an installed application from the app ribbon and interact with it using Freefall desktop automation: Freefall sees the screen, clicks/types/scrolls, and works inside the opened application window. The app is opened from its applicationRibbon entry and embedded in the PIXI app box when possible; mouse actions are restricted to that app window above the taskbar. Do NOT use this to send WhatsApp messages - use whatsapp_send / whatsapp_schedule instead.",
+            "description": "Open an installed application from the app ribbon and interact with it using Freefall desktop automation: Freefall sees the screen, clicks/types/scrolls, and works inside the opened application window. The app is opened from its applicationRibbon entry and embedded in the PIXI app box when possible; mouse actions are restricted to that app window above the taskbar. When Desktop (Whole Screen) mode is active, all automation is restricted to the primary desktop area only. Do NOT use this to send WhatsApp messages - use whatsapp_send / whatsapp_schedule instead.",
             "parameters": {
                 "type": "object",
                 "properties": {"task": {"type": "string", "description": "Complete natural-language instruction for what to do on the PC."}},
@@ -1178,6 +1192,13 @@ async def _run_opencode(args: dict[str, Any]) -> dict[str, Any]:
     prompt = str(args.get("prompt", "")).strip()
     if not prompt:
         return {"ok": False, "error": "No prompt."}
+    try:
+        from . import automation
+        _primary_rule = automation.primary_only_instruction("desktop automation, screenshots and input")
+        if _primary_rule:
+            prompt = f"{prompt}\n\n{_primary_rule}"
+    except Exception:
+        pass
     cwd = str(args.get("cwd") or ROOT)
     workdir = _allowed_path(cwd, must_exist=True)
     cmd = [exe, "run", "--auto", "--format", "json"]

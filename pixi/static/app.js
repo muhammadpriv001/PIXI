@@ -527,6 +527,27 @@ function fmtTime(ts) {
 /* ------------------------------------------------------------------ */
 /* audio recording -> 16 kHz mono WAV */
 /* ------------------------------------------------------------------ */
+function notifyAutomationInterrupt() {
+  try {
+    api("/api/automation/interrupt", { method: "POST" }).catch(() => {});
+  } catch { /* ignore */ }
+}
+
+let _desktopModeWanted = null;
+let _desktopModeReport = Promise.resolve();
+function reportDesktopMode(active) {
+  _desktopModeWanted = !!active;
+  _desktopModeReport = _desktopModeReport.then(async () => {
+    const want = _desktopModeWanted;
+    try {
+      await api("/api/automation/desktop-mode", {
+        method: "POST",
+        body: JSON.stringify({ active: want }),
+      });
+    } catch { /* ignore */ }
+  });
+}
+
 async function startRecording() {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -2981,6 +3002,8 @@ async function talk(button, mode = "hold") {
     return;
   }
   if (!navigator.mediaDevices?.getUserMedia) return toast("Microphone not available.", "bad");
+  // Voice input preempts running automation immediately (before transcription).
+  notifyAutomationInterrupt();
   button?.classList.add("rec");
   $("#orb").classList.add("listening");
   $("#vc-label").textContent = mode === "space"
@@ -4281,6 +4304,11 @@ function connectWs() {
       handleCharacterTask(data);
     } else if (data.type === "automation.app.open") {
       handleAutomationAppOpen(data);
+    } else if (data.type === "automation.preempted") {
+      try { toast("Automation stopped for your new input.", "ok"); } catch {}
+      try { setTicker(""); } catch {}
+    } else if (data.type === "automation.preemption.decision") {
+      try { logEvent(`Automation ${data.action || "updated"} after user input`); } catch {}
     } else if (data.type === "monitor.alert") {
       const name = data.persona_name || "System Monitor";
       const full = String(data.text || "Critical issue detected.");
@@ -7357,6 +7385,7 @@ function clearWorldAppUi() {
     host.classList.add("hidden");
     host.classList.remove("desktop-mode");
   }
+  reportDesktopMode(false);
   mountWorldAppHostForMode();
   if (WORLD_APP.app) scheduleWorldAppLayout();
   setWorldAppButtonsDisabled(false);
@@ -7411,11 +7440,13 @@ async function openAppInWorldPanel(app) {
   if (!host) return;
 
   WORLD_APP.opening = true;
+  const isDesktopApp = !!(app && (app.launch === "desktop" || app.id === "__desktop__"));
   // Morph the world panel to half-screen width (orb + media hide, Visual Hub shrinks).
   document.body.classList.add("app-opened");
   setWorldAppBar(app);
-  host.classList.toggle("desktop-mode", !!(app && (app.launch === "desktop" || app.id === "__desktop__")));
-  setWorldAppLoading(true, (app && (app.launch === "desktop" || app.id === "__desktop__"))
+  host.classList.toggle("desktop-mode", isDesktopApp);
+  reportDesktopMode(isDesktopApp);
+  setWorldAppLoading(true, isDesktopApp
     ? "Connecting desktop..."
     : "Opening " + (app.name || "application") + "...");
   setWorldAppButtonsDisabled(true);

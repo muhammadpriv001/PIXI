@@ -66,6 +66,8 @@ public static class PixiEmbed {
   [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
   [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(uint crColor);
   [DllImport("user32.dll")] static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+  [DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr hWnd, IntPtr lpPaint);
+  [DllImport("user32.dll")] static extern bool EndPaint(IntPtr hWnd, IntPtr lpPaint);
 
   [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagInitialize();
   [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagUninitialize();
@@ -168,8 +170,77 @@ public static class PixiEmbed {
   static IntPtr _thumbParent = IntPtr.Zero;
   static IntPtr _magChild = IntPtr.Zero;
   static long _lastDeskRender = 0;
-  static long _deskIntervalTicks = 10000000; // 1s default
+  static readonly long _deskTargetInterval = 333333; // ~30 FPS (100ns ticks)
+  static readonly long _deskMaxInterval = 5000000;   // slow-frame backoff ceiling (0.5s)
+  static readonly long _deskFailInterval = 50000000; // failure backoff ceiling (5s)
+  static long _deskIntervalTicks = 333333;
   static int _deskFailCount = 0;
+
+  // Persistent GDI resources for the desktop preview. Recreated only when the
+  // desktop or host client size changes; never per frame.
+  static IntPtr _capDc = IntPtr.Zero, _capBmp = IntPtr.Zero, _capOld = IntPtr.Zero;
+  static int _capW = 0, _capH = 0;
+  static IntPtr _bufDc = IntPtr.Zero, _bufBmp = IntPtr.Zero, _bufOld = IntPtr.Zero;
+  static int _bufW = 0, _bufH = 0;
+
+  static void ReleaseCaptureBuffer() {
+    try {
+      if (_capDc != IntPtr.Zero && _capOld != IntPtr.Zero) SelectObject(_capDc, _capOld);
+      if (_capBmp != IntPtr.Zero) DeleteObject(_capBmp);
+      if (_capDc != IntPtr.Zero) DeleteDC(_capDc);
+    } catch {}
+    _capDc = IntPtr.Zero; _capBmp = IntPtr.Zero; _capOld = IntPtr.Zero;
+    _capW = 0; _capH = 0;
+  }
+
+  static void ReleaseBackBuffer() {
+    try {
+      if (_bufDc != IntPtr.Zero && _bufOld != IntPtr.Zero) SelectObject(_bufDc, _bufOld);
+      if (_bufBmp != IntPtr.Zero) DeleteObject(_bufBmp);
+      if (_bufDc != IntPtr.Zero) DeleteDC(_bufDc);
+    } catch {}
+    _bufDc = IntPtr.Zero; _bufBmp = IntPtr.Zero; _bufOld = IntPtr.Zero;
+    _bufW = 0; _bufH = 0;
+  }
+
+  static void ReleaseDesktopBuffers() {
+    ReleaseCaptureBuffer();
+    ReleaseBackBuffer();
+  }
+
+  static bool EnsureCaptureBuffer(IntPtr hdcScreen, int vw, int vh) {
+    if (_capDc != IntPtr.Zero && _capW == vw && _capH == vh) return true;
+    ReleaseCaptureBuffer();
+    IntPtr dc = CreateCompatibleDC(hdcScreen);
+    IntPtr bmp = CreateCompatibleBitmap(hdcScreen, vw, vh);
+    if (dc == IntPtr.Zero || bmp == IntPtr.Zero) {
+      if (bmp != IntPtr.Zero) DeleteObject(bmp);
+      if (dc != IntPtr.Zero) DeleteDC(dc);
+      return false;
+    }
+    IntPtr old = SelectObject(dc, bmp);
+    _capDc = dc; _capBmp = bmp; _capOld = old;
+    _capW = vw; _capH = vh;
+    return true;
+  }
+
+  static bool EnsureBackBuffer(IntPtr hdcScreen, int w, int h) {
+    if (_bufDc != IntPtr.Zero && _bufW == w && _bufH == h) return true;
+    ReleaseBackBuffer();
+    IntPtr dc = CreateCompatibleDC(hdcScreen);
+    IntPtr bmp = CreateCompatibleBitmap(hdcScreen, w, h);
+    if (dc == IntPtr.Zero || bmp == IntPtr.Zero) {
+      if (bmp != IntPtr.Zero) DeleteObject(bmp);
+      if (dc != IntPtr.Zero) DeleteDC(dc);
+      return false;
+    }
+    IntPtr old = SelectObject(dc, bmp);
+    SetStretchBltMode(dc, 4); // HALFTONE (best GDI downscale)
+    SetBrushOrgEx(dc, 0, 0, IntPtr.Zero);
+    _bufDc = dc; _bufBmp = bmp; _bufOld = old;
+    _bufW = w; _bufH = h;
+    return true;
+  }
 
   /* Pump the helper thread's Win32 message queue. The persistent PowerShell
      loop waits on stdin, so without this the thumbnail host never receives
@@ -189,41 +260,47 @@ public static class PixiEmbed {
     int dy = (h - dh) / 2;
 
     IntPtr hdcScreen = GetDC(IntPtr.Zero);
-    IntPtr hdcDest = GetDC(_thumbHost);
-    IntPtr hdcMem = IntPtr.Zero;
-    IntPtr bmp = IntPtr.Zero;
-    IntPtr old = IntPtr.Zero;
-    if (hdcDest == IntPtr.Zero || hdcScreen == IntPtr.Zero) {
-      if (hdcDest != IntPtr.Zero) ReleaseDC(_thumbHost, hdcDest);
-      if (hdcScreen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdcScreen);
-      _deskFailCount++;
-      return;
-    }
+    if (hdcScreen == IntPtr.Zero) { _deskFailCount++; return; }
+    IntPtr hdcDest = IntPtr.Zero;
     try {
-      // Capture full desktop into RAM, then scale to box (CPU/GDI, no Magnifier GPU path).
-      hdcMem = CreateCompatibleDC(hdcScreen);
-      bmp = CreateCompatibleBitmap(hdcScreen, vw, vh);
-      if (hdcMem == IntPtr.Zero || bmp == IntPtr.Zero) { _deskFailCount++; return; }
-      old = SelectObject(hdcMem, bmp);
-      BitBlt(hdcMem, 0, 0, vw, vh, hdcScreen, _deskX, _deskY, 0x00CC0020 /*SRCCOPY*/);
-
+      // Capture full desktop into a persistent RAM bitmap, compose the scaled
+      // frame into the persistent backbuffer, then present the whole frame to
+      // the window with one atomic BitBlt (no black fill on the window DC).
+      if (!EnsureCaptureBuffer(hdcScreen, vw, vh)) { _deskFailCount++; return; }
+      if (!EnsureBackBuffer(hdcScreen, w, h)) { _deskFailCount++; return; }
+      BitBlt(_capDc, 0, 0, vw, vh, hdcScreen, _deskX, _deskY, 0x00CC0020 /*SRCCOPY*/);
 
       IntPtr brush = CreateSolidBrush(0x000000);
       RECT full = new RECT(); full.Left = 0; full.Top = 0; full.Right = w; full.Bottom = h;
-      FillRect(hdcDest, ref full, brush);
+      FillRect(_bufDc, ref full, brush);
       DeleteObject(brush);
-      SetBrushOrgEx(hdcDest, 0, 0, IntPtr.Zero);
-      SetStretchBltMode(hdcDest, 4); // HALFTONE (best GDI downscale)
-      StretchBlt(hdcDest, dx, dy, dw, dh, hdcMem, 0, 0, vw, vh, 0x00CC0020 /*SRCCOPY*/);
+      StretchBlt(_bufDc, dx, dy, dw, dh, _capDc, 0, 0, vw, vh, 0x00CC0020 /*SRCCOPY*/);
+
+      hdcDest = GetDC(_thumbHost);
+      if (hdcDest != IntPtr.Zero) {
+        BitBlt(hdcDest, 0, 0, w, h, _bufDc, 0, 0, 0x00CC0020 /*SRCCOPY*/);
+        ReleaseDC(_thumbHost, hdcDest);
+        hdcDest = IntPtr.Zero;
+      }
       _deskFailCount = 0;
     } catch {
       _deskFailCount++;
     } finally {
-      if (hdcMem != IntPtr.Zero && old != IntPtr.Zero) SelectObject(hdcMem, old);
-      if (bmp != IntPtr.Zero) DeleteObject(bmp);
-      if (hdcMem != IntPtr.Zero) DeleteDC(hdcMem);
+      if (hdcDest != IntPtr.Zero) ReleaseDC(_thumbHost, hdcDest);
       ReleaseDC(IntPtr.Zero, hdcScreen);
-      ReleaseDC(_thumbHost, hdcDest);
+    }
+  }
+
+  static void PaintDesktopFrame(IntPtr hwnd, IntPtr hdc) {
+    if (hdc == IntPtr.Zero) return;
+    RECT rc; GetClientRect(hwnd, out rc);
+    int w = Math.Max(1, rc.Right - rc.Left);
+    int h = Math.Max(1, rc.Bottom - rc.Top);
+    if (_bufDc == IntPtr.Zero || _bufW != w || _bufH != h) {
+      try { RenderDesktopThumb(); } catch { _deskFailCount++; }
+    }
+    if (_bufDc != IntPtr.Zero && _bufW == w && _bufH == h) {
+      BitBlt(hdc, 0, 0, w, h, _bufDc, 0, 0, 0x00CC0020 /*SRCCOPY*/);
     }
   }
 
@@ -240,14 +317,19 @@ public static class PixiEmbed {
         long now = DateTime.Now.Ticks;
         // Back off if rendering is failing or was slow; skip feed instead of crashing.
         long interval = _deskIntervalTicks;
-        if (_deskFailCount > 0) interval = Math.Min(50000000, interval * (1 + _deskFailCount)); // up to 5s
-        if (now - _lastDeskRender > interval) {
+        if (_deskFailCount > 0) interval = Math.Min(_deskFailInterval, interval * (1 + _deskFailCount)); // up to 5s
+        if (_lastDeskRender == 0 || now - _lastDeskRender >= interval) {
           _lastDeskRender = now;
           long started = DateTime.Now.Ticks;
           try { RenderDesktopThumb(); } catch { _deskFailCount++; }
           long elapsed = DateTime.Now.Ticks - started;
-          if (elapsed > 2500000) _deskIntervalTicks = Math.Min(50000000, Math.Max(_deskIntervalTicks, elapsed * 4)); // slow frame -> back off
-          else if (_deskFailCount == 0 && _deskIntervalTicks > 10000000) _deskIntervalTicks = Math.Max(10000000, _deskIntervalTicks - 1000000); // recover slowly
+          if (elapsed > 800000) {
+            // Slow frame (>80ms): ease off toward _deskMaxInterval.
+            _deskIntervalTicks = Math.Min(_deskMaxInterval, Math.Max(_deskIntervalTicks, elapsed * 2));
+          } else if (_deskFailCount == 0 && _deskIntervalTicks > _deskTargetInterval) {
+            // Healthy frames: recover gradually toward ~30 FPS.
+            _deskIntervalTicks = Math.Max(_deskTargetInterval, _deskIntervalTicks - 33333);
+          }
         }
       }
     } catch {}
@@ -364,6 +446,19 @@ public static class PixiEmbed {
   static IntPtr ThumbHostProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) {
     try {
       if (msg == 0x0014) return new IntPtr(1); // WM_ERASEBKGND
+      if (msg == 0x000F) { // WM_PAINT
+        if (!_thumbDesktop) return DefWindowProc(hwnd, msg, wParam, lParam);
+        IntPtr ps = Marshal.AllocHGlobal(128);
+        IntPtr hdc = IntPtr.Zero;
+        try {
+          hdc = BeginPaint(hwnd, ps);
+          PaintDesktopFrame(hwnd, hdc);
+        } finally {
+          try { if (ps != IntPtr.Zero) EndPaint(hwnd, ps); } catch {}
+          if (ps != IntPtr.Zero) Marshal.FreeHGlobal(ps);
+        }
+        return IntPtr.Zero;
+      }
       if (msg == 0x0087) return new IntPtr(0x8F); // WM_GETDLGCODE
       if (_thumbSrc == IntPtr.Zero) return DefWindowProc(hwnd, msg, wParam, lParam);
       if (msg >= 0x0200 && msg <= 0x020E) {
@@ -448,7 +543,9 @@ public static class PixiEmbed {
   public static void DestroyThumb() {
     _thumbDesktop = false;
     _deskFailCount = 0;
-    _deskIntervalTicks = 10000000;
+    _deskIntervalTicks = _deskTargetInterval;
+    _lastDeskRender = 0;
+    try { ReleaseDesktopBuffers(); } catch {}
     if (_thumbId != IntPtr.Zero) {
       try { DwmUnregisterThumbnail(_thumbId); } catch {}
       _thumbId = IntPtr.Zero;
@@ -628,11 +725,12 @@ public static class PixiEmbed {
     _thumbParent = parent;
     _thumbId = IntPtr.Zero;
     _lastDeskRender = 0;
-    _deskIntervalTicks = 10000000;
+    _deskIntervalTicks = _deskTargetInterval;
     _deskFailCount = 0;
 
     ShowWindow(host, 4);
     try { RenderDesktopThumb(); } catch {}
+    _lastDeskRender = DateTime.Now.Ticks;
     return host;
   }
 

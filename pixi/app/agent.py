@@ -94,6 +94,15 @@ _MODEL_COOLDOWN: dict[str, float] = {}
 _ACTIVE_MODEL: str = ""
 _ACTIVE_MODEL_KEY = "opencode_active_model"
 
+# --------------------------------------------------------------------------- #
+# Automation preemption state (user text/voice interrupts running automation)
+# --------------------------------------------------------------------------- #
+_OPENCODE_PROCS: set[asyncio.subprocess.Process] = set()
+_PREEMPT_EPOCH: int = 0
+_PREEMPTED_TASKS: set[str] = set()
+_PENDING_PREEMPTION: dict[str, Any] | None = None
+_LAST_PREEMPTION: dict[str, Any] | None = None
+
 
 def _model_chain(profile: str = "") -> list[str]:
     profile = str(profile or "").strip()
@@ -636,6 +645,20 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
         if _is_real_session(stored):
             session_id = stored
 
+    # Restrict opencode/character automation to the primary desktop while the
+    # Desktop (Whole Screen) view is open.
+    try:
+        from . import automation
+
+        _primary_rule = automation.primary_only_instruction(
+            "desktop automation, screenshots and input"
+        )
+        if _primary_rule and _primary_rule not in prompt:
+            prompt = f"{prompt}\n\n{_primary_rule}"
+    except Exception:
+        pass
+
+    epoch = _PREEMPT_EPOCH
     profile = str(profile or "").strip()
     chain = _model_chain(profile) or [""]
 
@@ -680,6 +703,10 @@ async def _run_opencode_prompt(prompt: str, cwd: str | None = None, auto: bool =
             session_id=session_id, continue_last=continue_last,
             timeout=timeout, extra_files=extra_files,
         )
+        if result.get("preempted") or _PREEMPT_EPOCH != epoch:
+            result["preempted"] = True
+            result.setdefault("error", "Interrupted by new user input.")
+            return result
         sid = str(result.get("session_id") or "").strip()
         if _is_real_session(sid):
             session_id = sid
@@ -730,6 +757,8 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
         if extra and os.path.exists(extra):
             cmd += ["--file", extra]
     started = time.time()
+    epoch = _PREEMPT_EPOCH
+    proc: asyncio.subprocess.Process | None = None
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -739,6 +768,7 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
             stderr=asyncio.subprocess.PIPE,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        _OPENCODE_PROCS.add(proc)
         try:
             stdout, stderr = await asyncio.wait_for(
                 proc.communicate(input=prompt.encode("utf-8", errors="replace")),
@@ -773,6 +803,15 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
                 "seconds": round(time.time() - started, 2),
             }
             return result
+        if _PREEMPT_EPOCH != epoch:
+            return {
+                "ok": False,
+                "error": "Interrupted by new user input.",
+                "preempted": True,
+                "model": model,
+                "session_id": session_id if _is_real_session(session_id) else "",
+                "seconds": round(time.time() - started, 2),
+            }
         out = stdout.decode("utf-8", errors="replace").strip()
         err = stderr.decode("utf-8", errors="replace").strip()
         text = out
@@ -814,13 +853,25 @@ async def _run_opencode_attempt(prompt: str, model: str = "", cwd: str | None = 
         if api_err and not result["ok"]:
             result["error"] = api_err
     except Exception as exc:
-        result = {"ok": False, "error": str(exc), "model": model, "seconds": round(time.time() - started, 2)}
+        if _PREEMPT_EPOCH != epoch:
+            result = {
+                "ok": False,
+                "error": "Interrupted by new user input.",
+                "preempted": True,
+                "model": model,
+                "seconds": round(time.time() - started, 2),
+            }
+        else:
+            result = {"ok": False, "error": str(exc), "model": model, "seconds": round(time.time() - started, 2)}
+    finally:
+        if proc is not None:
+            _OPENCODE_PROCS.discard(proc)
     detail = " ".join(
         str(x or "") for x in (
             result.get("error"), result.get("stderr"), result.get("output")
         )
     )
-    if (not result.get("ok") and _dir_retry and session_id
+    if (not result.get("ok") and not result.get("preempted") and _dir_retry and session_id
             and _is_real_session(session_id) and _is_session_dir_error(detail)):
         old_dir = _missing_session_dir(detail)
         target_dir = cwd or str(config.ROOT.parent)
@@ -1042,6 +1093,385 @@ async def _emit_task(rec: dict[str, Any], event: str) -> None:
         await events.broadcast({"type": "character.task", "event": event, "task": _task_snapshot(rec)})
     except Exception:
         log.debug("task broadcast failed", exc_info=True)
+
+
+# --------------------------------------------------------------------------- #
+# Automation preemption (user text/voice input takes priority mid-task)
+# --------------------------------------------------------------------------- #
+_PREEMPT_ACTIVE_STATUSES = ("received", "planning", "planned", "running", "verifying")
+
+
+def _active_orchestrator_tasks() -> list[dict[str, Any]]:
+    try:
+        tasks = orchestrator.list_tasks(50)
+    except Exception:
+        return []
+    out: list[dict[str, Any]] = []
+    for t in tasks:
+        if not isinstance(t, dict) or not t.get("id"):
+            continue
+        if t.get("cancelled"):
+            continue
+        if str(t.get("status") or "") in _PREEMPT_ACTIVE_STATUSES:
+            out.append(t)
+    return out
+
+
+def _task_step_texts(steps: Any, limit: int = 10) -> list[str]:
+    out: list[str] = []
+    for s in list(steps or []):
+        if isinstance(s, dict):
+            txt = str(s.get("text") or s.get("description") or "").strip()
+        else:
+            txt = str(s or "").strip()
+        if txt:
+            out.append(txt[:240])
+    return out[-limit:]
+
+
+def _running_task_records() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for tid in list(_TASK_ORDER):
+        rec = _TASKS.get(tid)
+        if rec and rec.get("status") in ("running", "queued"):
+            out.append(rec)
+    return out
+
+
+def _collect_active_automation() -> dict[str, Any] | None:
+    """Return a snapshot of anything currently automating the PC, or None."""
+    active = False
+    engine = ""
+    original_task = ""
+    steps: list[str] = []
+    app_name = ""
+
+    try:
+        ff = freefall.get_state()
+    except Exception:
+        ff = {}
+    try:
+        as3 = agent_s.get_state()
+    except Exception:
+        as3 = {}
+
+    if ff.get("active"):
+        active = True
+        engine = "freefall"
+        original_task = str(ff.get("task") or "").strip()
+        steps = _task_step_texts(ff.get("steps") or ff.get("last_steps") or [])
+        app_name = str((ff.get("app") or {}).get("name") or "")
+    if as3.get("active"):
+        active = True
+        if not engine:
+            engine = "agent_s3"
+        if not original_task:
+            original_task = str(as3.get("task") or "").strip()
+        if not steps:
+            steps = _task_step_texts(as3.get("steps") or [])
+        if not app_name:
+            app_name = str((as3.get("app") or {}).get("name") or "")
+
+    running = _running_task_records()
+    orch = _active_orchestrator_tasks()
+    opencode_running = bool(_OPENCODE_PROCS)
+
+    if running:
+        active = True
+        latest = running[-1]
+        if not engine:
+            engine = str(latest.get("engine") or ("opencode" if opencode_running else "task"))
+        if not original_task:
+            original_task = str(latest.get("task") or "").strip()
+        if not steps:
+            steps = _task_step_texts(latest.get("steps") or [])
+        if not app_name:
+            app_name = str(latest.get("target_name") or "")
+    if orch:
+        active = True
+        latest_orch = orch[0]
+        if not engine:
+            engine = str(latest_orch.get("category") or latest_orch.get("route") or "orchestrator")
+        if not original_task:
+            original_task = str(latest_orch.get("request") or "").strip()
+        if not steps:
+            steps = _task_step_texts(latest_orch.get("plan") or [])
+    if opencode_running:
+        active = True
+        if not engine:
+            engine = "opencode"
+
+    if not active:
+        return None
+    return {
+        "at": time.time(),
+        "engine": engine or "automation",
+        "task": original_task,
+        "steps": steps,
+        "app": app_name,
+        "freefall": bool(ff.get("active")),
+        "agent_s3": bool(as3.get("active")),
+        "opencode": opencode_running,
+        "task_ids": [str(r.get("id") or "") for r in running if r.get("id")],
+        "orchestrator_ids": [str(t.get("id") or "") for t in orch if t.get("id")],
+    }
+
+
+def _mark_rec_preempted(rec: dict[str, Any]) -> None:
+    tid = str(rec.get("id") or "")
+    if tid:
+        _PREEMPTED_TASKS.add(tid)
+    was_queued = rec.get("status") == "queued"
+    rec["status"] = "cancelled"
+    rec["error"] = "preempted"
+    rec["message"] = "Stopped - you gave new input."
+    rec["updated_at"] = _task_now()
+    if was_queued:
+        rec["finished_at"] = _task_now()
+        rec["reply"] = rec.get("reply") or "Cancelled before starting because you gave new input."
+    else:
+        rec["reply"] = rec.get("reply") or "Stopped before finishing because you gave new input."
+    steps = rec.setdefault("steps", [])
+    if not steps or steps[-1].get("text") != rec["message"]:
+        steps.append({"at": _task_now(), "text": rec["message"]})
+    _save_task(rec)
+
+
+async def _preempt_active_automation(reason: str = "user input") -> dict[str, Any] | None:
+    """Stop all running automation immediately and return a snapshot of it."""
+    global _PREEMPT_EPOCH, _LAST_PREEMPTION, _PENDING_PREEMPTION
+    info = _collect_active_automation()
+    if not info:
+        return None
+    _PREEMPT_EPOCH += 1
+    _PENDING_PREEMPTION = None
+    info["reason"] = reason
+
+    # Kill every tracked opencode subprocess so aborted runs stop promptly.
+    procs = list(_OPENCODE_PROCS)
+    if procs:
+        await asyncio.gather(*(_kill_process_tree(p) for p in procs), return_exceptions=True)
+
+    # Stop Freefall / Agent S3 runtimes.
+    if info.get("freefall"):
+        try:
+            await freefall.stop()
+        except Exception:
+            log.debug("freefall preempt stop failed", exc_info=True)
+    if info.get("agent_s3"):
+        try:
+            await agent_s.stop()
+        except Exception:
+            log.debug("agent_s preempt stop failed", exc_info=True)
+
+    # Cancel active orchestrator tasks.
+    for oid in list(info.get("orchestrator_ids") or []):
+        try:
+            orchestrator.cancel_task(oid, f"Preempted: {reason}")
+        except Exception:
+            log.debug("orchestrator preempt cancel failed", exc_info=True)
+
+    # Mark running/queued character/chat tasks cancelled and drain queues.
+    cancelled_recs: list[dict[str, Any]] = []
+    for rec in _running_task_records():
+        _mark_rec_preempted(rec)
+        cancelled_recs.append(rec)
+    for pid, q in list(_CHAR_QUEUES.items()):
+        try:
+            while not q.empty():
+                rec = q.get_nowait()
+                if isinstance(rec, dict) and rec.get("status") in ("running", "queued"):
+                    _mark_rec_preempted(rec)
+                    cancelled_recs.append(rec)
+        except Exception:
+            pass
+
+    _LAST_PREEMPTION = info
+    # Broadcast preemption + cancelled tasks to the UI.
+    try:
+        await events.broadcast({
+            "type": "automation.preempted",
+            "reason": reason,
+            "preemption": info,
+        })
+    except Exception:
+        pass
+    for rec in cancelled_recs:
+        try:
+            await events.broadcast({
+                "type": "character.task",
+                "event": "done",
+                "task": _task_snapshot(rec),
+            })
+        except Exception:
+            pass
+    return info
+
+
+async def interrupt_active_automation(reason: str = "voice_input") -> dict[str, Any]:
+    """Early interrupt hook (e.g. voice recording started). Stops automation and
+    remembers the preempted task so the upcoming user input can decide whether
+    to resume, modify, answer, or stop."""
+    global _PENDING_PREEMPTION
+    info = await _preempt_active_automation(reason)
+    if info:
+        _PENDING_PREEMPTION = info
+        return {"ok": True, "preempted": True, "preemption": info,
+                "state": _automation_runtime_state()}
+    return {"ok": True, "preempted": False, "state": _automation_runtime_state()}
+
+
+def _automation_runtime_state() -> dict[str, Any]:
+    try:
+        ff = freefall.get_state()
+    except Exception:
+        ff = {}
+    try:
+        as3 = agent_s.get_state()
+    except Exception:
+        as3 = {}
+    return {
+        "freefall": bool(ff.get("active")),
+        "agent_s3": bool(as3.get("active")),
+        "opencode": bool(_OPENCODE_PROCS),
+        "tasks": len(_running_task_records()),
+        "orchestrator": len(_active_orchestrator_tasks()),
+    }
+
+
+def _consume_pending_preemption(max_age: float = 180.0) -> dict[str, Any] | None:
+    global _PENDING_PREEMPTION
+    p = _PENDING_PREEMPTION
+    _PENDING_PREEMPTION = None
+    if p and (time.time() - float(p.get("at") or 0)) <= max_age:
+        return p
+    return None
+
+
+_PREEMPT_STOP_EXACT = {
+    "stop", "stop it", "stop that", "stop now", "stop automation", "stop the task",
+    "stop the automation", "stop everything", "cancel", "cancel it", "cancel that",
+    "cancel the task", "cancel the automation", "abort", "abort it", "abort that",
+    "abort the task", "halt", "quit", "forget it", "never mind", "nevermind",
+    "leave it", "pause", "pause it", "hold on", "hold", "wait", "wait a second",
+    "wait a moment", "enough", "that's enough", "thats enough", "don't", "dont",
+    "do not", "don't do it", "dont do it", "do not do it",
+}
+_PREEMPT_RESUME_RE = re.compile(
+    r"^(?:continue|keep\s+going|resume|carry\s+on|go\s+on|go\s+ahead|proceed|"
+    r"finish\s+it|finish\s+the\s+task|continue\s+the\s+task|keep\s+doing\s+it|"
+    r"as\s+you\s+were|keep\s+working|resume\s+the\s+task)\b[\s.!?,]*$",
+    re.I,
+)
+_PREEMPT_QUESTION_RE = re.compile(
+    r"^(?:what|why|how|who|where|when|which|whose|whom|is|are|was|were|am|"
+    r"do|does|did|can|could|would|should|will|have|has|had|tell\s+me|explain|"
+    r"show\s+me\s+what|what's|whats)\b",
+    re.I,
+)
+
+
+def _heuristic_preemption_action(user_text: str) -> str:
+    clean = " ".join(str(user_text or "").strip().lower().split())
+    clean = clean.strip(" \t\r\n.!?,;:\"'")
+    if not clean:
+        return "stop"
+    if clean in _PREEMPT_STOP_EXACT:
+        return "stop"
+    if _PREEMPT_RESUME_RE.match(clean):
+        return "resume"
+    if clean.endswith("?") or _PREEMPT_QUESTION_RE.match(clean):
+        return "answer"
+    # Imperative follow-up: change strategy / adjust the running task.
+    return "modify"
+
+
+async def _decide_preemption_action(info: dict[str, Any], user_text: str) -> str:
+    """Decide what the user's new input means for the preempted automation."""
+    clean = " ".join(str(user_text or "").strip().split())
+    low = clean.lower().strip(" \t\r\n.!?,;:\"'")
+    if not low:
+        return "stop"
+    if low in _PREEMPT_STOP_EXACT:
+        return "stop"
+    if _PREEMPT_RESUME_RE.match(low):
+        return "resume"
+    fallback = _heuristic_preemption_action(clean)
+    # Optional fast LLM classification for ambiguous input.  Falls back to the
+    # deterministic heuristic on any failure/timeout.
+    try:
+        from . import grok
+
+        prompt = (
+            "The user interrupted a running desktop automation with a new message. "
+            "Classify the message into exactly one word:\n"
+            "- stop: the user wants the running automation stopped/cancelled/paused\n"
+            "- resume: the user wants the same automation to continue unchanged\n"
+            "- modify: the user wants the automation to change strategy/add an instruction while continuing\n"
+            "- answer: the user is asking a question or making small talk, not continuing the automation\n\n"
+            f"Original automation task: {(info.get('task') or '')[:600]}\n"
+            f"User's new message: {clean[:600]}\n"
+            "Reply with only one word: stop, resume, modify, or answer."
+        )
+        out = await asyncio.wait_for(
+            grok.complete_text(
+                "You classify user interruptions of desktop automation. Reply with one word only.",
+                prompt,
+                temperature=0.0,
+                max_tokens=12,
+                reasoning_effort="low",
+            ),
+            timeout=4.0,
+        )
+        word = (out or "").strip().lower()
+        m = re.search(r"\b(stop|resume|modify|answer)\b", word)
+        if m:
+            return m.group(1)
+    except Exception as exc:
+        log.debug("preemption LLM decision failed, using heuristic: %s", exc)
+    return fallback
+
+
+def _combine_preempted_task(info: dict[str, Any], user_text: str, action: str) -> str:
+    original = str(info.get("task") or "").strip()
+    user_text = str(user_text or "").strip()
+    if not original:
+        return user_text or original
+    prior = _task_step_texts(info.get("steps") or [], limit=6)
+    prior_txt = ("\nPrevious observed steps:\n" + "\n".join(f"- {s}" for s in prior)) if prior else ""
+    if action == "resume":
+        return (
+            f"{original}\n\n"
+            "Resume and continue this task from where the previous attempt stopped. "
+            f"The user asked: {user_text}{prior_txt}"
+        )
+    return (
+        f"{original}\n\n"
+        f"The user interrupted the previous attempt with this new input: {user_text}\n"
+        "Treat the user's new input as the highest-priority change/adjustment to the task, "
+        f"then complete the updated task.{prior_txt}"
+    )
+
+
+def _preemption_engine_label(engine: str) -> str:
+    e = str(engine or "").lower()
+    if e == "freefall":
+        return "Freefall"
+    if e in ("agent_s3", "agent_s"):
+        return "Agent S3"
+    if e == "opencode":
+        return "the OpenCode automation"
+    if e in ("pc_control", "desktop_control"):
+        return "desktop automation"
+    return "the running automation"
+
+
+def _preemption_stop_reply(info: dict[str, Any]) -> str:
+    engine = _preemption_engine_label(str(info.get("engine") or ""))
+    task = str(info.get("task") or "").strip()
+    if task:
+        return f"Stopped {engine}. I'm ready for your next instruction."
+    return "Stopped."
 
 
 def _opencode_session_id(persona_id: str) -> str:
@@ -1934,7 +2364,13 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         await _emit_task(rec, "started")
         max_attempts = 4  # initial + 3 automatic continuations for long tasks
         result: dict[str, Any] = {"ok": False, "error": "no attempt"}
+        rec_id = str(rec.get("id") or "")
         for attempt in range(1, max_attempts + 1):
+            if rec_id and rec_id in _PREEMPTED_TASKS:
+                rec["status"] = "cancelled"
+                rec["error"] = "preempted"
+                rec["reply"] = rec.get("reply") or "Stopped before finishing because you gave new input."
+                break
             if attempt > 1:
                 # Silent auto-continue: reuse the same session so the model keeps context.
                 sid = _opencode_session_id(pid)
@@ -1967,6 +2403,11 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
             )
             # Refresh session id if the run created/rotated one.
             sid = _opencode_session_id(pid) or sid
+            if result.get("preempted") or (rec_id and rec_id in _PREEMPTED_TASKS):
+                rec["status"] = "cancelled"
+                rec["error"] = "preempted"
+                rec["reply"] = rec.get("reply") or "Stopped before finishing because you gave new input."
+                break
 
             if result.get("ok") and (result.get("output") or "").strip():
                 reply = (result.get("output") or "").strip()
@@ -2010,7 +2451,9 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         # Delete any screenshots captured during this task so they don't clutter disk.
         tools.cleanup_screenshots()
         rec["finished_at"] = _task_now()
-        final_msg = "Task complete." if ok else "Task failed. Reporting what happened."
+        cancelled = rec.get("status") == "cancelled" or rec.get("error") in ("preempted", "cancelled")
+        final_msg = ("Task stopped." if cancelled else
+                     ("Task complete." if ok else "Task failed. Reporting what happened."))
         _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
         _save_task(rec)
         reply = str(rec.get("reply") or "").strip()
@@ -2022,7 +2465,8 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
                                              "status": rec.get("status"), "ok": ok})
         await _emit_task(rec, "done")
-        await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
+        if not cancelled:
+            await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         # Move on to the next queued task for this character without a gap.
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
@@ -2050,7 +2494,14 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
         rec["error"] = res.get("error") or ""
         rec["verification"] = res.get("verification")
         rec["verified"] = bool(res.get("verified"))
-        rec["status"] = "done" if ok else "failed"
+        rec_id = str(rec.get("id") or "")
+        if rec_id and rec_id in _PREEMPTED_TASKS:
+            rec["status"] = "cancelled"
+            rec["error"] = "preempted"
+            rec["reply"] = rec.get("reply") or "Stopped before finishing because you gave new input."
+            ok = False
+        else:
+            rec["status"] = "done" if ok else "failed"
     except asyncio.CancelledError:
         rec["status"] = "failed"
         rec["reply"] = rec.get("reply") or f"{name} stopped before finishing the task."
@@ -2071,7 +2522,9 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
         # Delete any screenshots captured during this task so they don't clutter disk.
         tools.cleanup_screenshots()
         rec["finished_at"] = _task_now()
-        final_msg = "Task complete." if ok else "Task failed. Reporting what happened."
+        cancelled = rec.get("status") == "cancelled" or rec.get("error") in ("preempted", "cancelled")
+        final_msg = ("Task stopped." if cancelled else
+                     ("Task complete." if ok else "Task failed. Reporting what happened."))
         _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
         _save_task(rec)
         reply = str(rec.get("reply") or "").strip()
@@ -2084,7 +2537,8 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
                                              "status": rec.get("status"), "ok": ok,
                                              "engine": rec.get("engine") or "agent_s3"})
         await _emit_task(rec, "done")
-        await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
+        if not cancelled:
+            await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
             nxt = q.get_nowait()
@@ -2361,12 +2815,15 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     use_pc_control = str(route or "").strip().lower() == "pc_control" and (freefall.available() or agent_s.available())
     heartbeat = None if use_pc_control else asyncio.create_task(_task_heartbeat(rec))
     error = ""
+    preempted = False
+    rec_id = str(rec.get("id") or "")
     try:
         if use_pc_control:
             res = await _run_pc_control(rec, text, name)
             reply = res.get("reply") or ""
             model_used = res.get("model") or model_used
             error = res.get("error") or ""
+            preempted = bool(rec_id and rec_id in _PREEMPTED_TASKS)
         else:
             result = await _run_opencode_prompt(
                 prompt,
@@ -2378,6 +2835,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
                 prefer_direct=True,
                 profile=profile,
             )
+            preempted = bool(result.get("preempted") or (rec_id and rec_id in _PREEMPTED_TASKS))
             if result.get("ok") and (result.get("output") or "").strip():
                 reply = (result.get("output") or "").strip()
                 model_used = str(result.get("model") or model_used)
@@ -2410,6 +2868,18 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
         # Delete any screenshots captured during this reply so they don't clutter disk.
         tools.cleanup_screenshots()
 
+    if preempted:
+        rec["reply"] = ""
+        rec["error"] = "preempted"
+        rec["status"] = "cancelled"
+        rec["finished_at"] = _task_now()
+        rec["updated_at"] = _task_now()
+        _task_step(rec, "Stopped - you gave new input.", "cancelled")
+        await _emit_task(rec, "done")
+        return {"reply": "Stopped because you gave new input.", "persona": main,
+                "persona_id": pid, "tools": [], "model": model_used,
+                "error": "preempted", "preempted": True, "task_id": rec["id"]}
+
     await _add("assistant", reply, pid)
     rec["reply"] = reply
     rec["model"] = model_used
@@ -2428,10 +2898,56 @@ async def respond(text: str, persona_id: str | None = None,
                   context_key: str = "",
                   route: str = "",
                   notify: dict[str, Any] | None = None) -> dict[str, Any]:
+    raw_text = text
     main = persona(persona_id)
     persona_id = str(main["id"])
     route_hint = str(route or "").strip().lower().replace("-", "_")
     await _add("user", text, persona_id)
+
+    # User text/voice input preempts any running automation.  Stop first,
+    # consider the user's input, then decide stop / resume / modify / answer.
+    preempt_info = await _preempt_active_automation("user input")
+    if preempt_info is None:
+        pending = _consume_pending_preemption()
+        if pending and (str(pending.get("task") or "").strip() or pending.get("engine")):
+            preempt_info = pending
+    preempt_action = ""
+    if preempt_info:
+        preempt_action = await _decide_preemption_action(preempt_info, raw_text)
+        preempt_info["action"] = preempt_action
+        try:
+            await events.broadcast({
+                "type": "automation.preemption.decision",
+                "action": preempt_action,
+                "preemption": preempt_info,
+            })
+        except Exception:
+            pass
+        if preempt_action == "stop":
+            stop_reply = _preemption_stop_reply(preempt_info)
+            await _add("assistant", stop_reply, persona_id)
+            return {
+                "reply": stop_reply,
+                "persona": main,
+                "persona_id": persona_id,
+                "tools": [],
+                "model": (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode",
+                "error": "",
+                "preempted": True,
+                "preemption": preempt_info,
+                "preemption_action": "stop",
+                "action_state": "cancelled",
+                "status": "cancelled",
+                "category": "automation_preempted",
+                "verified": False,
+            }
+        if preempt_action in ("resume", "modify"):
+            combined = _combine_preempted_task(preempt_info, raw_text, preempt_action)
+            orig_engine = str(preempt_info.get("engine") or "").lower()
+            text = combined
+            if orig_engine in ("freefall", "agent_s3", "agent_s", "pc_control", "desktop_control"):
+                route_hint = "pc_control"
+                route = "pc_control"
 
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
     orchestration: dict[str, Any] = {}
@@ -2449,6 +2965,10 @@ async def respond(text: str, persona_id: str | None = None,
     async def _finalize_external(result: dict[str, Any], tool: str,
                                  specialist: str = "conversation") -> dict[str, Any]:
         if not orch_task_id:
+            if preempt_info:
+                result["preempted"] = True
+                result["preemption"] = preempt_info
+                result["preemption_action"] = preempt_action or "answer"
             return result
         reply = str(result.get("reply") or "")
         err = str(result.get("error") or "")
@@ -2474,6 +2994,10 @@ async def respond(text: str, persona_id: str | None = None,
         result["verified"] = out.get("verified")
         result["verification"] = out.get("verification")
         result["category"] = out.get("category") or decision.get("category")
+        if preempt_info:
+            result["preempted"] = True
+            result["preemption"] = preempt_info
+            result["preemption_action"] = preempt_action or "answer"
         return result
 
     # Ambiguous request: ask a clarifying question and execute nothing.
@@ -2602,6 +3126,10 @@ async def respond(text: str, persona_id: str | None = None,
         }
         if outcome.get("status") == "cancelled":
             result["cancelled"] = True
+        if preempt_info:
+            result["preempted"] = True
+            result["preemption"] = preempt_info
+            result["preemption_action"] = preempt_action or "answer"
         return result
 
     roster = all_personas()

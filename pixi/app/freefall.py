@@ -580,7 +580,10 @@ async def run_task(task: str, *, task_id: str = "", app: dict[str, Any] | None =
 
     from . import automation, policy
 
+    desktop_mode = automation.is_desktop_mode()
     target_app = app if isinstance(app, dict) and app.get("appId") else await pick_app(task)
+    if not target_app and desktop_mode:
+        target_app = {"id": "desktop", "name": "Desktop", "appId": "", "kind": "desktop", "launch": "desktop"}
     if not target_app:
         return {
             "ok": False,
@@ -610,49 +613,84 @@ async def run_task(task: str, *, task_id: str = "", app: dict[str, Any] | None =
 
     _STATE.update({
         "active": True, "status": "running", "task": task, "app": target_app,
-        "bounds": {}, "message": f"Opening {target_app.get('name', 'application')}...", "pid": 0,
+        "bounds": {}, "message": (
+            "Freefall is working on the primary desktop..." if desktop_mode
+            else f"Opening {target_app.get('name', 'application')}..."
+        ), "pid": 0,
     })
-    await _emit(on_update, {"kind": "status", "text": f"Opening {target_app.get('name', 'application')} in the app box..."})
+    if desktop_mode:
+        await _emit(on_update, {
+            "kind": "status",
+            "text": "Desktop (Whole Screen) mode is active; Freefall stays inside the primary desktop.",
+        })
+    else:
+        await _emit(on_update, {"kind": "status", "text": f"Opening {target_app.get('name', 'application')} in the app box..."})
 
-    try:
-        ready = await request_ui_open(target_app, task_id=task_id)
-    except asyncio.CancelledError:
-        _STATE.update({"active": False, "status": "stopped", "message": "Stopped."})
-        raise
-    if ready and (ready.get("ok") or ready.get("bounds")):
-        if ready.get("bounds"):
-            bounds = ready["bounds"]
-        else:
-            ready = None
-    if not ready:
-        # No UI (or UI could not open it): launch via the same ribbon appId and
-        # constrain to the resulting standalone window.
+    if desktop_mode:
+        # Whole-desktop mode: keep the desktop preview open and restrict all
+        # Freefall activity to the primary desktop area.
+        bounds = automation.primary_desktop_rect()
+        hwnd = 0
+        pid = 0
+        embedded = False
+    else:
         try:
-            ready = await asyncio.to_thread(open_app_backend, target_app)
+            ready = await request_ui_open(target_app, task_id=task_id)
         except asyncio.CancelledError:
             _STATE.update({"active": False, "status": "stopped", "message": "Stopped."})
             raise
-        except Exception as exc:
-            log.warning("app launch fallback failed", exc_info=True)
-            ready = {"ok": False, "error": f"Could not open {target_app.get('name', 'application')}: {exc}"}
-    if not ready or not ready.get("ok") or not ready.get("bounds"):
-        err = (ready or {}).get("error") or f"Could not open {target_app.get('name', 'application')}."
-        _STATE.update({"active": False, "status": "failed", "message": err})
-        return {"ok": False, "error": err, "engine": "freefall", "model": "freefall-pixi"}
+        if ready and (ready.get("ok") or ready.get("bounds")):
+            if ready.get("bounds"):
+                bounds = ready["bounds"]
+            else:
+                ready = None
+        if not ready:
+            # No UI (or UI could not open it): launch via the same ribbon appId and
+            # constrain to the resulting standalone window.
+            try:
+                ready = await asyncio.to_thread(open_app_backend, target_app)
+            except asyncio.CancelledError:
+                _STATE.update({"active": False, "status": "stopped", "message": "Stopped."})
+                raise
+            except Exception as exc:
+                log.warning("app launch fallback failed", exc_info=True)
+                ready = {"ok": False, "error": f"Could not open {target_app.get('name', 'application')}: {exc}"}
+        if not ready or not ready.get("ok") or not ready.get("bounds"):
+            err = (ready or {}).get("error") or f"Could not open {target_app.get('name', 'application')}."
+            _STATE.update({"active": False, "status": "failed", "message": err})
+            return {"ok": False, "error": err, "engine": "freefall", "model": "freefall-pixi"}
 
-    bounds = ready["bounds"]
-    hwnd = int(ready.get("hwnd") or 0)
-    pid = int(ready.get("pid") or 0)
-    embedded = bool(ready.get("embedded"))
+        bounds = ready["bounds"]
+        hwnd = int(ready.get("hwnd") or 0)
+        pid = int(ready.get("pid") or 0)
+        embedded = bool(ready.get("embedded"))
+        # Never let automation escape the primary desktop even if bounds are wrong.
+        intersected = automation.intersect_bounds(
+            [bounds.get("x", 0), bounds.get("y", 0),
+             bounds.get("x", 0) + bounds.get("width", 0),
+             bounds.get("y", 0) + bounds.get("height", 0)]
+        )
+        if intersected:
+            bounds = {"x": intersected[0], "y": intersected[1],
+                      "width": max(1, intersected[2] - intersected[0]),
+                      "height": max(1, intersected[3] - intersected[1])}
     _STATE.update({
         "bounds": bounds, "pid": pid, "embedded": embedded,
-        "message": f"Freefall is working inside {target_app.get('name', 'application')}...",
+        "message": (
+            "Freefall is working on the primary desktop..." if desktop_mode
+            else f"Freefall is working inside {target_app.get('name', 'application')}..."
+        ),
     })
     await _emit(on_update, {
         "kind": "step",
-        "text": f"{target_app.get('name', 'application')} opened "
-                f"({'embedded in app box' if embedded else 'standalone window'}); "
-                f"Freefall clicks are limited to its window.",
+        "text": (
+            f"Primary desktop bounds {bounds.get('width')}x{bounds.get('height')}; "
+            "Freefall clicks and screenshots are limited to the primary desktop."
+            if desktop_mode else
+            f"{target_app.get('name', 'application')} opened "
+            f"({'embedded in app box' if embedded else 'standalone window'}); "
+            f"Freefall clicks are limited to its window."
+        ),
     })
 
     env = os.environ.copy()
@@ -682,6 +720,8 @@ async def run_task(task: str, *, task_id: str = "", app: dict[str, Any] | None =
         "--model", str(config.FREEFALL_MODEL or "pixi-planner"),
         "--max-turns", str(int(config.FREEFALL_MAX_TURNS or 12)),
     ]
+    if desktop_mode:
+        cmd.append("--primary-only")
 
     limit = float(timeout or config.FREEFALL_TIMEOUT or 240)
     steps: list[str] = []
