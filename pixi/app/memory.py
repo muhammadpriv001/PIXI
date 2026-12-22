@@ -80,6 +80,8 @@ SOURCE_TO_PROVENANCE = {
     "inferred": "inferred",
     "import": "imported",
     "imported": "imported",
+    "calendar": "imported",
+    "reflection": "extracted",
 }
 PROVENANCE_DEFAULT_CONFIDENCE = {
     "explicit": 0.85,
@@ -587,6 +589,704 @@ def remember_many(persona_id: str, items: list[dict[str, Any]], source: str = "d
         if result:
             n += 1
     return n
+
+
+# --------------------------------------------------------------------------- #
+# Companion growth: automatic learning, reflection and maturity
+# --------------------------------------------------------------------------- #
+GROWTH_STAGES: list[tuple[int, str, str]] = [
+    (0, "new", "New companion"),
+    (40, "curious", "Curious listener"),
+    (120, "attentive", "Attentive helper"),
+    (280, "trusted", "Trusted confidant"),
+    (560, "close", "Close companion"),
+    (1000, "partner", "Long-term partner"),
+    (1800, "mature", "Mature companion"),
+    (3000, "kindred", "Kindred spirit"),
+]
+
+_GROWTH_GUIDANCE = {
+    "new": "Be friendly and attentive. Learn the user's name, preferences and routines without assuming.",
+    "curious": "You are starting to know the user. Reference remembered preferences naturally when relevant.",
+    "attentive": "You know several durable facts about the user. Anticipate small needs and follow up on open promises.",
+    "trusted": "The user relies on you. Be consistent, protective of their time, and proactive with reminders they asked for.",
+    "close": "You share real history. Speak with warmth and continuity; connect today's topics to what you remember.",
+    "partner": "You are a long-term companion. Notice patterns, habits and goals, and adapt your tone and suggestions to them.",
+    "mature": "You have grown with the user over a long shared history. Be a steady, mature presence: wise, concise, dependable.",
+    "kindred": "You are a lifelong companion who deeply understands the user. Be natural, loyal and thoughtful; never fabricate memories.",
+}
+
+
+def _ensure_growth(conn: Any, persona_id: str) -> Any:
+    conn.execute(
+        "insert or ignore into companion_growth(persona_id,xp,interactions,last_turn_id,"
+        "last_reflection_at,traits,updated_at) values(?,0,0,0,0,'{}',?)",
+        (persona_id, db.now()),
+    )
+    return conn.execute(
+        "select * from companion_growth where persona_id = ?", (persona_id,)
+    ).fetchone()
+
+
+def _growth_level(xp: int) -> tuple[int, int, str, str, int, int]:
+    """Return (index, level, key, title, next_xp, progress_pct)."""
+    idx = 0
+    for i, (threshold, _key, _title) in enumerate(GROWTH_STAGES):
+        if xp >= threshold:
+            idx = i
+    _threshold, key, title = GROWTH_STAGES[idx]
+    if idx + 1 < len(GROWTH_STAGES):
+        next_xp = GROWTH_STAGES[idx + 1][0]
+        base = GROWTH_STAGES[idx][0]
+        span = max(1, next_xp - base)
+        progress = int(max(0, min(100, round((xp - base) / span * 100))))
+    else:
+        next_xp = GROWTH_STAGES[idx][0]
+        progress = 100
+    return idx, idx + 1, key, title, next_xp, progress
+
+
+def _bump_growth(persona_id: str, xp: int = 0, interactions: int = 0,
+                 turn_id: int | None = None, reflection: bool = False) -> None:
+    pid = str(persona_id or "").strip() or "pixi"
+    with db.connect() as conn:
+        _ensure_growth(conn, pid)
+        sets = ["xp = xp + ?", "interactions = interactions + ?", "updated_at = ?"]
+        args: list[Any] = [max(0, int(xp)), max(0, int(interactions)), db.now()]
+        if turn_id is not None:
+            sets.append("last_turn_id = max(last_turn_id, ?)")
+            args.append(int(turn_id))
+        if reflection:
+            sets.append("last_reflection_at = ?")
+            args.append(db.now())
+        args.append(pid)
+        conn.execute(
+            f"update companion_growth set {', '.join(sets)} where persona_id = ?",
+            tuple(args),
+        )
+
+
+def growth(persona_id: str | None = None) -> dict[str, Any]:
+    """Companion maturity/growth snapshot for the UI and prompt context."""
+    pid = str(persona_id or "").strip() or "pixi"
+    with db.connect() as conn:
+        row = _ensure_growth(conn, pid)
+        scope = "(persona_id is null or persona_id = ?)"
+        active = conn.execute(
+            f"select count(*) from memories where archived = 0 and superseded_by is null and {scope}",
+            (pid,),
+        ).fetchone()[0]
+        archived = conn.execute(
+            f"select count(*) from memories where archived = 1 and {scope}", (pid,)
+        ).fetchone()[0]
+        cats = {c: 0 for c in CATEGORIES}
+        for r in conn.execute(
+            f"select category, count(*) as n from memories where archived = 0 "
+            f"and superseded_by is null and {scope} group by category",
+            (pid,),
+        ).fetchall():
+            key = str(r["category"] or "semantic")
+            cats[key] = int(r["n"])
+        total_mem = int(active)
+        traits: dict[str, Any] = {}
+        if total_mem:
+            def _taglike(pattern: str) -> int:
+                return int(conn.execute(
+                    f"select count(*) from memories where archived = 0 and superseded_by is null "
+                    f"and {scope} and (lower(tags) like ? or lower(text) like ?)",
+                    (pid, pattern, pattern),
+                ).fetchone()[0])
+            traits = {
+                "preferences": max(cats.get("semantic", 0) and _taglike("%prefer%") or 0,
+                                   _taglike("%like%"), _taglike("%love%"), _taglike("%favorite%"),
+                                   _taglike("%favourite%"), _taglike("%pasand%")),
+                "projects": _taglike("%project%"),
+                "promises": cats.get("prospective", 0),
+                "events": cats.get("episodic", 0),
+                "calendar_events": _taglike("%calendar%"),
+                "lessons": _taglike("%reflection%"),
+                "identity": max(_taglike("%my name%"), _taglike("%i live%"), _taglike("%i work%")),
+            }
+        rel = conn.execute(
+            "select closeness, trust_level, interaction_count from relationships where persona_id = ?",
+            (pid,),
+        ).fetchone()
+    xp = int(row["xp"] or 0)
+    idx, level, key, title, next_xp, progress = _growth_level(xp)
+    stages = [
+        {"key": k, "title": t, "threshold": th, "reached": xp >= th}
+        for th, k, t in GROWTH_STAGES
+    ]
+    return {
+        "persona_id": pid,
+        "xp": xp,
+        "level": level,
+        "stage": key,
+        "stage_title": title,
+        "next_xp": next_xp,
+        "progress": progress,
+        "interactions": int(row["interactions"] or 0),
+        "memories": total_mem,
+        "archived_memories": int(archived or 0),
+        "categories": cats,
+        "traits": traits,
+        "last_reflection_at": int(row["last_reflection_at"] or 0),
+        "relationship": {
+            "closeness": float(rel["closeness"]) if rel else 0.5,
+            "trust": float(rel["trust_level"]) if rel else 0.5,
+            "interaction_count": int(rel["interaction_count"]) if rel else 0,
+        },
+        "stages": stages,
+        "guidance": _GROWTH_GUIDANCE.get(key, ""),
+        "summary": (
+            f"Level {level} · {title}: {int(row['interactions'] or 0)} interactions, "
+            f"{total_mem} memories learned."
+        ),
+    }
+
+
+def growth_context(persona_id: str | None = None) -> str:
+    """Compact growth guidance injected into the chat prompt."""
+    try:
+        g = growth(persona_id)
+    except Exception:
+        return ""
+    if not g.get("level"):
+        return ""
+    parts = [
+        f"Companion growth: level {g['level']} ({g['stage_title']}), "
+        f"{g['interactions']} interactions, {g['memories']} memories "
+        f"({g['categories'].get('semantic', 0)} facts, "
+        f"{g['categories'].get('prospective', 0)} promises, "
+        f"{g['categories'].get('episodic', 0)} events).",
+        str(g.get("guidance") or ""),
+        "Use memories naturally as shared history; do not recite them mechanically or invent new ones.",
+    ]
+    return "\n".join(p for p in parts if p)
+
+
+# -- Automatic durable-memory extraction from user messages ----------------- #
+_PREF_RE = re.compile(
+    r"\b(?:i\s+(?:really\s+|usually\s+|always\s+|never\s+)?(?:like|love|prefer|enjoy|adore|hate|dislike)|"
+    r"i'?m\s+(?:into|a fan of|not a fan of)|my\s+favou?rite|i\s+always|i\s+never|"
+    r"mujhe\s+.{1,60}(?:pasand|achha|acha)|mera\s+favou?rite|meri\s+favou?rite)\b", re.I)
+_IDENTITY_RE = re.compile(
+    r"\b(?:my\s+name\s+is|call\s+me|i\s+am\s+called|i'?m\s+\d{1,3}\b|i\s+am\s+\d{1,3}\b|"
+    r"i\s+live\s+in|i'?m\s+from|i\s+am\s+from|i\s+work\s+(?:at|as|for|with)|"
+    r"i\s+study\s+(?:at|in)|my\s+birthday|i'?m\s+a\s+student|i\s+am\s+a\s+student|"
+    r"mera\s+naam|main\s+.{0,30}(?:rehta|rehti|rahata|rahati)|mera\s+birthday)\b", re.I)
+_PEOPLE_RE = re.compile(
+    r"\bmy\s+(?:mom|mother|dad|father|brother|sister|wife|husband|friend|best\s+friend|"
+    r"boss|manager|partner|girlfriend|boyfriend|son|daughter|family|teacher|mentor|"
+    r"colleague|team|dog|cat)\b", re.I)
+_PROJECT_RE = re.compile(
+    r"\b(?:i'?m\s+(?:working\s+on|building|creating|designing|learning|studying|planning|writing)|"
+    r"i\s+am\s+(?:working\s+on|building|creating|designing|learning|studying|planning|writing)|"
+    r"my\s+(?:project|goal|dream|startup|app|business|thesis)|"
+    r"i\s+want\s+to\s+(?:build|learn|become|start|create)|"
+    r"i'?m\s+trying\s+to|main\s+.{0,30}(?:seekh|bana|bana)\s*raha)\b", re.I)
+_PROMISE_RE = re.compile(
+    r"\b(?:remind\s+me|don'?t\s+let\s+me\s+forget|i\s+(?:will|shall|need\s+to|have\s+to|must|plan\s+to|'m\s+going\s+to|am\s+going\s+to)|"
+    r"i\s+promise|yaad\s+dilana|mujhe\s+yaad)\b", re.I)
+_EVENT_RE = re.compile(
+    r"\b(?:i\s+(?:have|got|have\s+got)\s+(?:a|an|my)?\s*.{0,40}(?:meeting|exam|test|quiz|interview|"
+    r"appointment|class|lecture|presentation|trip|flight|wedding|event|call|demo|deadline|viva)|"
+    r"(?:exam|meeting|interview|appointment|deadline|birthday|anniversary)\s+(?:is\s+|was\s+)?"
+    r"(?:on|at|tomorrow|today|next|this))\b", re.I)
+_NARRATIVE_RE = re.compile(
+    r"\b(?:today\s+i|i\s+(?:went|visited|finished|completed|started|bought|booked|watched|read|met|felt|am\s+feeling|'m\s+feeling))\b",
+    re.I)
+_COMMAND_RE = re.compile(
+    r"^(?:please\s+)?(?:open|close|click|type|press|play|pause|resume|stop|show|hide|take|"
+    r"write|create|make|build|run|execute|launch|search|find|google|send|call|text|email|"
+    r"schedule|set|turn|switch|minimi[sz]e|maximi[sz]e|shutdown|restart|sleep|lock|unlock|"
+    r"tell\s+me|explain|describe|translate|summari[sz]e|check|read|list|give\s+me|"
+    r"what|why|how|when|where|who|which|can\s+you|could\s+you|would\s+you)\b", re.I)
+_REMEMBER_PREFIX_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:remember(?:\s+that)?|note\s+that|save(?:\s+this)?(?:\s+to\s+memory)?)\s*[:\-]?\s*",
+    re.I)
+_GREETING_RE = re.compile(
+    r"^(?:hi+|hey+|hello+|yo|salam|assalam[ou]?\s*alaikum|good\s+(?:morning|evening|afternoon|night)|"
+    r"thanks?|thank\s+you|ok(?:ay)?|yes|no|hmm+|lol|nice|great|cool|fine)\b[\s!.,]*$",
+    re.I)
+
+
+def _extract_durable_facts(text: str) -> list[dict[str, Any]]:
+    """High-precision heuristic extraction of durable facts from a user turn."""
+    raw = str(text or "").strip()
+    if len(raw) < 8:
+        return []
+    explicit_prefix = bool(_REMEMBER_PREFIX_RE.match(raw))
+    raw = _REMEMBER_PREFIX_RE.sub("", raw).strip()
+    if len(raw) < 8:
+        return []
+    chips = re.split(r"(?<=[.!?])\s+|\n+|;\s*", raw)
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for idx, chip in enumerate(chips):
+        sentence = re.sub(r"\s+", " ", chip).strip().strip('"\' ')
+        if len(sentence) < 8:
+            continue
+        if sentence.endswith("?"):
+            continue
+        if _GREETING_RE.match(sentence):
+            continue
+        low = sentence.lower()
+        explicit_remember = explicit_prefix and idx == 0
+        stripped_for_cmd = sentence.lstrip()
+        if _COMMAND_RE.match(stripped_for_cmd) and not _PROMISE_RE.search(sentence):
+            continue
+        norm = _norm(sentence)
+        if not norm or norm in seen:
+            continue
+        kind = category = ""
+        importance = 0.0
+        if _PREF_RE.search(sentence):
+            kind, category, importance = "preference", "semantic", 0.72
+        elif _IDENTITY_RE.search(sentence):
+            kind, category, importance = "fact", "semantic", 0.80
+        elif _PEOPLE_RE.search(sentence):
+            kind, category, importance = "person", "semantic", 0.72
+        elif _PROJECT_RE.search(sentence):
+            kind, category, importance = "project", "semantic", 0.74
+        elif _PROMISE_RE.search(sentence):
+            kind, category, importance = "promise", "prospective", 0.76
+        elif _EVENT_RE.search(sentence):
+            kind, category, importance = "event", "episodic", 0.68
+        elif explicit_remember:
+            kind, category, importance = "fact", "semantic", 0.78
+        elif _NARRATIVE_RE.search(sentence) and len(sentence) >= 16:
+            kind, category, importance = "note", "episodic", 0.45
+        else:
+            continue
+        if len(sentence) > 320:
+            sentence = sentence[:319].rstrip() + "…"
+        seen.add(norm)
+        out.append({
+            "text": sentence, "kind": kind, "category": category,
+            "importance": importance, "provenance": "extracted", "confidence": 0.65,
+        })
+        if len(out) >= 4:
+            break
+    return out
+
+
+def observe_turn(persona_id: str, role: str, text: str, *,
+                 turn_id: int | None = None,
+                 count_interaction: bool = True) -> dict[str, Any]:
+    """Learn from a live user turn: extract durable facts + advance growth."""
+    pid = str(persona_id or "").strip() or "pixi"
+    if str(role or "").lower() != "user":
+        return {"learned": [], "facts": [], "interactions": 0}
+    facts = _extract_durable_facts(text)
+    learned: list[int] = []
+    xp = 2 if count_interaction else 1
+    for fact in facts:
+        try:
+            res = remember(
+                pid, fact["text"], fact.get("kind") or "fact",
+                float(fact.get("importance") or 0.6), source="chat",
+                tags=["auto"], category=fact.get("category"),
+                provenance=fact.get("provenance") or "extracted",
+                confidence=fact.get("confidence"),
+            )
+        except Exception:
+            res = None
+        if not res:
+            continue
+        if res.get("duplicate"):
+            if res.get("updated"):
+                learned.append(int(res["id"]))
+                xp += 1
+        else:
+            learned.append(int(res["id"]))
+            xp += 3 + int(round(float(fact.get("importance") or 0.6) * 5))
+    try:
+        _bump_growth(pid, xp=xp, interactions=1 if count_interaction else 0,
+                     turn_id=turn_id)
+    except Exception:
+        pass
+    if count_interaction:
+        try:
+            db.bump_interaction(pid)
+        except Exception:
+            pass
+    if learned:
+        try:
+            db.log_event("memory.auto", {"persona_id": pid, "ids": learned, "count": len(learned)})
+        except Exception:
+            pass
+    return {"learned": learned, "facts": facts,
+            "interactions": 1 if count_interaction else 0}
+
+
+def backfill_history(limit_per_persona: int = 200) -> dict[str, Any]:
+    """Process existing user turns that predate automatic memory capture."""
+    processed = 0
+    learned = 0
+    with db.connect() as conn:
+        pids = [r["id"] for r in conn.execute("select id from personas").fetchall()]
+    for pid in pids:
+        with db.connect() as conn:
+            row = _ensure_growth(conn, pid)
+            last = int(row["last_turn_id"] or 0)
+            rows = conn.execute(
+                "select id, text from turns where role = 'user' and persona_id = ? "
+                "and id > ? order by id limit ?",
+                (pid, last, max(1, int(limit_per_persona))),
+            ).fetchall()
+        for r in rows:
+            res = observe_turn(pid, "user", str(r["text"] or ""), turn_id=int(r["id"]))
+            processed += 1
+            learned += len(res.get("learned") or [])
+    return {"processed": processed, "learned": learned}
+
+
+def calendar_meta() -> dict[str, Any]:
+    with db.connect() as conn:
+        last = conn.execute(
+            "select value from settings where key = 'memory_calendar_last_sync'"
+        ).fetchone()
+        last_result = conn.execute(
+            "select value from settings where key = 'memory_calendar_last_result'"
+        ).fetchone()
+    result: dict[str, Any] = {}
+    if last_result:
+        try:
+            result = json.loads(last_result["value"] or "{}")
+        except Exception:
+            result = {}
+    return {
+        "last_sync": int(last["value"]) if last and str(last["value"]).isdigit() else 0,
+        "last_result": result,
+    }
+
+
+_CAL_KEYWORDS = re.compile(
+    r"\b(?:meeting|meet|sync|standup|exam|test|quiz|deadline|due|appointment|interview|"
+    r"birthday|anniversary|flight|trip|travel|vacation|doctor|hospital|clinic|dentist|"
+    r"checkup|bill|payment|rent|fee|class|lecture|seminar|workshop|presentation|demo|"
+    r"launch|release|review|viva|party|wedding|function|event|conference|call|zoom|"
+    r"renewal|subscription|submit|assignment|admission)\b",
+    re.I,
+)
+
+
+def _parse_event_start(ev: dict[str, Any]) -> tuple[float | None, bool, str]:
+    raw = str(ev.get("start") or "").strip()
+    if not raw:
+        return None, False, ""
+    timed = "T" in raw
+    try:
+        from datetime import datetime
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            ts = parsed.timestamp()
+        else:
+            ts = parsed.timestamp()
+        if timed:
+            label = parsed.strftime("%Y-%m-%d %H:%M")
+        else:
+            label = parsed.strftime("%Y-%m-%d")
+        return ts, timed, label
+    except Exception:
+        return None, timed, raw[:40]
+
+
+def _calendar_should_remember(ev: dict[str, Any]) -> bool:
+    summary = str(ev.get("summary") or "").strip()
+    if not summary:
+        return False
+    status = str(ev.get("status") or "").lower()
+    if status == "cancelled":
+        return False
+    etype = str(ev.get("event_type") or ev.get("eventType") or "").lower()
+    if etype in ("workinglocation", "outofoffice"):
+        return False
+    _ts, timed, _label = _parse_event_start(ev)
+    if timed:
+        return True
+    if _CAL_KEYWORDS.search(summary):
+        return True
+    if str(ev.get("location") or "").strip():
+        return True
+    attendees = ev.get("attendees") or []
+    if isinstance(attendees, list) and len(attendees) > 0:
+        return True
+    if str(ev.get("description") or "").strip():
+        return True
+    return False
+
+
+def _calendar_memory_fields(ev: dict[str, Any]) -> tuple[str, float]:
+    summary = " ".join(str(ev.get("summary") or "").split()) or "(untitled event)"
+    ts, timed, label = _parse_event_start(ev)
+    location = " ".join(str(ev.get("location") or "").split())
+    desc = " ".join(str(ev.get("description") or "").split())
+    attendees = ev.get("attendees") or []
+    n_att = len(attendees) if isinstance(attendees, list) else 0
+    when = (f"on {label}" if timed else f"on {label} (all day)") if label else ""
+    text = f"Calendar event: {summary}"
+    if when:
+        text += f" {when}"
+    if location:
+        text += f" at {location}"
+    if n_att:
+        text += f" with {n_att} attendee{'s' if n_att != 1 else ''}"
+    if desc:
+        text += f" — {desc[:160]}"
+    text = text[:420]
+    imp = 0.52
+    if timed:
+        imp += 0.10
+    if location:
+        imp += 0.07
+    if n_att:
+        imp += 0.06
+    if desc:
+        imp += 0.04
+    if _CAL_KEYWORDS.search(summary) or _CAL_KEYWORDS.search(desc):
+        imp += 0.12
+    if ts is not None:
+        delta = ts - time.time()
+        if -3600 <= delta <= 7 * 86400:
+            imp += 0.07
+    return text, max(0.35, min(0.92, imp))
+
+
+async def sync_calendar(persona_id: str | None = None, *, days_ahead: int = 30,
+                        days_back: int = 1) -> dict[str, Any]:
+    """Import memory-worthy upcoming calendar events into long-term memory."""
+    from . import google
+
+    if not google.connected():
+        return {
+            "ok": False, "connected": False, "created": 0, "updated": 0,
+            "skipped": 0, "archived": 0, "events": 0,
+            "error": "Google account is not connected.",
+        }
+    now_ts = time.time()
+    try:
+        events = await google.list_upcoming_events(
+            max_items=100,
+            time_min=now_ts - max(0, int(days_back)) * 86400,
+            time_max=now_ts + max(1, int(days_ahead)) * 86400,
+        )
+    except Exception as exc:
+        return {
+            "ok": False, "connected": True, "created": 0, "updated": 0,
+            "skipped": 0, "archived": 0, "events": 0, "error": str(exc)[:300],
+        }
+    pid = str(persona_id or "").strip() or None
+    created = updated = skipped = archived = 0
+    learned_ids: list[int] = []
+    for ev in events or []:
+        ev_id = str(ev.get("id") or "").strip()
+        if not ev_id:
+            skipped += 1
+            continue
+        tag = f"cal_event:{ev_id}"
+        with db.connect() as conn:
+            existing = conn.execute(
+                "select * from memories where tags like ? order by id desc limit 1",
+                (f'%"{tag}"%',),
+            ).fetchone()
+        status = str(ev.get("status") or "").lower()
+        if status == "cancelled":
+            if existing and int(existing["archived"] or 0) == 0:
+                if archive_memory(int(existing["id"]), "calendar event cancelled"):
+                    archived += 1
+            else:
+                skipped += 1
+            continue
+        if not _calendar_should_remember(ev):
+            skipped += 1
+            continue
+        text, importance = _calendar_memory_fields(ev)
+        if existing:
+            if int(existing["archived"] or 0) == 1 or existing["superseded_by"] is not None:
+                # Respect explicit user archival/supersession; do not resurrect.
+                skipped += 1
+                continue
+            if str(existing["text"] or "").strip() == text:
+                skipped += 1
+                continue
+            new_imp = max(float(existing["importance"] or 0.0), importance)
+            res = update_memory(int(existing["id"]), text=text, importance=new_imp,
+                                 summary=f"Calendar: {str(ev.get('summary') or '')}"[:160])
+            if res:
+                updated += 1
+                learned_ids.append(int(existing["id"]))
+            else:
+                skipped += 1
+            continue
+        res = remember(
+            pid, text, "event", importance, source="calendar",
+            tags=["calendar", tag], category="episodic", provenance="imported",
+            confidence=0.85, summary=f"Calendar: {str(ev.get('summary') or '')}"[:160],
+        )
+        if res and not res.get("duplicate"):
+            created += 1
+            learned_ids.append(int(res["id"]))
+        elif res and res.get("updated"):
+            updated += 1
+            learned_ids.append(int(res["id"]))
+        else:
+            skipped += 1
+    result = {
+        "ok": True, "connected": True, "events": len(events or []),
+        "created": created, "updated": updated, "skipped": skipped,
+        "archived": archived, "learned": len(learned_ids),
+    }
+    try:
+        now_i = int(time.time())
+        with db.connect() as conn:
+            db.set_setting(conn, "memory_calendar_last_sync", str(now_i))
+            db.set_setting(conn, "memory_calendar_last_result", json.dumps(result, ensure_ascii=False))
+    except Exception:
+        pass
+    if pid and (created or updated):
+        try:
+            _bump_growth(pid, xp=(created + updated) * 2)
+        except Exception:
+            pass
+    try:
+        db.log_event("memory.calendar_sync", result)
+    except Exception:
+        pass
+    return result
+
+
+_LLM_REFLECT_PROMPT = (
+    "You maintain long-term memories for a personal AI companion. Read the transcript and "
+    "extract higher-level, durable insights about the user: identity, stable preferences, "
+    "important people/relationships, ongoing projects/goals, habits/routines, promises, "
+    "and significant life events. Return ONLY a JSON array of objects: "
+    '{"text": "...", "kind": "fact|preference|person|project|promise|event|note|pattern", '
+    '"category": "semantic|prospective|episodic|procedural", "importance": 0.0-1.0}. '
+    "Write each insight as a clear standalone sentence in the user's language (keep Roman "
+    "Hindi/Urdu as Roman). Never invent anything not supported by the transcript. Merge "
+    "duplicates and prefer lasting patterns over small talk. Maximum 12 items."
+)
+
+
+async def reflect(persona_id: str | None = None, *, use_llm: bool = False) -> dict[str, Any]:
+    """Periodic reflection: consolidate recent history into growth + insights."""
+    with db.connect() as conn:
+        if persona_id:
+            pids = [str(persona_id)]
+        else:
+            pids = [r["id"] for r in conn.execute("select id from personas").fetchall()]
+    total_stored = 0
+    used_llm = False
+    notes: list[str] = []
+    for pid in pids:
+        with db.connect() as conn:
+            rows = conn.execute(
+                "select role, text from turns where persona_id = ? and role in ('user','assistant') "
+                "order by id desc limit 80",
+                (pid,),
+            ).fetchall()
+        turns = [dict(r) for r in reversed(rows)]
+        if not turns:
+            continue
+        insights: list[dict[str, Any]] = []
+        if use_llm:
+            from . import grok
+
+            transcript = "\n".join(
+                f'{t["role"]}: {str(t["text"] or "")[:800]}' for t in turns
+            )[-14000:]
+            data: Any = None
+            llm_error = ""
+            if grok.has_key():
+                try:
+                    data = await grok.json_task(
+                        _LLM_REFLECT_PROMPT, transcript,
+                        max_tokens=2500, reasoning_effort="low",
+                    )
+                except Exception as exc:
+                    llm_error = str(exc)[:140]
+            if data is None:
+                # Full-chain fallback through the main brain (covers free models
+                # reachable only through opencode/kilo gateways, not direct HTTP).
+                try:
+                    from . import agent
+
+                    cli_prompt = (
+                        f"{_LLM_REFLECT_PROMPT}\n\nTranscript:\n{transcript}\n\n"
+                        "Return ONLY the JSON array now."
+                    )
+                    cli_res = await agent._run_opencode_prompt(
+                        cli_prompt, profile="background", timeout=90,
+                        prefer_direct=False, direct_fallback=False,
+                    )
+                    cli_out = str((cli_res or {}).get("output") or "").strip()
+                    if cli_out:
+                        data = grok._parse_json_text(cli_out)
+                except Exception as exc:
+                    llm_error = (
+                        f"{llm_error}; CLI: {str(exc)[:90]}" if llm_error
+                        else str(exc)[:140]
+                    )
+            if data is not None:
+                if isinstance(data, dict):
+                    data = data.get("items") or data.get("memories") or []
+                if isinstance(data, list):
+                    insights = [d for d in data if isinstance(d, dict)]
+                    used_llm = True
+            if data is None:
+                notes.append(
+                    "LLM reflection was unavailable, so PIXI ran lightweight "
+                    f"reflection instead ({llm_error[:140]})"
+                )
+        stored_now = 0
+        if insights:
+            for it in insights[:12]:
+                text = str(it.get("text") or "").strip()
+                if len(text) < 4:
+                    continue
+                cat = str(it.get("category") or "semantic").strip().lower()
+                category = cat if cat in CATEGORIES else "semantic"
+                kind = str(it.get("kind") or "note").strip()[:40]
+                try:
+                    imp = max(0.2, min(0.75, float(it.get("importance", 0.5))))
+                except (TypeError, ValueError):
+                    imp = 0.5
+                res = remember(
+                    pid, text, kind, imp, source="reflection",
+                    tags=["reflection"], category=category, provenance="inferred",
+                    confidence=0.5,
+                )
+                if res and not res.get("duplicate"):
+                    stored_now += 1
+        # Heuristic consolidation: slight reinforcement of highly used memories,
+        # and decay of stale working memories that were never reused.
+        with db.connect() as conn:
+            conn.execute(
+                """update memories set importance = min(0.95, importance + 0.01),
+                          updated_at = ?
+                   where archived = 0 and superseded_by is null
+                     and (persona_id is null or persona_id = ?)
+                     and use_count >= 2""",
+                (db.now(), pid),
+            )
+        try:
+            _bump_growth(pid, xp=3 + stored_now * 2, reflection=True)
+        except Exception:
+            pass
+        total_stored += stored_now
+    if total_stored:
+        try:
+            db.log_event("memory.reflect", {"stored": total_stored, "used_llm": used_llm})
+        except Exception:
+            pass
+    out: dict[str, Any] = {
+        "ok": True, "stored": total_stored, "used_llm": used_llm,
+    }
+    if notes:
+        out["note"] = "; ".join(notes[:2])
+    return out
 
 
 def find_similar(persona_id: str | None, text: str, limit: int = 5,

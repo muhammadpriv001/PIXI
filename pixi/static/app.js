@@ -3140,6 +3140,49 @@ function renderStats(stats) {
   });
 }
 
+function renderMemoryGrowth(g) {
+  if (!g) return;
+  const title = $("#memory-growth-title");
+  const level = $("#memory-growth-level");
+  const fill = $("#memory-growth-fill");
+  const meta = $("#memory-growth-meta");
+  const traits = $("#memory-growth-traits");
+  if (title) title.textContent = g.stage_title || "New companion";
+  if (level) level.textContent = `Level ${g.level ?? 1}`;
+  if (fill) fill.style.width = `${Math.max(0, Math.min(100, Number(g.progress || 0)))}%`;
+  const bar = fill?.parentElement;
+  if (bar) {
+    bar.setAttribute("aria-valuenow", String(Math.round(Number(g.progress || 0))));
+    bar.title = g.next_xp > g.xp
+      ? `${Math.max(0, Number(g.next_xp) - Number(g.xp))} XP to the next stage`
+      : "Highest stage reached";
+  }
+  if (meta) {
+    const parts = [
+      `${g.interactions ?? 0} interactions`,
+      `${g.memories ?? 0} memories`,
+    ];
+    if (g.next_xp > g.xp) parts.push(`${Math.max(0, Number(g.next_xp) - Number(g.xp))} XP to next stage`);
+    else parts.push("highest stage reached");
+    meta.textContent = parts.join(" · ");
+  }
+  if (traits) {
+    const t = g.traits || {};
+    const labels = [
+      ["preferences", "preferences"],
+      ["projects", "projects"],
+      ["promises", "promises"],
+      ["events", "events"],
+      ["calendar_events", "calendar"],
+      ["identity", "about you"],
+      ["lessons", "insights"],
+    ];
+    const chips = labels.filter(([k]) => Number(t[k] || 0) > 0)
+      .map(([k, label]) => `<span class="memory-trait">${escapeHtml(label)}<b>${Number(t[k] || 0)}</b></span>`);
+    traits.innerHTML = chips.join("");
+  }
+}
+
 const MEMORY_CATEGORY_LABELS = {
   semantic: "Fact",
   episodic: "Event",
@@ -3186,13 +3229,26 @@ async function loadMemory(query = "") {
     if (cat) url += `&category=${encodeURIComponent(cat)}`;
     const res = await api(url);
     renderStats(res.stats);
+    renderMemoryGrowth(res.growth);
     renderEmbedInfo(res.embeddings);
+    const cal = res.calendar || {};
+    const calBtn = $("#memory-calendar-sync");
+    if (calBtn) {
+      calBtn.disabled = !cal.connected;
+      calBtn.title = cal.connected
+        ? "Import important upcoming calendar events"
+        : "Connect Google Calendar to import events";
+    }
     const items = res.memories || [];
     const list = $("#memory-list");
     if (list) {
       list.innerHTML = "";
       if (!items.length) {
-        list.innerHTML = `<p class="muted small">Nothing stored yet. Talk, or add a memory with +.</p>`;
+        const q = (query || "").trim();
+        const cat = $("#memory-category-filter")?.value || "";
+        list.innerHTML = `<p class="muted small">${q || cat
+          ? "No memories match this search or filter."
+          : "No memories yet. Keep chatting — PIXI learns preferences, people, projects, promises and important calendar events automatically. You can also add one with +."}</p>`;
       } else {
         for (const m of items) {
           const el = document.createElement("div");
@@ -3264,7 +3320,11 @@ async function loadMemory(query = "") {
     renderNotes(notes);
     if (res.stats) $("#node-memory-count").textContent = res.stats.memories ?? 0;
     return items;
-  } catch { return []; }
+  } catch (err) {
+    const list = $("#memory-list");
+    if (list) list.innerHTML = `<p class="muted small">Could not load memories: ${escapeHtml(err?.message || "unknown error")}</p>`;
+    return [];
+  }
 }
 
 function renderNotes(items) {
@@ -3296,6 +3356,49 @@ async function addMemory(kind = "fact") {
     await loadMemory();
     toast("Saved.", "ok");
   } catch (err) { toast(err.message, "bad"); }
+}
+
+async function syncMemoryCalendar() {
+  const btn = $("#memory-calendar-sync");
+  if (btn?.classList.contains("is-busy")) return;
+  btn?.classList.add("is-busy");
+  try {
+    const res = await api("/api/memory/calendar/sync", {
+      method: "POST",
+      body: JSON.stringify({ persona_id: S.personaId || "" }),
+    });
+    if (!res.ok) {
+      toast(res.error || "Calendar is not connected.", "bad");
+      return;
+    }
+    const bits = [`${res.created || 0} new`, `${res.updated || 0} updated`];
+    if (res.skipped) bits.push(`${res.skipped} skipped`);
+    toast(`Calendar memories synced: ${bits.join(", ")}.`, "ok");
+    await loadMemory($("#memory-search")?.value.trim() || "");
+  } catch (err) {
+    toast(err.message, "bad");
+  } finally {
+    btn?.classList.remove("is-busy");
+  }
+}
+
+async function reflectMemory() {
+  const btn = $("#memory-reflect");
+  if (btn?.classList.contains("is-busy")) return;
+  btn?.classList.add("is-busy");
+  try {
+    const res = await api("/api/memory/reflect", {
+      method: "POST",
+      body: JSON.stringify({ persona_id: S.personaId || "", use_llm: true }),
+    });
+    if (res.stored) toast(`Reflected on recent chats: ${res.stored} new insight${res.stored === 1 ? "" : "s"} learned.`, "ok");
+    else toast(res.note || "Reflected — nothing new to add yet.", "ok");
+    await loadMemory($("#memory-search")?.value.trim() || "");
+  } catch (err) {
+    toast(err.message, "bad");
+  } finally {
+    btn?.classList.remove("is-busy");
+  }
 }
 
 async function compressMemory() {
@@ -4309,6 +4412,12 @@ function connectWs() {
       try { setTicker(""); } catch {}
     } else if (data.type === "automation.preemption.decision") {
       try { logEvent(`Automation ${data.action || "updated"} after user input`); } catch {}
+    } else if (data.type === "memory.updated") {
+      try {
+        if (!$("#memory-modal").classList.contains("hidden")) {
+          loadMemory($("#memory-search")?.value.trim() || "");
+        }
+      } catch {}
     } else if (data.type === "monitor.alert") {
       const name = data.persona_name || "System Monitor";
       const full = String(data.text || "Critical issue detected.");
@@ -6185,6 +6294,8 @@ function bind() {
   $("#note-add").onclick = () => addMemory("note");
   $("#memory-chunk").onclick = compressMemory;
   $("#memory-chunk-2").onclick = compressMemory;
+  $("#memory-calendar-sync")?.addEventListener("click", syncMemoryCalendar);
+  $("#memory-reflect")?.addEventListener("click", reflectMemory);
   $("#memory-refresh").onclick = () => loadMemory();
 
   /* settings */

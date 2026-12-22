@@ -246,6 +246,26 @@ async def _run_due_monitors() -> None:
 
 
 _PERSONA_MONITOR_TASK: asyncio.Task | None = None
+_MEMORY_GROWTH_TASK: asyncio.Task | None = None
+
+
+async def _memory_growth_loop() -> None:
+    """Keep PIXI growing: backfill/learn from history, sync calendar events, reflect."""
+    await asyncio.sleep(3)
+    while True:
+        try:
+            await asyncio.to_thread(memory.backfill_history)
+        except Exception:
+            log.exception("memory history backfill failed")
+        try:
+            await memory.sync_calendar(None)
+        except Exception:
+            log.debug("calendar memory sync failed", exc_info=True)
+        try:
+            await memory.reflect(None, use_llm=False)
+        except Exception:
+            log.debug("heuristic memory reflection failed", exc_info=True)
+        await asyncio.sleep(900)
 
 
 async def _monitor_loop() -> None:
@@ -324,6 +344,13 @@ async def _startup() -> None:
         await monitor.start()
     except Exception:
         log.exception("proactive monitor failed to start")
+    # Companion memory growth: learn from existing/new turns, import calendar
+    # events worth remembering, and periodically reflect.
+    global _MEMORY_GROWTH_TASK
+    try:
+        _MEMORY_GROWTH_TASK = _asyncio.create_task(_memory_growth_loop())
+    except Exception:
+        _MEMORY_GROWTH_TASK = None
     # Native control overlay (hidden until Agent S3 takes control of the PC).
     try:
         agent_s.ensure_overlay(force=True)
@@ -363,8 +390,19 @@ async def _startup() -> None:
 @app.on_event("shutdown")
 async def _shutdown() -> None:
     global _PERSONA_MONITOR_TASK
+    global _MEMORY_GROWTH_TASK
     try:
         await monitor.stop()
+    except Exception:
+        pass
+    try:
+        if _MEMORY_GROWTH_TASK and not _MEMORY_GROWTH_TASK.done():
+            _MEMORY_GROWTH_TASK.cancel()
+            try:
+                await _MEMORY_GROWTH_TASK
+            except (asyncio.CancelledError, Exception):
+                pass
+        _MEMORY_GROWTH_TASK = None
     except Exception:
         pass
     try:
@@ -2646,6 +2684,11 @@ def get_memory(persona_id: str | None = None, q: str = "", limit: int = 100,
         ),
         "stats": memory.stats(),
         "embeddings": memory.embeddings_info(),
+        "growth": memory.growth(persona_id),
+        "calendar": {
+            **memory.calendar_meta(),
+            "connected": bool(google.connected()),
+        },
     }
 
 
@@ -2770,6 +2813,43 @@ async def chunk_memory(
         # Build context/rules .md files from previous sessions, then start fresh opencode sessions.
         result["sessions"] = agent.refresh_opencode_sessions(clear_existing=True)
     return result
+
+
+class MemoryCalendarSyncIn(BaseModel):
+    persona_id: str | None = None
+    days_ahead: int = 30
+
+
+class MemoryReflectIn(BaseModel):
+    persona_id: str | None = None
+    use_llm: bool = True
+
+
+@app.get("/api/memory/growth")
+def memory_growth(persona_id: str | None = None,
+                  token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "growth": memory.growth(persona_id),
+            "calendar": {**memory.calendar_meta(), "connected": bool(google.connected())}}
+
+
+@app.post("/api/memory/calendar/sync")
+async def memory_calendar_sync(body: MemoryCalendarSyncIn | None = None,
+                               token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    b = body or MemoryCalendarSyncIn()
+    res = await memory.sync_calendar(
+        b.persona_id, days_ahead=max(1, min(int(b.days_ahead or 30), 90))
+    )
+    return res
+
+
+@app.post("/api/memory/reflect")
+async def memory_reflect(body: MemoryReflectIn | None = None,
+                         token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    b = body or MemoryReflectIn()
+    return await memory.reflect(b.persona_id, use_llm=bool(b.use_llm))
 
 
 class MemoryUpdateIn(BaseModel):
