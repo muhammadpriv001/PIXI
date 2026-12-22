@@ -2246,15 +2246,26 @@
     AR.apps = Array.isArray(apps) ? apps.filter((a) => a && a.name) : [];
     if (AR.dockOpen) renderAppDock();
   }
+  const DESKTOP_APP_ENTRY = {
+    id: '__desktop__',
+    name: 'Desktop (Whole Screen)',
+    appId: '__desktop__',
+    launch: 'desktop',
+    kind: 'desktop',
+    exe: '',
+    icon: 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7dd3fc" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>'),
+  };
+
   function renderAppDock() {
     const list = $("#ar-app-dock-list");
     if (!list) return;
-    if (!AR.apps.length) {
+    const apps = [DESKTOP_APP_ENTRY].concat(AR.apps || []);
+    if (!apps.length) {
       list.innerHTML = '<div class="ar-empty">No applications found from the desktop shell yet.</div>';
       return;
     }
     list.innerHTML = "";
-    AR.apps.forEach((app) => {
+    apps.forEach((app) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "ar-app-item";

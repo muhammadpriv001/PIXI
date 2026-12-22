@@ -36,12 +36,49 @@ public static class PixiEmbed {
   [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);
   [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int left, int top, int right, int bottom);
+  [DllImport("gdi32.dll")] public static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
   [DllImport("user32.dll")] public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool redraw);
   [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
   [DllImport("user32.dll")] static extern IntPtr SetProcessDpiAwarenessContext(IntPtr ctx);
   [DllImport("shcore.dll")] static extern int SetProcessDpiAwareness(int awareness);
   [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
   [DllImport("user32.dll")] static extern bool SystemParametersInfo(uint action, uint param, ref RECT rect, uint winIni);
+  [DllImport("user32.dll")] public static extern IntPtr GetShellWindow();
+  [DllImport("user32.dll")] public static extern IntPtr GetDesktopWindow();
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+  [DllImport("user32.dll")] static extern int GetSystemMetrics(int nIndex);
+  [DllImport("user32.dll")] public static extern bool SetWindowDisplayAffinity(IntPtr hwnd, uint dwAffinity);
+  [DllImport("user32.dll")] static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] static extern void mouse_event(uint dwFlags, int dx, int dy, int dwData, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll")] static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+  [DllImport("user32.dll")] static extern short VkKeyScan(char ch);
+  [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT Point);
+  [DllImport("user32.dll")] static extern bool InvalidateRect(IntPtr hWnd, IntPtr lpRect, bool bErase);
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+  [DllImport("gdi32.dll")] static extern int SetStretchBltMode(IntPtr hdc, int iStretchMode);
+  [DllImport("gdi32.dll")] static extern bool SetBrushOrgEx(IntPtr hdc, int x, int y, IntPtr lppt);
+  [DllImport("gdi32.dll")] static extern bool StretchBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, int wSrc, int hSrc, uint rop);
+  [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr hdcDest, int xDest, int yDest, int wDest, int hDest, IntPtr hdcSrc, int xSrc, int ySrc, uint rop);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int nWidth, int nHeight);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateSolidBrush(uint crColor);
+  [DllImport("user32.dll")] static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+
+  [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagInitialize();
+  [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagUninitialize();
+  [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagSetWindowSource(IntPtr hwnd, RECT rect);
+  [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagSetWindowTransform(IntPtr hwnd, ref MAGTRANSFORM pTransform);
+  [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagSetWindowFilterList(IntPtr hwnd, int dwFilterMode, int count, IntPtr[] pHWND);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MAGTRANSFORM {
+    public float m00, m10, m20;
+    public float m01, m11, m21;
+    public float m02, m12, m22;
+  }
 
   [DllImport("user32.dll", SetLastError = true)] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
 
@@ -126,10 +163,70 @@ public static class PixiEmbed {
   static IntPtr _thumbId = IntPtr.Zero;
   static int _thumbW = 1;
   static int _thumbH = 1;
+  static bool _thumbDesktop = false;
+  static int _deskX = 0, _deskY = 0, _deskW = 1, _deskH = 1;
+  static IntPtr _thumbParent = IntPtr.Zero;
+  static IntPtr _magChild = IntPtr.Zero;
+  static long _lastDeskRender = 0;
+  static long _deskIntervalTicks = 10000000; // 1s default
+  static int _deskFailCount = 0;
 
   /* Pump the helper thread's Win32 message queue. The persistent PowerShell
      loop waits on stdin, so without this the thumbnail host never receives
      mouse/keyboard/paint messages and the embedded app appears frozen. */
+  public static void RenderDesktopThumb() {
+    if (!_thumbDesktop || _thumbHost == IntPtr.Zero || !IsWindow(_thumbHost)) return;
+    if (!IsWindowVisible(_thumbHost)) return;
+    RECT rc; GetClientRect(_thumbHost, out rc);
+    int w = Math.Max(1, rc.Right - rc.Left);
+    int h = Math.Max(1, rc.Bottom - rc.Top);
+    int vw = Math.Max(1, _deskW);
+    int vh = Math.Max(1, _deskH);
+    double fit = Math.Min((double)w / (double)vw, (double)h / (double)vh);
+    int dw = Math.Max(1, (int)Math.Round(vw * fit));
+    int dh = Math.Max(1, (int)Math.Round(vh * fit));
+    int dx = (w - dw) / 2;
+    int dy = (h - dh) / 2;
+
+    IntPtr hdcScreen = GetDC(IntPtr.Zero);
+    IntPtr hdcDest = GetDC(_thumbHost);
+    IntPtr hdcMem = IntPtr.Zero;
+    IntPtr bmp = IntPtr.Zero;
+    IntPtr old = IntPtr.Zero;
+    if (hdcDest == IntPtr.Zero || hdcScreen == IntPtr.Zero) {
+      if (hdcDest != IntPtr.Zero) ReleaseDC(_thumbHost, hdcDest);
+      if (hdcScreen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdcScreen);
+      _deskFailCount++;
+      return;
+    }
+    try {
+      // Capture full desktop into RAM, then scale to box (CPU/GDI, no Magnifier GPU path).
+      hdcMem = CreateCompatibleDC(hdcScreen);
+      bmp = CreateCompatibleBitmap(hdcScreen, vw, vh);
+      if (hdcMem == IntPtr.Zero || bmp == IntPtr.Zero) { _deskFailCount++; return; }
+      old = SelectObject(hdcMem, bmp);
+      BitBlt(hdcMem, 0, 0, vw, vh, hdcScreen, _deskX, _deskY, 0x00CC0020 /*SRCCOPY*/);
+
+
+      IntPtr brush = CreateSolidBrush(0x000000);
+      RECT full = new RECT(); full.Left = 0; full.Top = 0; full.Right = w; full.Bottom = h;
+      FillRect(hdcDest, ref full, brush);
+      DeleteObject(brush);
+      SetBrushOrgEx(hdcDest, 0, 0, IntPtr.Zero);
+      SetStretchBltMode(hdcDest, 4); // HALFTONE (best GDI downscale)
+      StretchBlt(hdcDest, dx, dy, dw, dh, hdcMem, 0, 0, vw, vh, 0x00CC0020 /*SRCCOPY*/);
+      _deskFailCount = 0;
+    } catch {
+      _deskFailCount++;
+    } finally {
+      if (hdcMem != IntPtr.Zero && old != IntPtr.Zero) SelectObject(hdcMem, old);
+      if (bmp != IntPtr.Zero) DeleteObject(bmp);
+      if (hdcMem != IntPtr.Zero) DeleteDC(hdcMem);
+      ReleaseDC(IntPtr.Zero, hdcScreen);
+      ReleaseDC(_thumbHost, hdcDest);
+    }
+  }
+
   public static void PumpMessages() {
     try {
       MSG msg;
@@ -138,6 +235,20 @@ public static class PixiEmbed {
         if (msg.message == 0x0012) break; // WM_QUIT
         TranslateMessage(ref msg);
         DispatchMessage(ref msg);
+      }
+      if (_thumbDesktop) {
+        long now = DateTime.Now.Ticks;
+        // Back off if rendering is failing or was slow; skip feed instead of crashing.
+        long interval = _deskIntervalTicks;
+        if (_deskFailCount > 0) interval = Math.Min(50000000, interval * (1 + _deskFailCount)); // up to 5s
+        if (now - _lastDeskRender > interval) {
+          _lastDeskRender = now;
+          long started = DateTime.Now.Ticks;
+          try { RenderDesktopThumb(); } catch { _deskFailCount++; }
+          long elapsed = DateTime.Now.Ticks - started;
+          if (elapsed > 2500000) _deskIntervalTicks = Math.Min(50000000, Math.Max(_deskIntervalTicks, elapsed * 4)); // slow frame -> back off
+          else if (_deskFailCount == 0 && _deskIntervalTicks > 10000000) _deskIntervalTicks = Math.Max(10000000, _deskIntervalTicks - 1000000); // recover slowly
+        }
       }
     } catch {}
   }
@@ -157,6 +268,22 @@ public static class PixiEmbed {
     if (sy < 0) sy = 0;
     if (sx >= _thumbW) sx = _thumbW - 1;
     if (sy >= _thumbH) sy = _thumbH - 1;
+  }
+
+  static void HostToDesktopScreen(int x, int y, out int sx, out int sy) {
+    RECT rc;
+    GetClientRect(_thumbHost, out rc);
+    int cw = Math.Max(1, rc.Right - rc.Left);
+    int ch = Math.Max(1, rc.Bottom - rc.Top);
+    double scale = Math.Min((double)cw / (double)_deskW, (double)ch / (double)_deskH);
+    int dw = Math.Max(1, (int)Math.Round(_deskW * scale));
+    int dh = Math.Max(1, (int)Math.Round(_deskH * scale));
+    int dx = (cw - dw) / 2;
+    int dy = (ch - dh) / 2;
+    int lx = x - dx; if (lx < 0) lx = 0; if (lx > dw) lx = dw;
+    int ly = y - dy; if (ly < 0) ly = 0; if (ly > dh) ly = dh;
+    sx = _deskX + (int)Math.Round((double)lx * _deskW / Math.Max(1, dw));
+    sy = _deskY + (int)Math.Round((double)ly * _deskH / Math.Max(1, dh));
   }
 
   static IntPtr DeepestChildAtSourceClient(int sx, int sy, out int localX, out int localY) {
@@ -194,12 +321,57 @@ public static class PixiEmbed {
     return _thumbSrc;
   }
 
+  static void SendDesktopMouse(uint msg, IntPtr wParam, IntPtr lParam) {
+    int x = (short)(lParam.ToInt64() & 0xFFFF);
+    int y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+    int sx, sy;
+    if (msg == 0x020A) { // WM_MOUSEWHEEL: screen coords in lParam
+      POINT p;
+      p.X = (short)(lParam.ToInt64() & 0xFFFF);
+      p.Y = (short)((lParam.ToInt64() >> 16) & 0xFFFF);
+      ScreenToClient(_thumbHost, ref p);
+      HostToDesktopScreen(p.X, p.Y, out sx, out sy);
+    } else {
+      HostToDesktopScreen(x, y, out sx, out sy);
+    }
+    POINT screenPt; screenPt.X = sx; screenPt.Y = sy;
+    // Map to the real window at the desktop position without moving the cursor.
+    IntPtr target = WindowFromPoint(screenPt);
+    if (target == IntPtr.Zero) return;
+    // Don't forward into our own host/parent.
+    if (target == _thumbHost || target == _thumbParent || target == _magChild) return;
+    for (int i = 0; i < 10; i++) {
+      POINT cp = screenPt; ScreenToClient(target, ref cp);
+      IntPtr child = ChildWindowFromPointEx(target, cp, 0x0001 | 0x0002 | 0x0004);
+      if (child == IntPtr.Zero || child == target) break;
+      if (child == _thumbHost || child == _thumbParent || child == _magChild) break;
+      target = child;
+    }
+    POINT lp = screenPt; ScreenToClient(target, ref lp);
+    if (msg == 0x0201 || msg == 0x0204 || msg == 0x0207) {
+      try { SetFocus(_thumbHost); } catch {}
+      _thumbFocus = target;
+    }
+    long packed;
+    if (msg == 0x020A) {
+      packed = (long)(((long)(screenPt.Y & 0xFFFF) << 16) | ((long)screenPt.X & 0xFFFF));
+    } else {
+      packed = (long)(((long)(lp.Y & 0xFFFF) << 16) | ((long)lp.X & 0xFFFF));
+    }
+    try { PostMessage(target, msg, wParam, new IntPtr(packed)); } catch {}
+  }
+
   static IntPtr ThumbHostProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam) {
     try {
       if (msg == 0x0014) return new IntPtr(1); // WM_ERASEBKGND
       if (msg == 0x0087) return new IntPtr(0x8F); // WM_GETDLGCODE
       if (_thumbSrc == IntPtr.Zero) return DefWindowProc(hwnd, msg, wParam, lParam);
       if (msg >= 0x0200 && msg <= 0x020E) {
+        if (_thumbDesktop) {
+          // Desktop preview is view-only: do not forward/synthesize input, which
+          // can break normal mouse/keyboard behavior across the system.
+          return DefWindowProc(hwnd, msg, wParam, lParam);
+        }
         if (msg == 0x0201 || msg == 0x0204 || msg == 0x0207) { try { SetFocus(hwnd); } catch {} }
         int sx, sy;
         if (msg == 0x020A) { // WM_MOUSEWHEEL: lParam is already in screen coordinates
@@ -233,6 +405,9 @@ public static class PixiEmbed {
         return IntPtr.Zero;
       }
       if (msg >= 0x0100 && msg <= 0x0107) {
+        if (_thumbDesktop) {
+          return DefWindowProc(hwnd, msg, wParam, lParam);
+        }
         PostMessage(SourceFocusWindow(), msg, wParam, lParam);
         return IntPtr.Zero;
       }
@@ -271,18 +446,31 @@ public static class PixiEmbed {
   }
 
   public static void DestroyThumb() {
+    _thumbDesktop = false;
+    _deskFailCount = 0;
+    _deskIntervalTicks = 10000000;
     if (_thumbId != IntPtr.Zero) {
       try { DwmUnregisterThumbnail(_thumbId); } catch {}
       _thumbId = IntPtr.Zero;
     }
-    if (_thumbHost != IntPtr.Zero) {
-      try { DestroyWindow(_thumbHost); } catch {}
-      _thumbHost = IntPtr.Zero;
+    IntPtr mag = _magChild; _magChild = IntPtr.Zero;
+    IntPtr host = _thumbHost; _thumbHost = IntPtr.Zero;
+    // Destroy host first (child magnifier goes with it), then clear any leftovers.
+    if (host != IntPtr.Zero) {
+      try { if (IsWindow(host)) DestroyWindow(host); } catch {}
+    }
+    if (mag != IntPtr.Zero) {
+      try { if (IsWindow(mag)) DestroyWindow(mag); } catch {}
+    }
+    IntPtr parent = _thumbParent; _thumbParent = IntPtr.Zero;
+    if (parent != IntPtr.Zero) {
+      try { SetWindowDisplayAffinity(parent, 0); } catch {}
     }
     _thumbSrc = IntPtr.Zero;
     _thumbFocus = IntPtr.Zero;
     _thumbW = 1;
     _thumbH = 1;
+    _deskX = 0; _deskY = 0; _deskW = 1; _deskH = 1;
   }
 
   // Place the real app window directly behind the Electron window: bring it
@@ -415,6 +603,59 @@ public static class PixiEmbed {
     } catch {}
   }
 
+  public static IntPtr DesktopThumbnail(IntPtr parent, int x, int y, int w, int h) {
+    if (!IsWindow(parent) || w <= 0 || h <= 0) return IntPtr.Zero;
+    DestroyThumb();
+
+    int vx = 0; // primary screen origin
+    int vy = 0;
+    int vw = Math.Max(1, GetSystemMetrics(0)); // SM_CXSCREEN (primary)
+    int vh = Math.Max(1, GetSystemMetrics(1)); // SM_CYSCREEN (primary)
+
+    EnsureThumbClass();
+    POINT origin; origin.X = 0; origin.Y = 0;
+    ClientToScreen(parent, ref origin);
+    // CPU/GDI preview (no Magnifier/GPU pipeline) to keep AR mode stable.
+    IntPtr host = CreateWindowEx(0x00000080U, "PixiAppViewport", "", 0x80000000U, origin.X + x, origin.Y + y, w, h, parent, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
+    if (host == IntPtr.Zero) return IntPtr.Zero;
+
+    _thumbHost = host;
+    _magChild = IntPtr.Zero;
+    _thumbSrc = GetDesktopWindow();
+    _thumbW = vw; _thumbH = vh;
+    _thumbDesktop = true;
+    _deskX = vx; _deskY = vy; _deskW = vw; _deskH = vh;
+    _thumbParent = parent;
+    _thumbId = IntPtr.Zero;
+    _lastDeskRender = 0;
+    _deskIntervalTicks = 10000000;
+    _deskFailCount = 0;
+
+    ShowWindow(host, 4);
+    try { RenderDesktopThumb(); } catch {}
+    return host;
+  }
+
+  public static bool LayoutDesktopThumb(IntPtr host, IntPtr parent, int x, int y, int w, int h, bool visible) {
+    if (!IsWindow(host) || !IsWindow(parent)) return false;
+    if (!visible || w <= 0 || h <= 0) {
+      ShowWindow(host, 0);
+      return true;
+    }
+    int vx = 0; // primary screen origin
+    int vy = 0;
+    int vw = Math.Max(1, GetSystemMetrics(0)); // SM_CXSCREEN (primary)
+    int vh = Math.Max(1, GetSystemMetrics(1)); // SM_CYSCREEN (primary)
+    _deskX = vx; _deskY = vy; _deskW = vw; _deskH = vh;
+    _thumbW = vw; _thumbH = vh;
+    POINT origin; origin.X = 0; origin.Y = 0;
+    ClientToScreen(parent, ref origin);
+    SetWindowPos(host, IntPtr.Zero, origin.X + x, origin.Y + y, w, h, 0x0010 | 0x0004 | 0x0020);
+    ShowWindow(host, 4);
+    try { RenderDesktopThumb(); } catch {}
+    return true;
+  }
+
   public static int[] WorkArea() {
     RECT r = new RECT();
     try {
@@ -461,6 +702,32 @@ public static class PixiEmbed {
   }
   public static void ClearClip(IntPtr hWnd) {
     SetWindowRgn(hWnd, IntPtr.Zero, true);
+  }
+
+  // "Desktop mode": cut a rectangular hole through the PIXI window so the
+  // real desktop shows through and receives input, making the box an AR
+  // spatial workspace. The region is the window client area minus the box.
+  public static void ApplyDesktopHole(IntPtr parent, int x, int y, int w, int h) {
+    if (!IsWindow(parent) || w <= 0 || h <= 0) { ClearDesktopHole(parent); return; }
+    RECT rc;
+    GetClientRect(parent, out rc);
+    int pw = Math.Max(1, rc.Right - rc.Left);
+    int ph = Math.Max(1, rc.Bottom - rc.Top);
+    int x1 = Math.Max(0, Math.Min(pw, x));
+    int y1 = Math.Max(0, Math.Min(ph, y));
+    int x2 = Math.Max(0, Math.Min(pw, x + w));
+    int y2 = Math.Max(0, Math.Min(ph, y + h));
+    IntPtr full = CreateRectRgn(0, 0, pw, ph);
+    IntPtr hole = CreateRectRgn(x1, y1, x2, y2);
+    IntPtr rgn = CreateRectRgn(0, 0, 0, 0);
+    CombineRgn(rgn, full, hole, 4); // RGN_DIFF
+    SetWindowRgn(parent, rgn, true); // window owns rgn on success
+    DeleteObject(full);
+    DeleteObject(hole);
+  }
+  public static void ClearDesktopHole(IntPtr parent) {
+    if (!IsWindow(parent)) return;
+    SetWindowRgn(parent, IntPtr.Zero, true);
   }
 
   public static IntPtr GetWindowLongPtr(IntPtr h, int i) {
@@ -661,6 +928,10 @@ function Close-Embedded {
   if (-not $script:embedded) { return @{ ok = $true } }
   $e = $script:embedded
   $script:embedded = $null
+  if ($e.mode -eq 'desktop') {
+    try { [PixiEmbed]::DestroyThumb() } catch {}
+    return @{ ok = $true }
+  }
   if ($e.mode -eq 'thumbnail') { try { [PixiEmbed]::DestroyThumb() } catch {} }
   $h = [IntPtr][long]$e.hwnd
   $still = [PixiEmbed]::IsWindow($h)
@@ -754,6 +1025,30 @@ function Open-App($req) {
   $parent = [IntPtr][long]$req.electronHwnd
 
   if ($script:embedded) { Close-Embedded | Out-Null }
+
+  # Desktop mode: show a live, scaled DWM thumbnail of the whole virtual
+  # desktop inside the box (AR spatial workspace). No source window is moved.
+  if ($launch -eq 'desktop' -or $appId -eq '__desktop__') {
+    $hostHwnd = [PixiEmbed]::DesktopThumbnail($parent, $x, $y, $w, $h)
+    if ($hostHwnd -eq [IntPtr]::Zero) {
+      return @{ ok = $false; error = 'Could not create desktop preview.' }
+    }
+    $script:embedded = @{
+      mode = 'desktop'
+      parent = $parent.ToInt64()
+      name = $(if ($name) { $name } else { 'Desktop' })
+      hwnd = 0
+      hostHwnd = $hostHwnd.ToInt64()
+      windowPid = 0
+      launchedPid = 0
+      origStyle = [int64]0
+      origEx = [int64]0
+      embedded = $true
+      matchExe = ''
+      x = $x; y = $y; width = $w; height = $h
+    }
+    return @{ ok = $true; hwnd = 0; pid = 0; title = 'Desktop (Whole Screen)'; desktop = $true }
+  }
 
   $before = @{}
   foreach ($wh in [PixiEmbed]::TopWindows()) { $before[$wh.ToInt64()] = $true }
@@ -857,11 +1152,18 @@ function Invoke-PixiEmbedCommand($req) {
     'open' { return Open-App $req }
     'layout' {
       if (-not $script:embedded) { return @{ ok = $true; embedded = $false } }
-      $eh = [IntPtr][long]$script:embedded.hwnd
       $x = [int]$req.x; $y = [int]$req.y; $w = [int]$req.width; $h = [int]$req.height
       $visible = $true
       if ($req.visible -ne $null -and -not [bool]$req.visible) { $visible = $false }
       if ($w -le 0 -or $h -le 0) { $visible = $false }
+      if ($script:embedded.mode -eq 'desktop') {
+        $parentHwnd = [IntPtr][long]$script:embedded.parent
+        $hostHwnd = [IntPtr][long]$script:embedded.hostHwnd
+        $null = [PixiEmbed]::LayoutDesktopThumb($hostHwnd, $parentHwnd, $x, $y, $w, $h, $visible)
+        $script:embedded.x = $x; $script:embedded.y = $y; $script:embedded.width = $w; $script:embedded.height = $h
+        return @{ ok = $true; embedded = $true; desktop = $true }
+      }
+      $eh = [IntPtr][long]$script:embedded.hwnd
       if (-not [PixiEmbed]::IsWindow($eh)) {
         # The embedded window closed itself (e.g. a splash screen or a modal
         # dialog that was answered). Adopt the real app window if it appeared.
@@ -892,6 +1194,10 @@ function Invoke-PixiEmbedCommand($req) {
       if (-not $script:embedded) { return @{ ok = $false; error = 'No embedded application.' } }
       $e = $script:embedded
       $script:embedded = $null
+      if ($e.mode -eq 'desktop') {
+        try { [PixiEmbed]::DestroyThumb() } catch {}
+        return @{ ok = $true; desktop = $true }
+      }
       $eh = [IntPtr][long]$e.hwnd
       if (-not [PixiEmbed]::IsWindow($eh)) { return @{ ok = $false; error = 'Application window is no longer available.' } }
       if ($e.mode -eq 'thumbnail') {
@@ -905,6 +1211,10 @@ function Invoke-PixiEmbedCommand($req) {
     }
     'close' { return Close-Embedded }
     'bounds' {
+      if ($script:embedded -and $script:embedded.mode -eq 'desktop') {
+        $wa = [PixiEmbed]::WorkArea()
+        return @{ ok = $true; x = $wa[0]; y = $wa[1]; width = [Math]::Max(1, $wa[2] - $wa[0]); height = [Math]::Max(1, $wa[3] - $wa[1]); hwnd = 0; pid = 0; desktop = $true }
+      }
       $h = [IntPtr]::Zero
       if ($req.hwnd) { try { $h = [IntPtr][long]$req.hwnd } catch { $h = [IntPtr]::Zero } }
       if ($h -eq [IntPtr]::Zero -and $script:embedded) { $h = [IntPtr][long]$script:embedded.hwnd }

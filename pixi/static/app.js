@@ -7353,7 +7353,10 @@ function clearWorldAppUi() {
   WORLD_APP.opening = false;
   document.body.classList.remove("app-opened");
   const host = $("#world-app-host");
-  if (host) host.classList.add("hidden");
+  if (host) {
+    host.classList.add("hidden");
+    host.classList.remove("desktop-mode");
+  }
   mountWorldAppHostForMode();
   if (WORLD_APP.app) scheduleWorldAppLayout();
   setWorldAppButtonsDisabled(false);
@@ -7411,7 +7414,10 @@ async function openAppInWorldPanel(app) {
   // Morph the world panel to half-screen width (orb + media hide, Visual Hub shrinks).
   document.body.classList.add("app-opened");
   setWorldAppBar(app);
-  setWorldAppLoading(true, "Opening " + (app.name || "application") + "...");
+  host.classList.toggle("desktop-mode", !!(app && (app.launch === "desktop" || app.id === "__desktop__")));
+  setWorldAppLoading(true, (app && (app.launch === "desktop" || app.id === "__desktop__"))
+    ? "Connecting desktop..."
+    : "Opening " + (app.name || "application") + "...");
   setWorldAppButtonsDisabled(true);
   host.classList.remove("hidden");
   mountWorldAppHostForMode();
@@ -7457,7 +7463,7 @@ async function openAppInWorldPanel(app) {
       scheduleWorldAppLayout();
       // Detect an embedded window that closed or crashed on its own.
       if (!WORLD_APP.watchTimer) {
-        WORLD_APP.watchTimer = setInterval(scheduleWorldAppLayout, 900);
+        WORLD_APP.watchTimer = setInterval(scheduleWorldAppLayout, 1500);
       }
       const screenBounds = await measureWorldAppScreenBounds(rect);
       return {
@@ -7542,18 +7548,29 @@ function bindWorldAppToolbar() {
   if (maxBtn) maxBtn.onclick = () => { maximizeWorldApp(); };
 }
 
+const DESKTOP_APP_ENTRY = Object.freeze({
+  id: '__desktop__',
+  name: 'Desktop (Whole Screen)',
+  appId: '__desktop__',
+  launch: 'desktop',
+  kind: 'desktop',
+  exe: '',
+  icon: 'data:image/svg+xml;utf8,' + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#7dd3fc" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/></svg>'),
+});
+
 function renderApplicationRibbon(apps) {
   const ribbon = $("#app-ribbon");
   if (!ribbon) return;
   ribbon.innerHTML = "";
-  if (!Array.isArray(apps) || !apps.length) {
+  const list = [DESKTOP_APP_ENTRY].concat(Array.isArray(apps) ? apps : []);
+  if (!list.length) {
     const empty = document.createElement("div");
     empty.className = "app-ribbon-empty";
     empty.textContent = "No applications";
     ribbon.appendChild(empty);
     return;
   }
-  for (const app of apps) {
+  for (const app of list) {
     if (!app || !app.name) continue;
     const btn = document.createElement("button");
     btn.type = "button";
