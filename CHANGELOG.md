@@ -7,6 +7,28 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [7.0.1] - 2026-12-23
+
+Version 7.0.1 polishes the AR / VR HUD: the map is now an always-on circular
+component, the right-side smart box defaults to a live camera view with its own
+camera-device picker, the main AR backdrop stays completely transparent by default,
+and a connected phone's sensors always drive location and heading.
+
+### What's new
+
+- **Always-on circular map** (`pixi/static/index.html`, `pixi/static/ar.css`, `pixi/static/ar.js`) - moved the Leaflet map out of the bottom-right box into a circular component at the old bottom-left compass pocket (`left: 10%`, `top: 70.2%`, `width: 11.7vw`, `aspect-ratio: 1`) with a subtle cyan ring and drop shadow. Navigation dots, place and route markers, search results and live map updates render inside the circle and stay visible in every section and box mode.
+- **Zoomed-out map** - reduced the default map zoom from 17 to 16 so more surrounding area fits in the circle.
+- **Carousel cleanup and navigation-only search** - removed the Map option from the top-left carousel and replaced Places & Location with Camera View; the default section is now Camera. Location search was removed, leaving destination type-ahead search only in Navigation (plus map-pin focus for chat location pills).
+- **Phone sensors option and automatic sensor use** - added Phone sensors (GPS + compass) and Phone camera + sensors to the visual-source dropdown. A connected phone's GPS and heading are applied whenever sensor events arrive, regardless of the selected visual source; connecting a phone selects Phone sensors automatically without turning on the phone camera. Phone camera streams are used only when explicitly selected.
+- **Completely transparent main AR backdrop by default** - the main AR view no longer opens camera 0 automatically; it defaults to the transparent smart-glasses backdrop (including Electron overlay transparency) and only opens a webcam when explicitly chosen, falling back to transparent if a camera cannot be opened.
+- **Camera-first smart box with device dropdown** - the right-side box defaults to a live camera view and shows a camera-device selector in its header. The selector lists camera devices only (no transparent option) and stays in sync with the selected webcam; the app dock and in-box visuals continue to replace the camera view when active. The new Camera View carousel button returns to this view.
+
+### Why this matters
+
+- Keeps the map permanently visible while freeing the right-side box for camera, apps and visuals.
+- Makes phone pairing useful without forcing the phone camera, and lets mobile sensors take priority over desktop inputs.
+- Keeps the main AR view see-through for smart glasses by default while webcam and smart-box camera views remain one pick away.
+
 ## [7.0.0] - 2026-12-23
 
 Version 7.0.0 turns PIXI's memory into a living, growing companion memory:

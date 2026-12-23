@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-7.0.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-7.0.1-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -403,7 +403,7 @@ sequenceDiagram
 | **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box (New mode), the rendered office floor (Character Workspace), or the AR map card; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry, embeds them in the active mode's app area when possible, and clamps Freefall input to the rendered app-area bounds in all three modes. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
 | **Action safety, verification & audit** | Allow/ask/deny policy with explicit risk categories (`read_only`, `reversible`, `destructive`, `security_sensitive`, `financial_external`, `system_modification`), independent post-action verification (success is never reported without verified evidence), fingerprint-bound single-use expiring approvals with PIN/typed-phrase confirmation for high-risk actions, redacted SQLite audit trail (schema v4), and voice replay rejection. |
-| **AR / VR HUD** | Full-window camera-backed AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, zoomed map search, destination type-ahead, center navigation cue, compass, chin camera dropup, PC app dock, voice command, and phone sensor/camera pairing. The bottom-right box is multipurpose with three brain-selected modes: map, clipped app, and in-box Three.js visual. |
+| **AR / VR HUD** | Full-window AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, always-on circular map at bottom-left, navigation-only destination type-ahead, center navigation cue, compass, chin visual-source dropup, PC app dock, voice command, and phone sensor/camera pairing. The main backdrop defaults to completely transparent; the bottom-right smart box defaults to a live camera view with its own camera-device dropdown and can also host a clipped app or in-box Three.js visual. |
 | **AR navigation backend** | Distance-ordered nearby search (Photon, MapTiler, Nominatim, Overpass), OSRM bicycle routing with turn steps, IP location fallback, mode-aware OpenCode command brain with session history and nearby-place resolution, in-box visual create/edit/load jobs, Whisper voice transcription, and a local LAN phone relay on port `8767`. |
 | **Embedded app clipping** | Every mode (New, Character Workspace, AR) embeds apps with native `SetParent` window clipping inside that mode's rendered application area; AR no longer uses a separate DWM thumbnail/source window. |
 | **WhatsApp** | Listen to the `PIXI` group, send messages/contacts, schedule messages, and receive replies back in the group. |
@@ -423,13 +423,14 @@ designed both for a desktop webcam and for smart glasses or a phone link.
 
 | Region | What it does |
 | --- | --- |
-| **Top-left menu** | Places & Location, Navigation, Map, PC Applications, Connect Mobile Device and gold Exit AR. Tilted, borderless takeoff/takedown styling. |
+| **Top-left menu** | Camera View, Navigation, PC Applications, Connect Mobile Device and gold Exit AR. Tilted, borderless takeoff/takedown styling. |
 | **Top-center** | Local time and weather from PIXI's clock/weather data. |
 | **Top-right** | Current-section badge (icon + label) and far-right route metrics: distance, ETA, duration, status. |
 | **Left chat panel** | Same PIXI/OpenCode brain; full untruncated multi-paragraph replies, history, location pills that focus map pins, text input and hold-to-talk mic. |
-| **Bottom-left compass** | Rotating compass dial, needle, heading degrees and cardinal direction driven by device orientation, phone compass or manual aim. |
-| **Bottom-center chin** | Upward-opening camera/visual-source dropup: transparent (smart glasses), webcams, or paired phone. |
-| **Bottom-right map/app box** | One multipurpose box with three modes: **map** (zoomed map with search, category chips, result markers, route drawing and turn steps, or the destination panel when Navigation is selected without a route), **app** (applications dock / clipped embedded application), and **visual** (interactive Three.js visual with title bar and back-to-map button). |
+| **Bottom-left circular map** | Always-on Leaflet map clipped into a circle (old compass pocket) at a slightly zoomed-out default level. Navigation dots, place and route markers, search results and live map updates render inside it and stay visible in every section and box mode. |
+| **Bottom-right compass** | Rotating compass dial, needle, heading degrees and cardinal direction driven by device orientation, phone compass or manual aim. |
+| **Bottom-center chin** | Upward-opening visual-source dropup: completely transparent (smart glasses), webcams, Phone sensors (GPS + compass) and Phone camera + sensors. Phone sensors drive GPS and heading automatically whenever a phone is connected, even if another visual source is selected. |
+| **Bottom-right smart box** | Defaults to a live camera view with a camera-device dropdown in its header (cameras only, no transparent option). Switches to the **app** dock / clipped embedded application or an **in-box visual** (interactive Three.js visual with title bar and back-to-map button); in Navigation without an active route the same region shows the destination type-ahead panel. |
 | **Center** | Compact navigation cue with three chevrons rotating toward the active route target, plus distance and next maneuver. |
 
 ### AR brain actions
@@ -462,9 +463,12 @@ only updates the mode the request actually needs.
 
 Choosing **Connect Mobile Device** creates a pairing session and shows a QR code and
 LAN URL (`http://<lan-ip>:8767/m?code=...`). The phone page streams GPS, compass
-heading and camera frames to the desktop over the local WebSocket relay. If phone
-browsers block sensors on plain HTTP, the page offers approximate IP location and a
-manual aim dial. Nothing is sent outside your local network.
+heading and camera frames to the desktop over the local WebSocket relay. When a phone
+is connected, its GPS and compass heading are always used for location and compass,
+regardless of which visual source is selected in the chin dropup; the phone camera is
+only shown when **Phone camera + sensors** is chosen. If phone browsers block sensors
+on plain HTTP, the page offers approximate IP location and a manual aim dial. Nothing
+is sent outside your local network.
 
 ### Map and data providers
 
@@ -799,7 +803,7 @@ When PIXI opens:
    that app window, and shows the result in the task panel. Ask the manager a follow-up
    like "what did you just calculate?" — it remembers the teammate's output.
 7. Click the **AR** segment in the workspace toolbar to open the AR / VR HUD. Search
-   nearby places, start navigation, talk to PIXI, or connect a phone from the menu.
+   a destination, start navigation, talk to PIXI, or connect a phone from the menu.
 
 Notes:
 - Voice/face features are optional and depend on your local hardware.
@@ -983,7 +987,7 @@ PIXI/
 
 ## Version
 
-**Current PIXI version: 7.0.0** (released 2026-12-23)
+**Current PIXI version: 7.0.1** (released 2026-12-23)
 
 - Local-first desktop AI companion for Windows
 - License: MIT (see `LICENSE`)

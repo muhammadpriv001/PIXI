@@ -39,6 +39,9 @@
     mapReady: false,
     mapVisible: false,
     mapUserMoved: false,
+    cameraStreamDeviceId: "",
+    cameraError: "",
+    smartCameraDeviceId: "",
     youMarker: null,
     destMarker: null,
     routeLayer: null,
@@ -72,7 +75,7 @@
     replyTimer: 0,
     liveReply: null,
     replyOpen: false,
-    section: "map",
+    section: "camera",
     dockOpen: false,
     tool: "menu",
     clockTimer: 0,
@@ -85,7 +88,7 @@
   };
 
   const EMPTY_RESULTS = "Search, speak, or tap a category. Results are matched to the closest places from your connected device's location.";
-  const MAP_ZOOM = 17;
+  const MAP_ZOOM = 16;
 
   /* ------------------------------------------------------------------ */
   /* math helpers                                                        */
@@ -223,8 +226,8 @@
         await window.closeWorldApp();
       }
     } catch { /* ignore */ }
-    AR.tool = "location";
-    AR.section = "location";
+    AR.tool = "menu";
+    AR.section = AR.route ? "navigation" : "camera";
     renderSectionUI();
     AR.mapUserMoved = false;
     showMap(true);
@@ -467,14 +470,51 @@
   /* ------------------------------------------------------------------ */
   /* visual hardware: cameras, phone camera and transparent              */
   /* ------------------------------------------------------------------ */
+  const PHONE_SENSORS = "phone-sensors";
+  const PHONE_CAMERA = "phone";
+
   function stopCameraStream() {
     AR.cameraGen++;
     if (AR.cameraStream) {
       try { AR.cameraStream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
       AR.cameraStream = null;
     }
+    AR.cameraStreamDeviceId = "";
     const v = $("#ar-camera");
     if (v) { try { v.pause(); } catch { /* ignore */ } v.srcObject = null; v.classList.remove("on"); }
+    const sv = $("#ar-smart-camera");
+    if (sv) { try { sv.pause(); } catch { /* ignore */ } sv.srcObject = null; sv.classList.remove("on"); }
+  }
+
+  function attachCameraStream() {
+    for (const sel of ["#ar-camera", "#ar-smart-camera"]) {
+      const v = $(sel);
+      if (!v) continue;
+      if (AR.cameraStream) {
+        if (v.srcObject !== AR.cameraStream) v.srcObject = AR.cameraStream;
+        try { Promise.resolve(v.play()).catch(() => {}); } catch { /* ignore */ }
+      } else {
+        try { v.pause(); } catch { /* ignore */ }
+        v.srcObject = null;
+      }
+    }
+  }
+
+  function updateCameraViews() {
+    const main = $("#ar-camera");
+    if (main) main.classList.toggle("on", AR.hardware.startsWith("cam:") && !!AR.cameraStream);
+    const smart = $("#ar-smart-camera");
+    if (smart) smart.classList.toggle("on", AR.section === "camera" && !!AR.cameraStream);
+    const empty = $("#ar-smart-empty");
+    if (empty) {
+      const show = AR.section === "camera" && !AR.cameraStream;
+      empty.classList.toggle("hidden", !show);
+      if (show) {
+        empty.textContent = AR.cameraError
+          ? AR.cameraError
+          : (AR.devices.length ? "Opening camera…" : "No camera detected");
+      }
+    }
   }
 
   function renderCameraPicker(options) {
@@ -502,7 +542,20 @@
     if (!sel) return;
     const options = [];
     if (AR.mobile.code || AR.mobile.paired || AR.mobile.connected) {
-      options.push({ value: "phone", label: AR.mobile.connected ? "Phone camera + GPS + compass (connected)" : "Phone camera + sensors (pairing…)" });
+      options.push({
+        value: PHONE_SENSORS,
+        label: AR.mobile.connected ? "Phone sensors (GPS + compass) (connected)" : "Phone sensors (GPS + compass) (pairing…)",
+      });
+      options.push({
+        value: PHONE_CAMERA,
+        label: AR.mobile.connected ? "Phone camera + sensors (connected)" : "Phone camera + sensors (pairing…)",
+      });
+    } else {
+      options.push({
+        value: PHONE_SENSORS,
+        label: "Phone sensors (GPS + compass) — connect phone first",
+        disabled: true,
+      });
     }
     AR.devices.forEach((d, i) => {
       const label = d.label ? shortText(d.label, 42) : `Camera ${i + 1}`;
@@ -512,14 +565,33 @@
     options.push({ value: "transparent", label: "Completely transparent (smart glasses)" });
 
     const want = desired || AR.hardware;
-    const exists = options.some((o) => o.value === want);
-    const fallback = AR.devices.length ? "cam:" + AR.devices[0].deviceId : (AR.mobile.connected ? "phone" : "transparent");
+    const exists = options.some((o) => o.value === want && !o.disabled);
+    const fallback = AR.mobile.connected ? PHONE_SENSORS : "transparent";
     sel.innerHTML = options.map((o) =>
       `<option value="${esc(o.value)}"${o.disabled ? " disabled" : ""}>${esc(o.label)}</option>`
     ).join("");
     if (exists) sel.value = want;
     else { sel.value = fallback; AR.hardware = fallback; }
     renderCameraPicker(options);
+  }
+
+  function rebuildSmartCameraOptions() {
+    const sel = $("#ar-smart-camera-select");
+    if (!AR.smartCameraDeviceId || !AR.devices.some((d) => d.deviceId === AR.smartCameraDeviceId)) {
+      AR.smartCameraDeviceId = AR.devices.length ? AR.devices[0].deviceId : "";
+    }
+    if (!sel) return;
+    if (!AR.devices.length) {
+      sel.innerHTML = '<option value="" disabled>No camera detected</option>';
+      sel.disabled = true;
+      return;
+    }
+    sel.disabled = false;
+    sel.innerHTML = AR.devices.map((d, i) => {
+      const label = d.label ? shortText(d.label, 42) : `Camera ${i + 1}`;
+      return `<option value="${esc(d.deviceId)}">${esc(label)}</option>`;
+    }).join("");
+    sel.value = AR.smartCameraDeviceId;
   }
 
   async function refreshDevices(forcePick) {
@@ -530,12 +602,14 @@
       }
     } catch { AR.devices = []; }
     if (!AR.hardwareTouched && (AR.hardwareFirstPick || forcePick)) {
-      if (AR.mobile.connected) AR.hardware = "phone";
-      else if (AR.devices.length) AR.hardware = "cam:" + AR.devices[0].deviceId;
+      /* The main AR backdrop stays completely transparent by default. Cameras
+         are only opened when explicitly chosen (or for the smart-box view). */
+      if (AR.mobile.connected) AR.hardware = PHONE_SENSORS;
       else AR.hardware = "transparent";
       AR.hardwareFirstPick = false;
     }
     rebuildHardwareOptions();
+    rebuildSmartCameraOptions();
     if (!AR.applying) await applyHardwareSource();
   }
 
@@ -555,20 +629,27 @@
     setElectronTransparency(!!on);
   }
 
-  async function openSelectedCamera(deviceId) {
+  async function openCameraStream(deviceId) {
+    if (!deviceId) return false;
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
       throw new Error("Camera API is not available");
     }
-    // Release the previous stream BEFORE opening a new one.  On Windows,
+    if (AR.cameraStream && AR.cameraStreamDeviceId === deviceId) {
+      attachCameraStream();
+      return true;
+    }
+    // Release the previous stream BEFORE opening a new one. On Windows,
     // requesting a second stream while the old one still holds the device
     // makes MediaFoundation fail to reserve capture buffers repeatedly.
     stopCameraStream();
     const gen = ++AR.cameraGen;
     const constraints = {
       audio: false,
-      video: deviceId
-        ? { deviceId: { exact: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } }
-        : { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 30, max: 30 } },
+      video: {
+        deviceId: { exact: deviceId },
+        width: { ideal: 1280 }, height: { ideal: 720 },
+        frameRate: { ideal: 30, max: 30 },
+      },
     };
     const stream = await navigator.mediaDevices.getUserMedia(constraints);
     if (gen !== AR.cameraGen || !AR.active) {
@@ -576,12 +657,34 @@
       return false;
     }
     AR.cameraStream = stream;
-    const v = $("#ar-camera");
-    if (!v) return false;
-    v.srcObject = stream;
-    v.classList.add("on");
-    try { await v.play(); } catch { /* autoplay muted should work */ }
+    AR.cameraStreamDeviceId = deviceId;
+    AR.cameraError = "";
+    attachCameraStream();
     return true;
+  }
+
+  async function syncCameraForMode() {
+    const mode = AR.hardware;
+    const wantMain = mode.startsWith("cam:");
+    const wantSmart = AR.section === "camera";
+    const wantId = wantMain ? mode.slice(4) : (wantSmart ? AR.smartCameraDeviceId : "");
+    if (!wantId) {
+      AR.cameraError = "";
+      stopCameraStream();
+      updateCameraViews();
+      return false;
+    }
+    try {
+      const ok = await openCameraStream(wantId);
+      AR.cameraError = ok ? "" : "Camera unavailable";
+      updateCameraViews();
+      return ok;
+    } catch (err) {
+      AR.cameraError = (err && err.message) ? shortText(err.message, 60) : "Camera unavailable";
+      stopCameraStream();
+      updateCameraViews();
+      return false;
+    }
   }
 
   async function applyHardwareSource() {
@@ -595,43 +698,44 @@
       }
       const mode = AR.hardware;
       const mobileFrame = $("#ar-mobile-frame");
-      if (mode === "transparent") {
-        stopCameraStream();
+      if (mode === "transparent" || mode === PHONE_SENSORS) {
         if (mobileFrame) mobileFrame.classList.remove("on");
         setTransparentBackdrop(true);
-        setHardwareStatus("Visual hardware: completely transparent (see-through)");
-        return;
+        setHardwareStatus(mode === "transparent"
+          ? "Visual hardware: completely transparent (see-through)"
+          : "Visual hardware: phone sensors (GPS + compass)");
+      } else {
+        setTransparentBackdrop(false);
+        if (mode === PHONE_CAMERA) {
+          const fresh = AR.mobile.frameAt && Date.now() - AR.mobile.frameAt < 9000;
+          if (mobileFrame) {
+            mobileFrame.classList.toggle("on", !!fresh);
+            if (fresh) mobileFrame.classList.add("rear");
+          }
+          setHardwareStatus(fresh ? "Visual hardware: phone camera + sensors" : "Visual hardware: phone camera (waiting for frames)");
+        } else {
+          if (mobileFrame) mobileFrame.classList.remove("on");
+          if (mode.startsWith("cam:")) {
+            const dev = AR.devices.find((d) => d.deviceId === mode.slice(4));
+            setHardwareStatus("Visual hardware: " + shortText((dev && dev.label) || "camera", 36));
+          }
+        }
       }
-      setTransparentBackdrop(false);
-      if (mode === "phone") {
+      const ok = await syncCameraForMode();
+      if (mode.startsWith("cam:") && !ok) {
+        const msg = AR.cameraError || "permission denied";
+        /* Fall back to transparent rather than leaving a dead black source. */
+        AR.hardware = "transparent";
+        AR.hardwareTouched = true;
+        rebuildHardwareOptions("transparent");
+        setTransparentBackdrop(true);
         stopCameraStream();
-        const fresh = AR.mobile.frameAt && Date.now() - AR.mobile.frameAt < 9000;
-        if (mobileFrame) {
-          mobileFrame.classList.toggle("on", !!fresh);
-          if (fresh) mobileFrame.classList.add("rear");
-        }
-        setHardwareStatus(fresh ? "Visual hardware: phone camera + sensors" : "Visual hardware: phone camera (waiting for frames)");
-        return;
-      }
-      if (mode.startsWith("cam:")) {
-        if (mobileFrame) mobileFrame.classList.remove("on");
-        const id = mode.slice(4);
-        const dev = AR.devices.find((d) => d.deviceId === id);
-        setHardwareStatus("Visual hardware: " + shortText((dev && dev.label) || "camera", 36));
-        try {
-          await openSelectedCamera(id);
-          const dev2 = AR.devices.find((d) => d.deviceId === id);
-          setHardwareStatus("Visual hardware: " + shortText((dev2 && dev2.label) || "camera", 36));
-        } catch (err) {
-          const msg = (err && err.message) ? err.message : "permission denied";
-          /* Fall back to transparent rather than leaving a dead black source. */
-          AR.hardware = "transparent";
-          rebuildHardwareOptions("transparent");
-          setTransparentBackdrop(true);
-          stopCameraStream();
-          setHardwareStatus("Camera unavailable — using transparent background");
-          showReply("VISUAL", "Could not open that camera (" + msg + "). Switched to the completely transparent background.", 8000);
-        }
+        updateCameraViews();
+        setHardwareStatus("Camera unavailable — using transparent background");
+        showReply("VISUAL", "Could not open that camera (" + msg + "). Switched to the completely transparent background.", 8000);
+      } else if (mode.startsWith("cam:")) {
+        const dev2 = AR.devices.find((d) => d.deviceId === mode.slice(4));
+        setHardwareStatus("Visual hardware: " + shortText((dev2 && dev2.label) || "camera", 36));
       }
     } finally {
       AR.applying = false;
@@ -641,9 +745,26 @@
   async function selectHardware(value, touched) {
     if (touched !== false) AR.hardwareTouched = true;
     AR.hardware = value;
+    if (value.startsWith("cam:")) {
+      AR.smartCameraDeviceId = value.slice(4);
+      rebuildSmartCameraOptions();
+    }
     const sel = $("#ar-hardware");
     if (sel) sel.value = value;
     renderCameraPicker();
+    await applyHardwareSource();
+  }
+
+  async function selectSmartCamera(deviceId) {
+    if (!deviceId) return;
+    AR.smartCameraDeviceId = deviceId;
+    const sel = $("#ar-smart-camera-select");
+    if (sel) sel.value = deviceId;
+    if (AR.hardware.startsWith("cam:")) {
+      AR.hardwareTouched = true;
+      AR.hardware = "cam:" + deviceId;
+      rebuildHardwareOptions();
+    }
     await applyHardwareSource();
   }
 
@@ -833,29 +954,28 @@
 
   function showMap(show) {
     const card = $("#ar-map-card");
-    if (!card) return;
+    const circle = $("#ar-map-circle");
     if (show !== false) hideVisual();
-    AR.mapVisible = show !== false;
-    card.classList.toggle("hidden", !AR.mapVisible);
-    if (AR.mapVisible) {
-      const refresh = () => {
-        initMap();
-        if (AR.mapReady && AR.map) {
-          try { AR.map.invalidateSize(); } catch { /* ignore */ }
-          updateMapPosition(true);
-          drawRouteOnMap();
-          drawSearchMarkers();
-        }
-      };
+    AR.mapVisible = true;
+    if (circle) circle.classList.remove("hidden");
+    if (card) card.classList.toggle("hidden", show === false);
+    const refresh = () => {
+      initMap();
+      if (AR.mapReady && AR.map) {
+        try { AR.map.invalidateSize(); } catch { /* ignore */ }
+        updateMapPosition(true);
+        drawRouteOnMap();
+        drawSearchMarkers();
+      }
+    };
+    refresh();
+    requestAnimationFrame(refresh);
+    [120, 420, 900].forEach((ms) => setTimeout(() => {
+      if (!AR.mapVisible) return;
       refresh();
-      requestAnimationFrame(refresh);
-      [120, 420, 900].forEach((ms) => setTimeout(() => {
-        if (!AR.mapVisible || card.classList.contains("has-app") || card.classList.contains("has-visual")) return;
-        refresh();
-      }, ms));
-    }
+    }, ms));
   }
-  function toggleMap() { showMap(!AR.mapVisible); }
+  function toggleMap() { showMap(true); }
 
   /* ------------------------------------------------------------------ */
   /* destination entry when Navigation is open without a route           */
@@ -992,9 +1112,6 @@
     }
     if (opts.render !== false) {
       AR.resultsQuery = query;
-      if (AR.tool !== "location" || AR.section !== "location") {
-        AR.tool = "location"; AR.section = "location"; renderSectionUI();
-      }
       setActiveChip(query);
       const inp = $("#ar-search-input");
       if (inp && inp.value !== query) inp.value = query;
@@ -1117,7 +1234,7 @@
       AR.arrowAngle = prev + delta;
       cueArrows.style.transform = `rotate(${AR.arrowAngle.toFixed(1)}deg)`;
     }
-    const centerCue = !!(AR.active && AR.route && (AR.section || "map") === "navigation");
+    const centerCue = !!(AR.active && AR.route && (AR.section || "camera") === "navigation");
     setVisible(true, centerCue);
     const steps = AR.route.steps || [];
     const cur = steps[Math.min(AR.routeStepIdx || 0, steps.length - 1)];
@@ -1884,17 +2001,16 @@
       rebuildHardwareOptions();
       if (m.connected && !wasConnected) {
         m.everConnected = true;
-        if (!AR.hardwareTouched || AR.hardware === "transparent") {
-          selectHardware("phone", false);
+        if (!AR.hardwareTouched || AR.hardware === "transparent" || AR.hardware === PHONE_SENSORS) {
+          selectHardware(PHONE_SENSORS, false);
         } else {
           applyHardwareSource();
         }
-        showReply("MOBILE LINK", "Phone connected. Using its camera, GPS and compass as the AR hardware source.", 7000);
+        showReply("MOBILE LINK", "Phone connected. Using its sensors (GPS + compass) for AR.", 7000);
       } else if (!m.connected && wasConnected) {
-        if (AR.hardware === "phone") {
-          const fallback = AR.devices.length ? "cam:" + AR.devices[0].deviceId : "transparent";
+        if (AR.hardware === PHONE_CAMERA || AR.hardware === PHONE_SENSORS) {
           AR.hardwareTouched = true;
-          selectHardware(fallback, false);
+          selectHardware("transparent", false);
         }
         showReply("MOBILE LINK", "Phone disconnected. AR navigation keeps the last known location.", 5500);
       } else if (m.connected && AR.hardware === "phone") {
@@ -1985,7 +2101,7 @@
     $("#ar-mobile-modal")?.classList.add("hidden");
     stopMobilePolling();
     if (AR.section === "phone") {
-      AR.section = AR.route ? "navigation" : (AR.tool === "location" || AR.tool === "navigation") ? AR.tool : "map";
+      AR.section = AR.route ? "navigation" : (AR.tool === "navigation" ? "navigation" : "camera");
     }
     renderSectionUI();
   }
@@ -2004,9 +2120,9 @@
     const codeEl = $("#ar-mobile-code"), urlEl = $("#ar-mobile-url");
     if (codeEl) codeEl.textContent = "------";
     if (urlEl) urlEl.textContent = "Disconnected. Click Connect Phone to pair again.";
-    if (AR.hardware === "phone") {
+    if (AR.hardware === PHONE_CAMERA || AR.hardware === PHONE_SENSORS) {
       AR.hardwareTouched = true;
-      await selectHardware(AR.devices.length ? "cam:" + AR.devices[0].deviceId : "transparent", false);
+      await selectHardware("transparent", false);
     }
     rebuildHardwareOptions();
     mobileStatusUI();
@@ -2070,8 +2186,8 @@
   /* multipurpose AR toolbox                                             */
   /* ------------------------------------------------------------------ */
   function sectionForTool(name) {
-    if (name === "location" || name === "navigation") return name;
-    return AR.section || "map";
+    if (name === "location" || name === "navigation" || name === "camera") return name;
+    return AR.section || "camera";
   }
 
   function modeActionIcon(name) {
@@ -2084,6 +2200,12 @@
   }
 
   function sectionMenuMeta(section) {
+    if (section === "camera") {
+      return {
+        label: "Camera",
+        icon: '<svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h3l1.4-2h7.2L17 8.5h3v10.2H4Z"/><circle cx="12" cy="13.4" r="3.2"/></svg>',
+      };
+    }
     if (section === "location") {
       return {
         label: "Location",
@@ -2117,14 +2239,14 @@
   function renderModeTools() {
     const actionsEl = $("#ar-mode-actions");
     if (!actionsEl) return;
-    const section = AR.section || "map";
+    const section = AR.section || "camera";
     const meta = sectionMenuMeta(section);
     actionsEl.innerHTML = `<div class="ar-mode-current" data-section="${esc(section)}">${meta.icon}<span>${esc(meta.label)}</span></div>`;
     mobileStatusUI();
   }
 
   function renderSectionUI() {
-    const section = AR.section || "map";
+    const section = AR.section || "camera";
     document.querySelectorAll("#ar-menu-carousel .ar-menu-item").forEach((btn) => {
       const active = btn.dataset.tool === section;
       btn.classList.toggle("active", active);
@@ -2138,8 +2260,11 @@
       region.classList.toggle("nav-dest", showDest);
       if (!showDest && wasDest) resetDestSearch(true);
     }
+    const card = $("#ar-map-card");
+    if (card) card.classList.toggle("camera-mode", section === "camera");
     renderModeTools();
     updateArrow();
+    if (AR.active && !AR.applying) syncCameraForMode();
   }
 
   function handleModeAction(action) {
@@ -2186,6 +2311,14 @@
   }
 
   function triggerTool(name) {
+    if (name === "camera") {
+      if (AR.dockOpen) closeAppDock();
+      hideVisual();
+      AR.tool = "menu";
+      AR.section = "camera";
+      renderSectionUI();
+      return;
+    }
     if (name === "location") {
       if (AR.dockOpen) closeAppDock();
       hideVisual();
@@ -2202,7 +2335,7 @@
       AR.tool = "menu";
       if (AR.dockOpen) closeAppDock();
       showMap(true);
-      AR.section = AR.route ? "navigation" : "map";
+      AR.section = AR.route ? "navigation" : "camera";
       renderSectionUI();
       return;
     }
@@ -2221,7 +2354,7 @@
   }
 
   function setSection(name) {
-    AR.section = name || "map";
+    AR.section = name || "camera";
     renderSectionUI();
   }
 
@@ -2319,7 +2452,7 @@
     AR.dockOpen = false;
     $("#ar-app-dock")?.classList.add("hidden");
     if (AR.section === "apps") {
-      AR.section = AR.route ? "navigation" : (AR.tool === "location" || AR.tool === "navigation") ? AR.tool : "map";
+      AR.section = AR.route ? "navigation" : (AR.tool === "navigation" ? "navigation" : "camera");
     }
     renderSectionUI();
   }
@@ -2355,7 +2488,7 @@
     setHardwareStatus("Visual hardware: checking…");
     renderHeading();
     AR.tool = "menu";
-    AR.section = "map";
+    AR.section = "camera";
     AR.focusedResult = -1;
     renderChat();
     renderSectionUI();
@@ -2404,7 +2537,7 @@
     AR.pingTimer = 0;
     if (AR.mobile.modalOpen) AR.mobile.modalOpen = false;
     AR.tool = "menu";
-    AR.section = "map";
+    AR.section = "camera";
     AR.focusedResult = -1;
     renderSectionUI();
   }
@@ -2435,6 +2568,7 @@
     }
 
     on("#ar-hardware", "change", (e) => { selectHardware(e.target.value, true); });
+    on("#ar-smart-camera-select", "change", (e) => { selectSmartCamera(e.target.value); });
     on("#ar-visual-map-btn", "click", () => { triggerTool("map"); });
 
     on("#ar-camera-trigger", "click", (e) => {
@@ -2618,7 +2752,8 @@
     setLocUI();
     renderHeading();
     renderChat();
-    AR.section = AR.section || "map";
+    AR.section = AR.section || "camera";
+    rebuildSmartCameraOptions();
     renderSectionUI();
     mobileStatusUI();
   }
