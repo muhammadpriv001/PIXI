@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-8.0.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-8.0.1-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -433,60 +433,69 @@ designed both for a desktop webcam and for smart glasses or a phone link.
 | **Bottom-right smart box** | Defaults to a live camera view with a camera-device dropdown in its header (cameras only, no transparent option). Switches to the **app** dock / clipped embedded application or an **in-box visual** (interactive Three.js visual with title bar and back-to-map button); in Navigation without an active route the same region shows the destination type-ahead panel. |
 | **Center** | Compact navigation cue with three chevrons rotating toward the active route target, plus distance and next maneuver. |
 
-### Smart-box live vision (pose + objects)
+### Smart-box live vision (pose + hands + objects)
 
-The smart-box camera view ships with a real-time body-tracking and object-detection
-overlay, active by default when a camera is open:
+The smart-box camera view ships with a real-time on-device tracking and
+server-throttled object-detection overlay, active by default when a camera is open:
 
-- **Pose** (on-device): MediaPipe Pose Landmarker `lite` with `numPoses=1`, GPU
-  delegate with CPU fallback, and segmentation masks disabled. `full` is available
-  from **Settings** as a manual fallback. Assets are vendored under
-  `pixi/static/vendor/mediapipe/` and `pixi/static/models/` for offline use.
-- **Metrics**: visibility/presence gate `>= 0.5`, EMA smoothing (`alpha=0.28`), and
-  pure-math angles (elbows, knees, hips, shoulders, torso lean) plus normalized
-  distances (wrist-to-wrist, ankle stance, wrist-to-hip) and person-object
-  proximity. World landmarks drive angles when visible; image landmarks drive the
-  overlay and proximity. Low-visibility values render as `--`. The shared math
-  lives in `pixi/static/pose-metrics.js` and mirrors `pixi/app/pose_metrics.py`.
-- **Objects** (server-side, throttled): `POST /api/ar/detect` is gated at ~5 Hz
-  by default (`PIXI_LIVE_OBJECT_FPS_CAP`), downscaled to 640 px wide JPEG and
-  skipped while a request is in flight. Last boxes stay on screen between ticks.
-  Default mode is `open_vocabulary`; `known` (RT-DETR), `specific` (taught-object
-  embeddings) and opt-in `combined` are available in **Settings**, along with
-  prompts, lock target and rate. Taught-object SQLite schema is unchanged;
-  `PIXI_OBJECT_DB_PATH` can point at an existing reference `objects.db`.
-- **Status**: the chip shows view FPS, pose inference ms/tick rate and object
-  detection ms/tick rate. Controls can be persisted per browser via localStorage.
-
-Object detections require `ultralytics` (`rtdetr-l.pt` / `yolov8s-worldv2.pt`
-download lazily on first use). Run the tests with
-`.venv\Scripts\python.exe -m unittest tests.test_ar_vision -v` from `pixi/`.
+- **Pose** (on-device): MediaPipe Pose Landmarker `lite` (`numPoses=1`) with GPU
+  delegate and CPU fallback; `full` is available from the AR Settings panel.
+  Pose landmarks are visibility-gated (`>= 0.5`) and EMA-smoothed (`alpha=0.28`).
+- **Hands** (on-device): MediaPipe Hand Landmarker adds 21 finger joints per hand
+  (up to 2 hands), so full hand/finger tracking is drawn alongside the body
+  skeleton. Pose finger-detail points are suppressed to avoid duplicate "small hand"
+  artifacts.
+- **AR overlay**: skeleton lines/joints + joint angle labels (elbows, knees,
+  shoulders, hips, torso lean) and labeled object boxes. The camera feed uses
+  `contain` fit (whole frame visible, no crop) and the overlay is aligned to it.
+- **Objects** (server-side, throttled): `POST /api/ar/detect` is gated by
+  `PIXI_LIVE_OBJECT_FPS_CAP` (default 5 Hz), downscaled to `PIXI_LIVE_FRAME_WIDTH`
+  (default 640 px JPEG), and skipped while a request is in flight. Last boxes
+  stay on screen between ticks. Modes: `open_vocabulary` (default), `known`
+  (RT-DETR), `specific` (taught embeddings), `combined`.
+- **Taught objects priority**: when taught-object embeddings exist, detections are
+  refined in all modes so a matching taught object overrides a generic label
+  (e.g. your mug vs mug / your phone vs cell phone); unmatched detections keep
+  their general label. Similarity threshold: `PIXI_OBJECT_SPECIFIC_SIMILARITY`
+  (default `0.60`).
+- **Teach in main Settings**: Settings > AR object teaching supports upload photos,
+  local folder path, or live camera capture (with camera-device dropdown), taught
+  object dropdown/list, and delete. Taught embeddings are stored locally in SQLite
+  (`PIXI_OBJECT_DB_PATH`).
+- **Camera device selection**: Settings includes camera dropdowns for face
+  enrollment and AR object-teaching capture.
+- **Assets/runtime**: MediaPipe assets are vendored under
+  `pixi/static/vendor/mediapipe/` and `pixi/static/models/`. Object detections
+  require `ultralytics` (`rtdetr-l.pt` / `yolov8s-worldv2.pt` download lazily on
+  first use). Run tests with
+  `.venv\Scripts\python.exe -m unittest tests.test_ar_vision -v` from `pixi/`.
 
 ### AR brain actions
 
 `POST /api/ar/command` accepts live AR context (location, clock, nearby places,
 active route, active box mode `box_mode`, `active_visual`, existing `visuals`, recent
-history) and returns one resolved action plus a `mode` flag telling the UI which box
-mode should be active after the turn (`map`, `app`, `visual`, or `current`). The brain
-decides this from intent and state — there are no hotwords or keyword matching — so it
-only updates the mode the request actually needs.
+history) and returns one resolved action plus a `mode` flag (`map`, `app`,
+`visual`, or `current`) and `restore`. The brain decides this from intent and
+state - there are no hotwords or keyword matching.
 
-- **`navigate`** — start routing to a place, category, or ordinal/pronoun reference such
-  as "take me to the second cafe" or "go there" (map mode).
-- **`eta`** — answer distance/time questions for a named or previously listed place
-  (map mode).
-- **`search`** — find nearby places without starting a route (map mode).
-- **`cancel`** — stop the active route (map mode).
-- **`recenter`** — recenter the map on the user (map mode).
-- **`visual`** — create, edit, or show a Three.js visual in the AR box. The brain also
-  returns `visual_action` (`new`, `edit`, or `load`), `visual_id`, and a clean
-  `visual_prompt`; `load` shows an existing gallery visual without regenerating it.
-- **`mode`** — switch the box to an existing mode without doing new work, e.g. return
-  to the map, re-show the clipped app, or bring back the loaded visual.
-- **`pc`** — hand off to PIXI's desktop-control pipeline (Freefall/Agent S3); the brain
-  can flag `mode: "app"` when the application should be clipped into the AR box.
-- **`chat`** — general conversation through the same PIXI agent stack; the box mode is
-  left unchanged unless the user explicitly asks to switch.
+- **Smart-box rule**: by default, commands update status/route/search state
+  without auto-switching the smart box away from the current view (camera stays
+  camera). The panel changes only when the user explicitly asks to show/switch a
+  panel/mode, selects it from the carousel, or the work genuinely requires a
+  visible panel. Temporary work panels can return via `restore`.
+- **`navigate`** - start routing to a place/category/ordinal/pronoun reference
+  (updates route/state; shows map panel only when explicitly requested).
+- **`eta`** - distance/time for a named or previously listed place.
+- **`search`** - find nearby places without starting a route.
+- **`cancel`** - stop the active route.
+- **`recenter`** - recenter map state on the user.
+- **`visual`** - create/edit/load a Three.js visual in the AR box (`new`/`edit`/`load`).
+- **`mode`** - explicit panel switch between `map` / `app` / `visual`.
+- **`pc`** - pass the request to the same PIXI desktop-control/chat pipeline.
+- **`chat`** - normal conversation.
+
+When a route is active, the main-screen navigation cue remains visible even if
+the smart box stays in camera mode.
 
 ### Phone hardware link
 

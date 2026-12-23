@@ -672,6 +672,7 @@
         <div id="face-profiles" class="profiles"></div>
         <div class="row field-row">
           <label class="field grow"><span>Enroll a new face</span><input id="face-new-name" placeholder="Name" /></label>
+          <label class="field grow"><span>Camera</span><select id="face-camera-select" class="camera-select"><option value="">Default camera</option></select></label>
           <button class="btn" id="face-enroll">Enroll face</button>
         </div>
         <div class="row">
@@ -774,7 +775,7 @@
 
       <section class="teach-objects-section">
         <h3>AR object teaching</h3>
-        <p class="muted small">Teach PIXI new objects for the AR camera. Add a few clear photos (upload, folder path, or live camera capture), give it a name, then use <b>Specific</b> or <b>Combined</b> object mode in AR.</p>
+        <p class="muted small">Teach PIXI new objects for the AR camera. Add a few clear photos (upload, folder path, or live camera capture), give it a name, then use <b>Specific</b> or <b>Combined</b> object mode in AR. Trained objects are prioritized over generic labels when they match (e.g. your mug vs any mug).</p>
         <div class="row field-row">
           <label class="field grow"><span>Object name</span><input id="teach-object-name" placeholder="e.g. My Cup" /></label>
           <label class="field grow"><span>Category</span><input id="teach-object-category" placeholder="custom" value="custom" /></label>
@@ -788,6 +789,7 @@
           <div class="teach-capture-head">
             <span>Live camera capture</span>
             <div class="row">
+              <select id="teach-camera-select" class="camera-select" aria-label="Camera device" style="max-width:220px"><option value="">Default camera</option></select>
               <button class="btn ghost tiny" id="teach-camera-start" type="button">Open camera</button>
               <button class="btn ghost tiny" id="teach-camera-shot" type="button">Capture photo</button>
               <button class="btn ghost tiny" id="teach-camera-stop" type="button">Stop</button>

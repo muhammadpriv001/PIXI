@@ -7,6 +7,29 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [8.0.1] - 2026-12-24
+
+Patch release for the AR live-vision workflow: fixes taught-object display/priority,
+adds camera-device selection in Settings, and tightens smart-box behavior.
+
+### Fixes / improvements
+- **Taught-object formatting:** fixed mangled separators/inline layout in Settings
+  taught-object list (name/category/count no longer run together).
+- **Taught-object priority:** when taught embeddings exist, detection refinement now
+  runs across modes so a matching trained object is prioritized over a generic label
+  (e.g. `My Mobile` over `cell phone`, personal mug over generic mug); unmatched
+  detections keep their general label.
+- **Similarity default:** `PIXI_OBJECT_SPECIFIC_SIMILARITY` default lowered to `0.60`
+  (still configurable) for more reliable real-camera matches.
+- **Settings camera dropdowns:** added camera-device selectors for face enrollment and
+  AR object-teaching live capture (with live stream switch for teaching capture).
+- **Smart-box command behavior:** navigation/search/ETA/cancel/recenter commands update
+  status/route state without auto-switching the smart box away from camera mode; panel
+  changes only on explicit show/switch mode actions or manual carousel selection.
+  Main-screen direction cue remains visible while a route is active.
+- **UI:** AR compass/map/chat/smart-box borders thickened with stronger glow; degree
+  symbol rendering fixed in AR UI.
+
 ## [8.0.0] - 2026-12-23
 
 Version 8.0.0 adds real-time on-device body/hand tracking and throttled object

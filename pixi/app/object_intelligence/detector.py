@@ -468,12 +468,14 @@ class LiveObjectDetector:
 
             detections = fuse_detections(candidate_lists)
 
-            if resolved_mode in ("combined", "specific"):
-                before = len(detections)
+            # Prioritize taught/custom objects whenever embeddings exist.
+            # This lets a trained object (e.g. "My Mobile") override a generic
+            # detection (e.g. "cell phone") in any mode; unmatched objects keep
+            # their general label.
+            if detections and db.count_embeddings() > 0:
                 detections = self._refine_specific(image, detections, sim_threshold)
-                if detections and (db.count_embeddings() > 0):
+                if "embedding" not in models_used:
                     models_used.append("embedding")
-                _ = before
 
             detections, locked = filter_locked(detections, bool(lock_mode), str(lock_target or ""))
             # Stable display order: highest confidence first.
