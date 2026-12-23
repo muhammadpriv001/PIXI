@@ -3861,6 +3861,185 @@ function bindIdentityModal() {
   m.addEventListener("click", (e) => { if (e.target.id === "identity-modal") close(); });
 }
 
+let _teachCaptured = [];
+let _teachCameraStream = null;
+
+function _renderTeachCaptured() {
+  const wrap = $("#teach-capture-thumbs");
+  const status = $("#teach-camera-status");
+  if (wrap) {
+    wrap.innerHTML = "";
+    _teachCaptured.forEach((blob, i) => {
+      const img = document.createElement("img");
+      img.className = "teach-thumb";
+      img.src = URL.createObjectURL(blob);
+      img.title = `Captured ${i + 1} (click to remove)`;
+      img.onload = () => { try { URL.revokeObjectURL(img.src); } catch {} };
+      img.onclick = () => { _teachCaptured.splice(i, 1); _renderTeachCaptured(); };
+      wrap.appendChild(img);
+    });
+  }
+  if (status && !_teachCameraStream) {
+    status.textContent = _teachCaptured.length
+      ? `${_teachCaptured.length} captured photo(s) ready. You can also upload files or use a folder path.`
+      : "Camera off. You can capture training photos in real time.";
+  } else if (status && _teachCameraStream) {
+    status.textContent = `Camera live. Captured ${_teachCaptured.length} photo(s).`;
+  }
+}
+
+async function startTeachCamera() {
+  const video = $("#teach-camera-preview");
+  const status = $("#teach-camera-status");
+  if (!navigator.mediaDevices?.getUserMedia) { toast("Camera API not available.", "bad"); return; }
+  try {
+    if (_teachCameraStream) stopTeachCamera();
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    _teachCameraStream = stream;
+    if (video) { video.srcObject = stream; await video.play().catch(() => {}); }
+    if (status) status.textContent = `Camera live. Captured ${_teachCaptured.length} photo(s).`;
+  } catch (err) {
+    toast("Could not open camera: " + (err.message || err), "bad");
+    if (status) status.textContent = "Camera unavailable.";
+  }
+}
+
+function stopTeachCamera() {
+  const video = $("#teach-camera-preview");
+  try { (_teachCameraStream?.getTracks?.() || []).forEach(t => t.stop()); } catch {}
+  _teachCameraStream = null;
+  if (video) { try { video.pause(); } catch {} video.srcObject = null; }
+  _renderTeachCaptured();
+}
+
+function captureTeachPhoto() {
+  const video = $("#teach-camera-preview");
+  const status = $("#teach-camera-status");
+  if (!video || !video.videoWidth || !_teachCameraStream) {
+    toast("Open the camera first.", "bad"); return;
+  }
+  const c = document.createElement("canvas");
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  ctx.drawImage(video, 0, 0, c.width, c.height);
+  c.toBlob((blob) => {
+    if (!blob) return;
+    _teachCaptured.push(blob);
+    _renderTeachCaptured();
+    if (status) status.textContent = `Captured ${_teachCaptured.length} photo(s).`;
+  }, "image/jpeg", 0.92);
+}
+
+async function loadTaughtObjects() {
+  const list = $("#teach-object-list");
+  const status = $("#teach-object-status");
+  const sel = $("#teach-object-select");
+  if (list) list.innerHTML = '<p class="muted small">Loading taught objects...</p>';
+  try {
+    const rows = await api("/api/ar/objects");
+    const items = Array.isArray(rows) ? rows : [];
+    if (status) status.textContent = items.length ? `${items.length} taught object${items.length === 1 ? "" : "s"} stored locally.` : "No taught objects yet. Add one with photos.";
+    if (sel) {
+      sel.innerHTML = items.length
+        ? `<option value="">Select a taught object...</option>` + items.map(o => `<option value="${escapeHtml(o.id || "")}">${escapeHtml(o.name || "Unnamed")} (${Number(o.images || o.image_count || 0)} imgs)</option>`).join("")
+        : `<option value="">No taught objects yet</option>`;
+    }
+    if (!list) return;
+    list.innerHTML = "";
+    if (!items.length) {
+      list.innerHTML = '<p class="muted small">No taught objects yet.</p>';
+      return;
+    }
+    for (const obj of items) {
+      const row = document.createElement("div");
+      row.className = "profile-row";
+      const name = escapeHtml(obj.name || "Unnamed");
+      const cat = escapeHtml(obj.category || "custom");
+      const imgs = Number(obj.images || obj.image_count || 0);
+      const embs = Number(obj.embeddings || 0);
+      row.innerHTML = `<div class="profile-meta"><b>${name}</b><span class="muted small">${cat} ? ${imgs} image${imgs===1?"":"s"} ? ${embs} embedding${embs===1?"":"s"}</span></div>`;
+      const del = document.createElement("button");
+      del.className = "btn ghost tiny danger";
+      del.type = "button";
+      del.textContent = "Delete";
+      del.onclick = async () => {
+        if (!confirm(`Delete taught object "${obj.name || "object"}"?`)) return;
+        try {
+          await api(`/api/ar/objects/${encodeURIComponent(obj.id)}`, { method: "DELETE" });
+          toast("Object deleted.", "ok");
+          await loadTaughtObjects();
+        } catch (err) { toast(err.message || "Delete failed", "bad"); }
+      };
+      row.appendChild(del);
+      list.appendChild(row);
+    }
+  } catch (err) {
+    if (status) status.textContent = `Could not load taught objects: ${err.message || err}`;
+    if (list) list.innerHTML = "";
+  }
+}
+
+async function deleteSelectedTaughtObject() {
+  const sel = $("#teach-object-select");
+  const id = sel?.value || "";
+  if (!id) { toast("Select a taught object to delete.", "bad"); return; }
+  const name = sel?.options?.[sel.selectedIndex]?.textContent || "object";
+  if (!confirm(`Delete taught object "${name}"?`)) return;
+  try {
+    await api(`/api/ar/objects/${encodeURIComponent(id)}`, { method: "DELETE" });
+    toast("Object deleted.", "ok");
+    await loadTaughtObjects();
+  } catch (err) { toast(err.message || "Delete failed", "bad"); }
+}
+
+async function teachObjectFromSettings() {
+  const nameEl = $("#teach-object-name");
+  const catEl = $("#teach-object-category");
+  const descEl = $("#teach-object-description");
+  const filesEl = $("#teach-object-files");
+  const folderEl = $("#teach-object-folder");
+  const status = $("#teach-object-status");
+  const name = (nameEl?.value || "").trim();
+  const category = (catEl?.value || "custom").trim() || "custom";
+  const description = (descEl?.value || "").trim();
+  const folderPath = (folderEl?.value || "").trim();
+  const files = Array.from(filesEl?.files || []);
+  const captured = _teachCaptured.slice();
+  if (!name) { toast("Enter an object name first.", "bad"); nameEl?.focus(); return; }
+  if (!files.length && !captured.length && !folderPath) {
+    toast("Add photos: upload, capture from camera, or provide a folder path.", "bad");
+    return;
+  }
+  const btn = $("#teach-object-save");
+  if (btn) { btn.disabled = true; btn.textContent = "Teaching..."; }
+  if (status) status.textContent = `Teaching "${name}"...`;
+  try {
+    const fd = new FormData();
+    fd.append("name", name);
+    fd.append("category", category);
+    fd.append("description", description);
+    if (folderPath) fd.append("folder_path", folderPath);
+    for (const f of files) fd.append("files", f, f.name || "image.jpg");
+    captured.forEach((blob, i) => fd.append("files", blob, `capture-${i + 1}.jpg`));
+    const res = await fetch("/api/ar/objects", { method: "POST", body: fd });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.ok === false) throw new Error(data.detail || data.message || ("HTTP " + res.status));
+    toast(data.message || `Taught ${name}.`, "ok");
+    if (nameEl) nameEl.value = "";
+    if (descEl) descEl.value = "";
+    if (filesEl) filesEl.value = "";
+    _teachCaptured = [];
+    _renderTeachCaptured();
+    await loadTaughtObjects();
+  } catch (err) {
+    toast(err.message || "Teaching failed", "bad");
+    if (status) status.textContent = `Teach failed: ${err.message || err}`;
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = "Teach object"; }
+  }
+}
+
 async function openSettings() {
   try {
     const st = await api("/api/state");
@@ -3898,6 +4077,7 @@ async function openSettings() {
     renderIdentityList($("#face-profiles"), st.faces || [], "face", (f) => `${f.templates || 0} face template${f.templates === 1 ? "" : "s"}`);
     const mem = $("#memory-db-info"); if (mem) mem.textContent = `${st.stats?.memories ?? 0} memories  /  ${st.stats?.turns ?? 0} turns  /  local SQLite`;
     $("#settings-modal").classList.remove("hidden");
+    loadTaughtObjects().catch(() => {});
   } catch (err) { toast(err.message, "bad"); }
 }
 
@@ -3935,6 +4115,7 @@ async function saveSettings() {
     await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
     toast("Settings saved.", "ok");
     $("#settings-modal").classList.add("hidden");
+    stopTeachCamera();
     await Promise.allSettled([loadState(), loadNotifications()]);
     if (pin) S.hasPin = true;
   } catch (err) { toast(err.message, "bad"); }
@@ -6299,12 +6480,26 @@ function bind() {
   $("#memory-refresh").onclick = () => loadMemory();
 
   /* settings */
-  $("#settings-modal").addEventListener("click", (e) => { if (e.target.id === "settings-modal") $("#settings-modal").classList.add("hidden"); });
+  $("#settings-modal").addEventListener("click", (e) => { if (e.target.id === "settings-modal") { $("#settings-modal").classList.add("hidden"); stopTeachCamera(); } });
   const saveBtn = document.createElement("button");
   saveBtn.className = "btn primary";
   saveBtn.textContent = "Save settings";
   saveBtn.onclick = saveSettings;
   $("#settings-modal .modal-body").appendChild(saveBtn);
+  const teachBtn = $("#teach-object-save");
+  if (teachBtn) teachBtn.onclick = () => { teachObjectFromSettings().catch((err) => toast(err.message || "Teach failed", "bad")); };
+  const teachRefresh = $("#teach-object-refresh");
+  if (teachRefresh) teachRefresh.onclick = () => { loadTaughtObjects().catch((err) => toast(err.message || "Refresh failed", "bad")); };
+  const teachCamStart = $("#teach-camera-start");
+  if (teachCamStart) teachCamStart.onclick = () => { startTeachCamera().catch((err) => toast(err.message || "Camera failed", "bad")); };
+  const teachCamShot = $("#teach-camera-shot");
+  if (teachCamShot) teachCamShot.onclick = () => { captureTeachPhoto(); };
+  const teachCamStop = $("#teach-camera-stop");
+  if (teachCamStop) teachCamStop.onclick = () => { stopTeachCamera(); };
+  const teachCapClear = $("#teach-capture-clear");
+  if (teachCapClear) teachCapClear.onclick = () => { _teachCaptured = []; _renderTeachCaptured(); };
+  const teachDelSel = $("#teach-object-delete-selected");
+  if (teachDelSel) teachDelSel.onclick = () => { deleteSelectedTaughtObject().catch((err) => toast(err.message || "Delete failed", "bad")); };
   async function refreshGoogleStatus() {
   try {
     const g = await api("/api/google/status");

@@ -7,6 +7,55 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [8.0.0] - 2026-12-23
+
+Version 8.0.0 adds real-time on-device body/hand tracking and throttled object
+detection to the AR smart-box camera view, adds a main-app Settings flow for
+teaching custom objects, and tightens AR smart-box behavior so commands update
+status/state without stealing the camera panel unless explicitly requested.
+
+### Live AR vision (smart box camera)
+- **On-device pose tracking (MediaPipe Tasks Vision, browser):** runs Pose
+  Landmarker in VIDEO mode on the smart-box camera (`lite` default, `full`
+  fallback) with GPU->CPU fallback, 1 pose, no segmentation masks, EMA
+  smoothing, and visibility gating. The overlay renders skeleton joints/lines
+  and angle labels (elbows/knees/shoulders/hips/torso lean) directly on the
+  camera feed.
+- **Full hand joints:** adds MediaPipe Hand Landmarker (21 landmarks per hand,
+  up to 2 hands) for finger/joint tracking; pose finger-detail points are
+  suppressed to avoid duplicate "small hand" artifacts.
+- **Object detection (backend, throttled):** smart-box frames are downscaled
+  (default 640px wide, JPEG) and sent to `POST /api/ar/detect` with in-flight
+  guard + FPS cap. Supports `open_vocabulary` (default), `known`, `specific`,
+  and opt-in `combined` modes, lock target, prompt list, and last-box overlay
+  persistence between ticks.
+- **Backend object intelligence:** new `pixi/app/object_intelligence/` (lazy
+  RT-DETR / YOLO-World / ResNet18 embedding refinement, IoU fusion, lock
+  filtering) and AR vision routes (`/api/ar/vision/config`, `/status`,
+  `/detect`, `/objects`) in `pixi/app/vision.py`.
+- **Shared pose metrics:** mirrored pure-math metrics in
+  `pixi/static/pose-metrics.js` and `pixi/app/pose_metrics.py` (visibility gate,
+  EMA, angles, distances, proximity helpers).
+
+### Main app settings: teach objects
+- **AR object teaching (Settings modal):** upload photos, capture live camera
+  photos, or provide a local folder path; name/category/description; taught
+  object dropdown + delete; wired to local object-teaching backend endpoints
+  (`GET/POST/DELETE /api/ar/objects`) with SQLite embedding storage.
+
+### AR behavior and UI fixes
+- **Smart-box rule-based control:** navigation/search/ETA/cancel/recenter/PC
+  commands update route/search/status state but do not auto-switch the smart
+  box away from camera mode unless an explicit panel show/switch command (mode
+  action) or manual carousel selection requests it. Temporary work-panel
+  restores are supported via brain `restore` flag.
+- **Navigation cue:** main-screen direction cue remains visible when a route is
+  active, even while smart box stays in camera mode.
+- **UI polish:** camera feed/overlay use `contain` (no crop), angle labels only
+  (no metrics box), degree-symbol rendering fixed, and AR chatbox/smart
+  box/circular map/compass borders made thicker/more glowy.
+- **Runtime fix:** `.mjs`/`.wasm` MIME types registered for MediaPipe assets.
+
 ## [7.0.1] - 2026-12-23
 
 Version 7.0.1 polishes the AR / VR HUD: the map is now an always-on circular

@@ -39,3 +39,7 @@ pixi/package-lock.json
 .wwebjs_cache/
 pixi/.wwebjs_auth/
 pixi/.wwebjs_cache/
+
+# local model weights
+*.pt
+*.pt.*.part

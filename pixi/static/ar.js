@@ -222,7 +222,7 @@
     AR.focusedResult = idx;
     AR.autoFitResults = false;
     try {
-      if ($("#ar-map-card")?.classList.contains("has-app") && typeof window.closeWorldApp === "function") {
+      if (opts.showPanel && $("#ar-map-card")?.classList.contains("has-app") && typeof window.closeWorldApp === "function") {
         await window.closeWorldApp();
       }
     } catch { /* ignore */ }
@@ -441,7 +441,7 @@
       });
     }
     const headingEl = $("#ar-compass-heading"), pointEl = $("#ar-compass-point");
-    if (headingEl) headingEl.textContent = Math.round(heading) + "°";
+    if (headingEl) headingEl.textContent = Math.round(heading) + "\u00B0";
     if (pointEl) pointEl.textContent = compassPoint(heading);
     const comp = $("#ar-compass");
     if (comp) comp.setAttribute("aria-label", `Compass, heading ${Math.round(heading)} degrees ${compassPoint(heading)}`);
@@ -484,6 +484,7 @@
     if (v) { try { v.pause(); } catch { /* ignore */ } v.srcObject = null; v.classList.remove("on"); }
     const sv = $("#ar-smart-camera");
     if (sv) { try { sv.pause(); } catch { /* ignore */ } sv.srcObject = null; sv.classList.remove("on"); }
+    if (typeof stopVisionLoop === "function") stopVisionLoop();
   }
 
   function attachCameraStream() {
@@ -496,6 +497,12 @@
       } else {
         try { v.pause(); } catch { /* ignore */ }
         v.srcObject = null;
+      }
+    }
+    if (AR.cameraStream && AR.active && typeof startVisionLoop === "function") {
+      startVisionLoop();
+      if (typeof V !== "undefined" && V.poseEnabled && !V.landmarker && !V.loading) {
+        loadPoseModel().catch(() => {});
       }
     }
   }
@@ -1014,7 +1021,7 @@
     results.innerHTML = list.map((p, i) => {
       const addr = p.address ? esc(shortText(p.address, 74)) : "Nearby place";
       const dist = p.distanceText ? esc(p.distanceText) : (typeof p.distanceMeters === "number" ? esc(formatDist(p.distanceMeters)) : "");
-      const dir = (typeof p.bearing === "number") ? `${esc(compassPoint(p.bearing))} · ${Math.round(p.bearing)}°` : "";
+      const dir = (typeof p.bearing === "number") ? `${esc(compassPoint(p.bearing))} · ${Math.round(p.bearing)}\u00B0` : "";
       return `<button type="button" class="ar-result ar-dest-result" role="option" data-idx="${i}" title="Navigate to ${esc(p.name)}">
         <span class="ar-result-pin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11Z"/><circle cx="12" cy="10" r="2.5"/></svg></span>
         <span class="ar-result-main"><span class="ar-result-name">${esc(p.name)}</span><span class="ar-result-addr">${addr}</span></span>
@@ -1086,7 +1093,7 @@
     box.innerHTML = list.map((p, i) => {
       const addr = p.address ? esc(shortText(p.address, 74)) : "Nearby place";
       const dist = p.distanceText ? esc(p.distanceText) : (typeof p.distanceMeters === "number" ? esc(formatDist(p.distanceMeters)) : "");
-      const dir = (typeof p.bearing === "number") ? `${esc(compassPoint(p.bearing))} · ${Math.round(p.bearing)}°` : "";
+      const dir = (typeof p.bearing === "number") ? `${esc(compassPoint(p.bearing))} · ${Math.round(p.bearing)}\u00B0` : "";
       return `<button type="button" class="ar-result" data-idx="${i}" title="Navigate to ${esc(p.name)}">
         <span class="ar-result-pin"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 21s7-5.6 7-11a7 7 0 1 0-14 0c0 5.4 7 11 7 11Z"/><circle cx="12" cy="10" r="2.5"/></svg></span>
         <span class="ar-result-main"><span class="ar-result-name">${esc(p.name)}</span><span class="ar-result-addr">${addr}</span></span>
@@ -1132,9 +1139,13 @@
       if (opts.render !== false) {
         AR.resultsQuery = query;
         renderResults(list, false, `No places matched “${query}” near you.`);
-        if (!AR.mapVisible) showMap(true);
-        drawSearchMarkers();
-        fitSearchResults();
+        if (opts.showPanel) {
+          if (!AR.mapVisible) showMap(true);
+          drawSearchMarkers();
+          fitSearchResults();
+        } else {
+          renderChatPlaces();
+        }
       } else {
         renderChatPlaces();
       }
@@ -1234,7 +1245,8 @@
       AR.arrowAngle = prev + delta;
       cueArrows.style.transform = `rotate(${AR.arrowAngle.toFixed(1)}deg)`;
     }
-    const centerCue = !!(AR.active && AR.route && (AR.section || "camera") === "navigation");
+    // Show main-screen direction cue whenever a route is active (even if smart box stays in camera mode).
+    const centerCue = !!(AR.active && AR.route && !AR.route.arrived);
     setVisible(true, centerCue);
     const steps = AR.route.steps || [];
     const cur = steps[Math.min(AR.routeStepIdx || 0, steps.length - 1)];
@@ -1328,7 +1340,8 @@
     renderHeading();
   }
 
-  function setRoute(data, place) {
+  function setRoute(data, place, opts) {
+    opts = opts || {};
     AR.route = {
       name: data.destinationName || place.name || "Destination",
       dest: data.destination || { lat: place.location.lat, lng: place.location.lng },
@@ -1342,8 +1355,14 @@
     AR.routeStepIdx = 0;
     updateRouteProgress();
     renderRoute();
-    showTool("navigation");
-    showMap(true);
+    if (opts.showPanel) {
+      showTool("navigation");
+      showMap(true);
+    } else {
+      // Keep smart box in camera/current mode; route state + status still update.
+      updateArrow();
+      renderSectionUI();
+    }
     drawRouteOnMap();
   }
 
@@ -1358,7 +1377,8 @@
     if (!quiet) showReply("PIXI", "Navigation ended.", 3200);
   }
 
-  async function navigateToPlace(place) {
+  async function navigateToPlace(place, opts) {
+    opts = opts || {};
     if (!place || !place.location) return;
     if (!(await ensureLocation())) {
       showReply("PIXI", "I need your device location before I can navigate.");
@@ -1373,7 +1393,7 @@
       showReply("PIXI", (data && data.error) || "Could not calculate a route.");
       return;
     }
-    setRoute(data, place);
+    setRoute(data, place, { showPanel: !!opts.showPanel });
     const mins = Math.max(1, Math.round((Number(data.durationSeconds) || 0) / 60));
     showReply("ROUTE", `${place.name} · ${formatDist(data.distanceMeters)} · about ${mins} min by bike. Follow the arrow.`, 8000);
   }
@@ -1601,36 +1621,35 @@
       }
       return;
     }
+    const explicitPanel = String(data.mode || "").toLowerCase();
     if (action === "cancel") {
-      await ensureMapBox();
       endRoute(true);
+      // Keep smart box unchanged; status updated only.
       showReply(badge, reply || "Navigation stopped.", 4500);
       return;
     }
     if (action === "recenter") {
-      await ensureMapBox();
       AR.focusedResult = -1;
       AR.autoFitResults = false;
       AR.mapUserMoved = false;
       renderChatPlaces();
-      showMap(true);
-      updateMapPosition(true);
+      updateMapPosition(false);
       showReply(badge, reply || "Recentered on your location.", 4500);
       return;
     }
     if (action === "search") {
       if (!query) { showReply(badge, reply || "What place or category should I look for?", 6000); return; }
-      await ensureMapBox();
+      // Keep smart box unchanged; update search state/status only.
       setActiveChip(query);
       const inp = $("#ar-search-input");
       if (inp) inp.value = query;
-      const list = await fetchPlaces(query, { render: true });
+      const list = await fetchPlaces(query, { render: true, showPanel: false });
       if (!list.length) {
         showReply(badge, `I couldn't find "${query}" near your current location.`, 8000);
         return;
       }
       const first = list[0];
-      const intro = reply || `Searching for ${query} near you.`;
+      const intro = reply || `Found ${list.length} place(s) for ${query}.`;
       showReply(badge, `${intro} Closest match: ${first.name}${first.distanceText ? " · " + first.distanceText : ""}. Tap a result to navigate.`, 9000);
       return;
     }
@@ -1638,11 +1657,10 @@
       let place = resolveCommandPlace(data);
       if (!place) {
         if (!query) { showReply(badge, reply || "Which place should I look for?", 6000); return; }
-        await ensureMapBox();
         setActiveChip(query);
         const inp = $("#ar-search-input");
         if (inp) inp.value = query;
-        const list = await fetchPlaces(query, { render: true });
+        const list = await fetchPlaces(query, { render: true, showPanel: false });
         if (!list.length) {
           showReply(badge, `I couldn't find "${query}" near your current location.`, 8000);
           return;
@@ -1653,17 +1671,26 @@
         const dir = await fetchDirections(place);
         if (dir && dir.ok) {
           const mins = Math.max(1, Math.round((Number(dir.durationSeconds) || 0) / 60));
-          showReply(badge, `${place.name}: about ${mins} min by bike (${formatDist(dir.distanceMeters)})${place.distanceText ? " · " + place.distanceText + " away" : ""}.`, 10000);
+          showReply(badge, `${place.name}: about ${mins} min by bike (${formatDist(dir.distanceMeters)})${place.distanceText ? " - " + place.distanceText + " away" : ""}.`, 10000);
         } else showReply(badge, (dir && dir.error) || "Could not estimate the trip.");
         return;
       }
-      await navigateToPlace(place);
+      await navigateToPlace(place, { showPanel: false });
       return;
     }
     /* PC control / general conversation — agent.respond already ran through
        the same Freefall / OpenCode / PIXI pipeline as the main app. */
+    const prevSection = AR.section;
     if (data.mode && data.mode !== "current") {
       await applyBoxMode(data.mode, null);
+      if (data.restore) {
+        setTimeout(() => {
+          try {
+            if (prevSection === "camera") { hideVisual(); AR.section = "camera"; renderSectionUI(); showMap(true); }
+            else if (prevSection) { AR.section = prevSection; renderSectionUI(); }
+          } catch {}
+        }, 1200);
+      }
     }
     let text = reply || "Done.";
     if (data.task_id && data.task_status) {
@@ -2366,7 +2393,7 @@
       ? clockSrc
       : new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     if (w) {
-      const good = weatherSrc && weatherSrc !== "--°" && weatherSrc !== "--" && weatherSrc !== "--\u00b0";
+      const good = weatherSrc && weatherSrc !== "--\u00B0" && weatherSrc !== "--" && weatherSrc !== "--\u00b0";
       w.textContent = good ? weatherSrc : "—";
       w.style.opacity = good ? "1" : "0.55";
     }
@@ -2498,6 +2525,10 @@
     AR.clockTimer = setInterval(syncHeaderClock, 1000);
     showMap(true);
     mobileStatusUI();
+    if (typeof startVisionLoop === "function") startVisionLoop();
+    if (typeof V !== "undefined" && V.poseEnabled && !V.landmarker && !V.loading) {
+      loadPoseModel().catch(() => {});
+    }
     /* Gather hardware + location in parallel. */
     Promise.resolve(refreshDevices()).catch(() => {});
     const okLoc = await resolveInitialLocation();
@@ -2517,6 +2548,7 @@
 
   function deactivate() {
     stopCameraStream();
+    if (typeof stopVisionLoop === "function") stopVisionLoop();
     AR.mobile.modalOpen = false;
     $("#ar-mobile-modal")?.classList.add("hidden");
     stopMobilePolling();
@@ -2746,9 +2778,877 @@
     }
   }
 
+  /* ------------------------------------------------------------------ */
+  /* AR live vision: on-device pose tracking + throttled objects         */
+  /* The smart box camera defaults to this: MediaPipe Pose Landmarker    */
+  /* runs every frame locally; object detection is a decoupled, capped   */
+  /* POST /api/ar/detect loop that reuses the last boxes between ticks.  */
+  /* ------------------------------------------------------------------ */
+  const V = {
+    poseEnabled: true,
+    configOpen: false,
+    model: "lite",
+    objectMode: "open_vocabulary",
+    objectFps: 5,
+    frameWidth: 640,
+    prompts: "",
+    lock: false,
+    lockTarget: "",
+    landmarker: null,
+    landmarkerKey: "",
+    loading: false,
+    poseReady: false,
+    poseError: "",
+    loadToken: 0,
+    loadAttemptAt: 0,
+    delegate: "",
+    lastVideoTime: -1,
+    lastTs: 0,
+    poseMs: 0,
+    poseTicks: [],
+    fps: 0,
+    frames: 0,
+    fpsAt: 0,
+    smoothedImage: null,
+    smoothedWorld: null,
+    metrics: null,
+    hands: [],
+    smoothedHands: [],
+    handLandmarker: null,
+    handReady: false,
+    handLoading: false,
+    handError: "",
+    handMs: 0,
+    lastHandVideoTime: -1,
+    prevPoseImage: null,
+    prevPoseAt: 0,
+    motion: null,
+    detections: [],
+    prevDetections: [],
+    prevDetectionsAt: 0,
+    objectMotion: [],
+    detectionsAt: 0,
+    objectInFlight: false,
+    lastObjectAt: 0,
+    objectMs: 0,
+    objectTicks: [],
+    objectError: "",
+    objectBusy: false,
+    objectModeUsed: "",
+    capture: null,
+    visionModule: null,
+    fileset: null,
+    raf: 0,
+    domAt: 0,
+    statusText: "",
+    userTouched: false,
+    configRequested: false,
+  };
+  const VISION_PREF_KEY = "pixi_ar_vision_v1";
+  const VISION_LEFT = new Set([1, 2, 3, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31]);
+  const VISION_RIGHT = new Set([4, 5, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32]);
+
+  function loadVisionPrefs() {
+    try {
+      const raw = localStorage.getItem(VISION_PREF_KEY);
+      if (!raw) return;
+      const p = JSON.parse(raw) || {};
+      if (typeof p.poseEnabled === "boolean") V.poseEnabled = p.poseEnabled;
+      if (p.model === "full" || p.model === "lite") V.model = p.model;
+      if (["combined", "known", "open_vocabulary", "specific"].includes(p.objectMode)) V.objectMode = p.objectMode;
+      if (Number.isFinite(Number(p.objectFps))) V.objectFps = Math.max(1, Math.min(15, Number(p.objectFps)));
+      if (typeof p.prompts === "string") V.prompts = p.prompts;
+      if (typeof p.lock === "boolean") V.lock = p.lock;
+      if (typeof p.lockTarget === "string") V.lockTarget = p.lockTarget;
+      V.userTouched = true;
+    } catch { /* ignore */ }
+  }
+  function saveVisionPrefs() {
+    try {
+      localStorage.setItem(VISION_PREF_KEY, JSON.stringify({
+        poseEnabled: V.poseEnabled, model: V.model,
+        objectMode: V.objectMode, objectFps: V.objectFps, prompts: V.prompts,
+        lock: V.lock, lockTarget: V.lockTarget,
+      }));
+    } catch { /* ignore */ }
+  }
+  function syncVisionControls() {
+    const poseBtn = $("#ar-pose-toggle");
+    if (poseBtn) {
+      poseBtn.classList.toggle("on", V.poseEnabled);
+      poseBtn.setAttribute("aria-pressed", V.poseEnabled ? "true" : "false");
+    }
+    const cfg = $("#ar-vision-config"), cfgBtn = $("#ar-vision-config-btn");
+    if (cfg) cfg.classList.toggle("hidden", !V.configOpen);
+    if (cfgBtn) {
+      cfgBtn.classList.toggle("on", V.configOpen);
+      cfgBtn.setAttribute("aria-expanded", V.configOpen ? "true" : "false");
+    }
+    const modelSel = $("#ar-pose-model");
+    if (modelSel && modelSel.value !== V.model) modelSel.value = V.model;
+    const modeSel = $("#ar-object-mode");
+    if (modeSel && modeSel.value !== V.objectMode) modeSel.value = V.objectMode;
+    const fpsSel = $("#ar-object-fps");
+    if (fpsSel) {
+      if (!Array.from(fpsSel.options).some((o) => Number(o.value) === Number(V.objectFps))) {
+        const opt = document.createElement("option");
+        opt.value = String(V.objectFps);
+        opt.textContent = `${V.objectFps} Hz`;
+        fpsSel.appendChild(opt);
+      }
+      if (Number(fpsSel.value) !== Number(V.objectFps)) fpsSel.value = String(V.objectFps);
+    }
+    const prompts = $("#ar-vision-prompts");
+    if (prompts && prompts.value !== V.prompts) prompts.value = V.prompts;
+    const lock = $("#ar-vision-lock");
+    if (lock) lock.checked = !!V.lock;
+    const target = $("#ar-vision-lock-target");
+    if (target && target.value !== V.lockTarget) target.value = V.lockTarget;
+  }
+  async function loadVisionConfig() {
+    if (V.configRequested) return;
+    V.configRequested = true;
+    try {
+      const r = await fetch("/api/ar/vision/config");
+      if (!r.ok) return;
+      const d = await r.json();
+      if (!d || !d.ok) return;
+      if (Number.isFinite(Number(d.frameWidth))) V.frameWidth = Math.max(160, Math.min(1280, Number(d.frameWidth)));
+      if (!V.userTouched) {
+        if (["combined", "known", "open_vocabulary", "specific"].includes(d.defaultMode)) V.objectMode = d.defaultMode;
+        if (Number.isFinite(Number(d.fpsCap))) V.objectFps = Number(d.fpsCap);
+        if (d.poseModelDefault === "full" || d.poseModelDefault === "lite") V.model = d.poseModelDefault;
+      }
+      syncVisionControls();
+    } catch { /* defaults stay */ }
+  }
+
+  function isVisionVisible() {
+    if (!AR.active || AR.section !== "camera" || !AR.cameraStream) return false;
+    const card = $("#ar-map-card");
+    if (!card || card.classList.contains("hidden") || card.classList.contains("has-app") || card.classList.contains("has-visual")) return false;
+    const v = $("#ar-smart-camera");
+    return !!(v && v.srcObject && v.readyState >= 2 && v.videoWidth > 0);
+  }
+
+  function disposePoseLandmarker() {
+    V.loadToken++;
+    try { if (V.landmarker) V.landmarker.close(); } catch { /* ignore */ }
+    try { if (V.handLandmarker) V.handLandmarker.close(); } catch { /* ignore */ }
+    V.landmarker = null;
+    V.landmarkerKey = "";
+    V.poseReady = false;
+    V.loading = false;
+    V.loadAttemptAt = 0;
+    V.lastVideoTime = -1;
+    V.lastHandVideoTime = -1;
+    V.smoothedImage = null;
+    V.smoothedWorld = null;
+    V.metrics = null;
+    V.hands = [];
+    V.smoothedHands = [];
+    V.handLandmarker = null;
+    V.handReady = false;
+    V.handLoading = false;
+    V.handError = "";
+    V.prevPoseImage = null;
+    V.prevPoseAt = 0;
+    V.motion = null;
+    V.objectMotion = [];
+    V.prevDetections = [];
+    V.prevDetectionsAt = 0;
+    V.domAt = 0;
+  }
+
+  async function loadHandModel(token) {
+    if (V.handLandmarker || V.handLoading) return;
+    V.handLoading = true;
+    V.handError = "";
+    try {
+      const mod = V.visionModule;
+      if (!mod || !V.fileset || !mod.HandLandmarker) return;
+      const optsFor = (delegate) => ({
+        baseOptions: { modelAssetPath: "/static/models/hand_landmarker.task", delegate },
+        runningMode: "VIDEO",
+        numHands: 2,
+        minHandDetectionConfidence: 0.45,
+        minHandPresenceConfidence: 0.45,
+        minTrackingConfidence: 0.45,
+      });
+      let hand = null;
+      for (const delegate of [V.delegate || "GPU", "CPU"]) {
+        try { hand = await mod.HandLandmarker.createFromOptions(V.fileset, optsFor(delegate)); break; }
+        catch { /* try next */ }
+        if (token !== V.loadToken) return;
+      }
+      if (token !== V.loadToken) { try { hand && hand.close(); } catch {} return; }
+      if (hand) { V.handLandmarker = hand; V.handReady = true; V.handError = ""; }
+    } catch (err) {
+      V.handError = shortText((err && err.message) || String(err), 70);
+    } finally {
+      V.handLoading = false;
+    }
+  }
+
+  async function loadPoseModel() {
+    if (V.loading) return;
+    const token = ++V.loadToken;
+    V.loading = true;
+    V.loadAttemptAt = performance.now();
+    V.poseError = "";
+    V.poseReady = false;
+    const name = V.model === "full" ? "full" : "lite";
+    try {
+      if (!V.visionModule) {
+        V.visionModule = await import("/static/vendor/mediapipe/vision_bundle.mjs");
+        if (token !== V.loadToken) return;
+      }
+      const mod = V.visionModule;
+      if (!V.fileset) {
+        V.fileset = await mod.FilesetResolver.forVisionTasks("/static/vendor/mediapipe/wasm");
+        if (token !== V.loadToken) return;
+      }
+      const modelUrl = `/static/models/pose_landmarker_${name}.task`;
+      const optsFor = (delegate) => ({
+        baseOptions: { modelAssetPath: modelUrl, delegate },
+        runningMode: "VIDEO",
+        numPoses: 1,
+        minPoseDetectionConfidence: 0.5,
+        minPosePresenceConfidence: 0.5,
+        minTrackingConfidence: 0.5,
+        outputSegmentationMasks: false,
+      });
+      let landmarker = null;
+      let lastErr = null;
+      let usedDelegate = "";
+      for (const delegate of ["GPU", "CPU"]) {
+        try {
+          landmarker = await mod.PoseLandmarker.createFromOptions(V.fileset, optsFor(delegate));
+          usedDelegate = delegate;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
+        if (token !== V.loadToken) return;
+      }
+      if (token !== V.loadToken) {
+        try { if (landmarker) landmarker.close(); } catch { /* ignore */ }
+        return;
+      }
+      if (!landmarker) throw lastErr || new Error("Pose landmarker unavailable");
+      try { if (V.landmarker) V.landmarker.close(); } catch { /* ignore */ }
+      V.landmarker = landmarker;
+      V.landmarkerKey = name;
+      V.delegate = usedDelegate;
+      V.poseReady = true;
+      V.poseError = "";
+      V.lastVideoTime = -1;
+      V.lastTs = 0;
+      V.smoothedImage = null;
+      V.smoothedWorld = null;
+      V.metrics = null;
+      V.domAt = 0;
+      // Best-effort: load hands for full finger/joint tracking; pose still works without it.
+      loadHandModel(token).catch(() => {});
+    } catch (err) {
+      if (token === V.loadToken) {
+        V.landmarker = null;
+        V.poseReady = false;
+        V.poseError = shortText((err && err.message) || String(err), 90) || "Pose model unavailable";
+      }
+    } finally {
+      if (token === V.loadToken) V.loading = false;
+    }
+  }
+
+  function setPoseModel(model) {
+    const next = model === "full" ? "full" : "lite";
+    if (next === V.model && (V.landmarker || V.loading)) return;
+    V.model = next;
+    disposePoseLandmarker();
+    if (V.poseEnabled && AR.active) loadPoseModel();
+  }
+
+  function visionObjectInterval() {
+    let fps = Math.max(1, Math.min(15, Number(V.objectFps) || 5));
+    let interval = 1000 / fps;
+    // Combined is the heaviest path: throttle it harder by design.
+    if (V.objectMode === "combined") interval = Math.max(interval * 1.5, 330);
+    return Math.max(180, interval);
+  }
+
+  function requestVisionObjects(video) {
+    if (V.objectInFlight) return;
+    V.objectInFlight = true;
+    V.lastObjectAt = performance.now();
+    try {
+      const c = V.capture || (V.capture = document.createElement("canvas"));
+      const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+      const scale = Math.min(1, (Number(V.frameWidth) || 640) / vw);
+      const cw = Math.max(1, Math.round(vw * scale));
+      const ch = Math.max(1, Math.round(vh * scale));
+      c.width = cw;
+      c.height = ch;
+      const ctx = c.getContext("2d");
+      if (!ctx) { V.objectInFlight = false; return; }
+      ctx.drawImage(video, 0, 0, cw, ch);
+      c.toBlob(async (blob) => {
+        try {
+          if (!blob) return;
+          const fd = new FormData();
+          fd.append("file", blob, "frame.jpg");
+          fd.append("mode", V.objectMode);
+          fd.append("lock_mode", V.lock ? "true" : "false");
+          if (V.lock && V.lockTarget.trim()) fd.append("lock_target", V.lockTarget.trim());
+          if (V.prompts.trim()) fd.append("open_vocab_prompts", V.prompts.trim());
+          fd.append("max_width", String(V.frameWidth || 640));
+          const r = await fetch("/api/ar/detect", { method: "POST", body: fd });
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          const data = await r.json();
+          const now = performance.now();
+          if (data && data.ok && Array.isArray(data.detections)) {
+            const sx = vw / cw, sy = vh / ch;
+            const mapped = data.detections.map((d) => {
+              const b = Array.isArray(d.bbox) ? d.bbox : [];
+              const copy = Object.assign({}, d);
+              copy.bbox = b.length >= 4
+                ? [Number(b[0]) * sx, Number(b[1]) * sy, Number(b[2]) * sx, Number(b[3]) * sy]
+                : b;
+              return copy;
+            });
+            computeObjectMotion(mapped, now);
+            V.detections = mapped;
+            V.detectionsAt = now;
+            V.objectMs = data.meta && Number.isFinite(Number(data.meta.ms)) ? Number(data.meta.ms) : V.objectMs;
+            V.objectError = "";
+            V.objectBusy = false;
+            V.objectModeUsed = data.mode || V.objectMode;
+            V.objectTicks.push(now);
+            while (V.objectTicks.length && now - V.objectTicks[0] > 3000) V.objectTicks.shift();
+          } else if (data && data.busy) {
+            V.objectBusy = true;
+          } else {
+            V.objectError = (data && (data.message || data.detail)) || "Object detection unavailable";
+          }
+        } catch (err) {
+          V.objectError = shortText((err && err.message) || String(err), 80);
+        } finally {
+          V.objectInFlight = false;
+        }
+      }, "image/jpeg", 0.7);
+    } catch (err) {
+      V.objectInFlight = false;
+      V.objectError = shortText((err && err.message) || String(err), 80);
+    }
+  }
+
+  function visionRate(ticks, windowMs, now) {
+    if (!ticks || ticks.length < 2) return 0;
+    const first = ticks[0];
+    const last = ticks[ticks.length - 1];
+    const span = Math.max(1, last - first);
+    if (now - last > windowMs * 1.5) return 0;
+    return (ticks.length - 1) * 1000 / span;
+  }
+
+  function computeObjectMotion(detections, now) {
+    const prev = V.prevDetections || [];
+    const dt = Math.max(0.001, (now - (V.prevDetectionsAt || now)) / 1000);
+    const out = [];
+    for (const d of (detections || [])) {
+      const b = Array.isArray(d.bbox) ? d.bbox : null;
+      if (!b || b.length < 4) continue;
+      const cx = (Number(b[0]) + Number(b[2])) / 2;
+      const cy = (Number(b[1]) + Number(b[3])) / 2;
+      let best = null, bestScore = -1;
+      for (const p of prev) {
+        const pb = Array.isArray(p.bbox) ? p.bbox : null;
+        if (!pb || pb.length < 4) continue;
+        const same = String(p.label || "") === String(d.label || "");
+        const iou = (window.PoseMetrics && PoseMetrics.iou) ? PoseMetrics.iou(b, pb) : 0;
+        // simple IoU fallback
+        let ov = iou;
+        if (!ov) {
+          const xA = Math.max(b[0], pb[0]), yA = Math.max(b[1], pb[1]);
+          const xB = Math.min(b[2], pb[2]), yB = Math.min(b[3], pb[3]);
+          const inter = Math.max(0, xB-xA) * Math.max(0, yB-yA);
+          const areaA = Math.max(1,(b[2]-b[0])*(b[3]-b[1]));
+          const areaB = Math.max(1,(pb[2]-pb[0])*(pb[3]-pb[1]));
+          ov = inter / (areaA + areaB - inter);
+        }
+        const score = ov + (same ? 0.25 : 0);
+        if (score > bestScore) { bestScore = score; best = p; }
+      }
+      let vx = 0, vy = 0, speed = 0, moving = false;
+      if (best && bestScore > 0.05) {
+        const pb = best.bbox;
+        const pcx = (Number(pb[0]) + Number(pb[2])) / 2;
+        const pcy = (Number(pb[1]) + Number(pb[3])) / 2;
+        vx = (cx - pcx) / dt;
+        vy = (cy - pcy) / dt;
+        speed = Math.hypot(vx, vy);
+        moving = speed > 18; // px/s threshold
+      }
+      out.push({ label: d.label || "object", cx, cy, vx, vy, speed, moving, bbox: b });
+    }
+    V.prevDetections = (detections || []).map(d => ({ label: d.label, bbox: Array.isArray(d.bbox) ? d.bbox.slice() : null }));
+    V.prevDetectionsAt = now;
+    V.objectMotion = out;
+    return out;
+  }
+
+  function computePoseMotion(imageLm, now) {
+    const PM = window.PoseMetrics;
+    if (!PM || !imageLm || !imageLm.length) { V.motion = null; V.prevPoseImage = null; V.prevPoseAt = now; return null; }
+    const dt = Math.max(0.001, (now - (V.prevPoseAt || now)) / 1000);
+    const prev = V.prevPoseImage;
+    const names = {
+      leftWrist: 15, rightWrist: 16, leftElbow: 13, rightElbow: 14,
+      leftShoulder: 11, rightShoulder: 12, leftHip: 23, rightHip: 24,
+      leftKnee: 25, rightKnee: 26, leftAnkle: 27, rightAnkle: 28,
+    };
+    const joints = {};
+    let sum = 0, n = 0;
+    for (const [name, idx] of Object.entries(names)) {
+      const p = imageLm[idx], q = prev && prev[idx];
+      const vis = PM.visibilityOf(p);
+      if (!p || vis < PM.VISIBILITY_THRESHOLD || !q) { joints[name] = null; continue; }
+      const speed = Math.hypot((Number(p.x)-Number(q.x))/dt, (Number(p.y)-Number(q.y))/dt);
+      joints[name] = { speed, moving: speed > 0.035 }; // normalized units/sec
+      sum += speed; n++;
+    }
+    const avg = n ? sum / n : 0;
+    V.motion = { joints, avg, moving: avg > 0.03, dt };
+    V.prevPoseImage = imageLm.map(p => ({ x: Number(p.x)||0, y: Number(p.y)||0, visibility: PM.visibilityOf(p), presence: Number(p.presence ?? 1) }));
+    V.prevPoseAt = now;
+    return V.motion;
+  }
+
+  function drawVisionOverlay(video, lm) {
+    const canvas = $("#ar-smart-overlay");
+    if (!canvas) return;
+    const vw = video.videoWidth || 640, vh = video.videoHeight || 480;
+    if (canvas.width !== vw || canvas.height !== vh) {
+      canvas.width = vw;
+      canvas.height = vh;
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.clearRect(0, 0, vw, vh);
+    const s = Math.max(0.75, vw / 640);
+    const PM = window.PoseMetrics;
+
+    // Object boxes (last successful tick stays visible between detections).
+    const locked = !!(V.lock && V.lockTarget.trim());
+    const dets = V.detections || [];
+    for (const d of dets) {
+      const b = d && Array.isArray(d.bbox) ? d.bbox : null;
+      if (!b || b.length < 4) continue;
+      const x1 = Number(b[0]) || 0, y1 = Number(b[1]) || 0;
+      const x2 = Number(b[2]) || 0, y2 = Number(b[3]) || 0;
+      const w = Math.max(1, x2 - x1), h = Math.max(1, y2 - y1);
+      let stroke = "#10b981", tag = "rgba(16, 185, 129, 0.92)";
+      if (d.type === "specific") { stroke = "#a78bfa"; tag = "rgba(139, 92, 246, 0.92)"; }
+      else if (d.type === "open_vocabulary") { stroke = "#60a5fa"; tag = "rgba(30, 144, 255, 0.92)"; }
+      if (locked) { stroke = "#f472b6"; tag = "rgba(236, 72, 153, 0.95)"; }
+      const line = Math.max(2, 2.6 * s);
+      const corner = Math.min(w, h) * 0.22;
+      ctx.save();
+      ctx.strokeStyle = stroke;
+      ctx.lineWidth = line;
+      ctx.fillStyle = stroke + "18";
+      ctx.beginPath();
+      ctx.moveTo(x1, y1 + corner); ctx.lineTo(x1, y1); ctx.lineTo(x1 + corner, y1);
+      ctx.moveTo(x2 - corner, y1); ctx.lineTo(x2, y1); ctx.lineTo(x2, y1 + corner);
+      ctx.moveTo(x1, y2 - corner); ctx.lineTo(x1, y2); ctx.lineTo(x1 + corner, y2);
+      ctx.moveTo(x2 - corner, y2); ctx.lineTo(x2, y2); ctx.lineTo(x2, y2 - corner);
+      ctx.stroke();
+      ctx.fillRect(x1, y1, w, h);
+      const conf = Math.round((Number(d.confidence) || 0) * 100);
+      const label = `${String(d.label || "object").toUpperCase()} ${conf}%`;
+      const fontSize = Math.max(10, Math.round(11 * s));
+      ctx.font = `700 ${fontSize}px Inter, system-ui, sans-serif`;
+      const pad = Math.max(4, Math.round(5 * s));
+      const tw = ctx.measureText(label).width;
+      const th = fontSize + pad * 2;
+      const ty = Math.max(0, y1 - th - 2);
+      ctx.fillStyle = tag;
+      ctx.beginPath();
+      if (typeof ctx.roundRect === "function") ctx.roundRect(x1, ty, tw + pad * 2, th, Math.max(3, 4 * s));
+      else ctx.rect(x1, ty, tw + pad * 2, th);
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, x1 + pad, ty + th / 2 + 0.5);
+      ctx.restore();
+    }
+
+    // Body skeleton from smoothed image landmarks.
+    if (V.poseEnabled && lm && lm.length >= 33 && PM) {
+      const pts = lm.map((p) => ({
+        x: (Number(p.x) || 0) * vw,
+        y: (Number(p.y) || 0) * vh,
+        vis: PM.visibilityOf(p),
+      }));
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      const lw = Math.max(2.2, 2.8 * s);
+      // draw connections (skip pose finger-detail points; HandLandmarker draws full fingers)
+      const skipPoseHandDetail = new Set([17, 18, 19, 20, 21, 22]);
+      for (const conn of PM.CONNECTIONS) {
+        const a = conn[0], b = conn[1];
+        if (skipPoseHandDetail.has(a) || skipPoseHandDetail.has(b)) continue;
+        if (!pts[a] || !pts[b] || pts[a].vis < PM.VISIBILITY_THRESHOLD || pts[b].vis < PM.VISIBILITY_THRESHOLD) continue;
+        const bothLeft = VISION_LEFT.has(a) && VISION_LEFT.has(b);
+        const bothRight = VISION_RIGHT.has(a) && VISION_RIGHT.has(b);
+        const alpha = Math.min(pts[a].vis, pts[b].vis);
+        ctx.globalAlpha = 0.45 + alpha * 0.55;
+        ctx.strokeStyle = bothLeft ? "rgba(34, 211, 238, 0.98)" : bothRight ? "rgba(244, 114, 182, 0.98)" : "rgba(250, 204, 21, 0.96)";
+        ctx.lineWidth = lw;
+        ctx.beginPath();
+        ctx.moveTo(pts[a].x, pts[a].y);
+        ctx.lineTo(pts[b].x, pts[b].y);
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+      // draw joints
+      for (let i = 0; i < pts.length; i++) {
+        if (skipPoseHandDetail.has(i)) continue;
+        const vis = PM.visibilityOf(lm[i]);
+        if (vis < PM.VISIBILITY_THRESHOLD) continue;
+        const isFace = i <= 10;
+        const isWrist = (i === 15 || i === 16);
+        const r = Math.max(2, (isFace ? 1.8 : isWrist ? 3.4 : 3.0) * s);
+        ctx.beginPath();
+        ctx.fillStyle = isFace ? "rgba(253, 224, 71, 0.88)" : isWrist ? "rgba(110, 231, 183, 0.98)" : "rgba(236, 254, 255, 0.96)";
+        ctx.arc(pts[i].x, pts[i].y, r, 0, Math.PI * 2);
+        ctx.fill();
+        if (!isFace) {
+          ctx.strokeStyle = "rgba(2, 8, 14, 0.7)";
+          ctx.lineWidth = Math.max(0.8, 1 * s);
+          ctx.stroke();
+        }
+      }
+      // angle labels at elbows/knees/hips/shoulders
+      const anglePts = {
+        leftElbow: 13, rightElbow: 14, leftKnee: 25, rightKnee: 26,
+        leftHip: 23, rightHip: 24, leftShoulder: 11, rightShoulder: 12,
+      };
+      const metrics = V.metrics && V.metrics.angles ? V.metrics.angles : null;
+      if (metrics) {
+        ctx.font = `700 ${Math.max(9, Math.round(9 * s))}px Inter, system-ui, sans-serif`;
+        ctx.textBaseline = "middle";
+        for (const [name, idx] of Object.entries(anglePts)) {
+          const m = metrics[name];
+          const p = pts[idx];
+          if (!m || !m.ok || m.value == null || !p || p.vis < PM.VISIBILITY_THRESHOLD) continue;
+          const text = `${Math.round(m.value)}\u00B0`;
+          const tw = ctx.measureText(text).width;
+          const px = 5 * s, py = 3 * s;
+          const bx = p.x + 6 * s, by = p.y - 10 * s;
+          ctx.fillStyle = "rgba(2, 10, 18, 0.72)";
+          ctx.beginPath();
+          if (typeof ctx.roundRect === "function") ctx.roundRect(bx, by - (9*s)/2 - py, tw + px*2, 9*s + py*2, 4*s);
+          else ctx.rect(bx, by - (9*s)/2 - py, tw + px*2, 9*s + py*2);
+          ctx.fill();
+          ctx.fillStyle = "#cffafe";
+          ctx.fillText(text, bx + px, by);
+        }
+      }
+      ctx.restore();
+    }
+
+    // Hand skeletons (fingers/joints) from HandLandmarker.
+    const hands = V.smoothedHands || [];
+    if (V.poseEnabled && hands.length) {
+      const HAND_CONNECTIONS = [
+        [0,1],[1,2],[2,3],[3,4],         // thumb
+        [0,5],[5,6],[6,7],[7,8],         // index
+        [0,9],[9,10],[10,11],[11,12],    // middle
+        [0,13],[13,14],[14,15],[15,16],  // ring
+        [0,17],[17,18],[18,19],[19,20],  // pinky
+        [5,9],[9,13],[13,17]             // palm
+      ];
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      for (let hi = 0; hi < hands.length; hi++) {
+        const hand = hands[hi];
+        const pts = (hand.landmarks || []).map(p => ({ x:(Number(p.x)||0)*vw, y:(Number(p.y)||0)*vh, vis:PM ? PM.visibilityOf(p) : 1 }));
+        const handed = ((hand.handedness || "").toLowerCase().includes("left")) ? "left" : "right";
+        const stroke = handed === "left" ? "rgba(56, 189, 248, 0.96)" : "rgba(251, 146, 60, 0.96)";
+        const fill = handed === "left" ? "rgba(186, 230, 253, 0.98)" : "rgba(255, 237, 213, 0.98)";
+        ctx.strokeStyle = stroke;
+        ctx.lineWidth = Math.max(1.8, 2.2 * s);
+        for (const c of HAND_CONNECTIONS) {
+          const a = pts[c[0]], b = pts[c[1]];
+          if (!a || !b) continue;
+          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
+        }
+        for (let i = 0; i < pts.length; i++) {
+          const p = pts[i]; if (!p) continue;
+          const tip = [4,8,12,16,20].includes(i);
+          const r = Math.max(1.6, (tip ? 2.8 : 2.1) * s);
+          ctx.beginPath(); ctx.fillStyle = tip ? fill : stroke; ctx.arc(p.x, p.y, r, 0, Math.PI*2); ctx.fill();
+        }
+        // wrist/hand label
+        if (pts[0]) {
+          const tag = handed === "left" ? "L HAND" : "R HAND";
+          ctx.font = `700 ${Math.max(8, Math.round(8.5*s))}px Inter, system-ui, sans-serif`;
+          const tw = ctx.measureText(tag).width;
+          const px = 4*s, py = 2*s;
+          ctx.fillStyle = "rgba(2,10,18,0.72)";
+          ctx.fillRect(pts[0].x + 6*s, pts[0].y + 6*s, tw + px*2, 10*s + py*2);
+          ctx.fillStyle = fill;
+          ctx.textBaseline = "top";
+          ctx.fillText(tag, pts[0].x + 6*s + px, pts[0].y + 6*s + py);
+        }
+      }
+      ctx.restore();
+    }
+
+  }
+
+  function maybeRenderVisionDom(ts, poseHz) {
+    if (ts - V.domAt < 110) return;
+    V.domAt = ts;
+    const now = performance.now();
+    const objectHz = visionRate(V.objectTicks, 1200, now);
+    const met = V.metrics;
+    const presence = !!(met && met.presence);
+
+    let poseStatus = "Pose off";
+    if (V.poseEnabled) {
+      if (V.loading) poseStatus = "Pose loading...";
+      else if (V.poseError) poseStatus = "Pose error";
+      else if (!V.poseReady) poseStatus = "Pose idle";
+      else {
+        const hand = V.handReady ? ` hands ${V.smoothedHands.length}` : (V.handLoading ? " hands..." : "");
+        poseStatus = `Pose ${poseHz.toFixed(0)}/s ${V.poseMs.toFixed(1)}ms${presence ? "" : " - no body"}${hand}`;
+      }
+    }
+    let objStatus = "Obj off";
+    if (V.objectError) objStatus = "Obj error";
+    else if (V.objectBusy) objStatus = "Obj busy";
+    else if (V.objectInFlight && !V.objectTicks.length) objStatus = "Obj starting...";
+    else objStatus = `Obj ${objectHz.toFixed(1)}Hz${V.objectMs ? ` ${Math.round(V.objectMs)}ms` : ""} - ${V.detections.length}`;
+    const status = `View ${V.fps.toFixed(0)}fps - ${poseStatus} - ${objStatus}`;
+    if (status !== V.statusText) {
+      V.statusText = status;
+      const el = $("#ar-smart-status");
+      if (el) el.textContent = status;
+    }
+    const errEl = $("#ar-vision-error");
+    const errMsg = [V.poseError, V.objectError].filter(Boolean).join(" - ");
+    if (errEl) {
+      errEl.textContent = errMsg;
+      errEl.classList.toggle("show", !!errMsg);
+    }
+  }
+
+  function visionFrame(ts) {
+    V.raf = requestAnimationFrame(visionFrame);
+    V.frames++;
+    if (!V.fpsAt) V.fpsAt = ts;
+    if (ts - V.fpsAt >= 500) {
+      V.fps = V.frames * 1000 / Math.max(1, ts - V.fpsAt);
+      V.frames = 0;
+      V.fpsAt = ts;
+    }
+    if (!isVisionVisible()) {
+      V.lastVideoTime = -1;
+      V.smoothedImage = null;
+      V.smoothedWorld = null;
+      V.metrics = null;
+      V.smoothedHands = [];
+      V.hands = [];
+      V.motion = null;
+      V.objectMotion = [];
+      V.detections = [];
+      return;
+    }
+    const video = $("#ar-smart-camera");
+    if (V.poseEnabled && !V.landmarker && !V.loading && performance.now() - V.loadAttemptAt > 4000) {
+      loadPoseModel();
+    }
+
+    if (V.poseEnabled && V.landmarker && V.poseReady) {
+      const t = video.currentTime;
+      if (t !== V.lastVideoTime) {
+        V.lastVideoTime = t;
+        const t0 = performance.now();
+        const tsMs = Math.max(Math.round(performance.now()), Math.round(V.lastTs) + 1);
+        V.lastTs = tsMs;
+        try {
+          const res = V.landmarker.detectForVideo(video, tsMs);
+          const dt = performance.now() - t0;
+          V.poseMs = V.poseMs ? (V.poseMs * 0.85 + dt * 0.15) : dt;
+          V.poseTicks.push(ts);
+          while (V.poseTicks.length && ts - V.poseTicks[0] > 2000) V.poseTicks.shift();
+          const PM = window.PoseMetrics;
+          const rawLm = res && res.landmarks && res.landmarks[0] && res.landmarks[0].length >= 33 ? res.landmarks[0] : null;
+          const rawWl = res && res.worldLandmarks && res.worldLandmarks[0] && res.worldLandmarks[0].length >= 33 ? res.worldLandmarks[0] : null;
+          if (rawLm) {
+            V.smoothedImage = PM ? PM.smoothPoints(V.smoothedImage, rawLm) : rawLm;
+            V.smoothedWorld = rawWl ? (PM ? PM.smoothPoints(V.smoothedWorld, rawWl) : rawWl) : null;
+          } else {
+            V.smoothedImage = null;
+            V.smoothedWorld = null;
+          }
+          V.poseError = "";
+          if (PM) {
+            V.metrics = PM.computeMetrics({
+              image: V.smoothedImage, world: V.smoothedWorld,
+              detections: V.detections,
+              width: video.videoWidth, height: video.videoHeight,
+            });
+          }
+          computePoseMotion(V.smoothedImage, performance.now());
+
+          // Hands (best-effort, same video timestamp).
+          if (V.handLandmarker && V.handReady && t !== V.lastHandVideoTime) {
+            V.lastHandVideoTime = t;
+            try {
+              const hr = V.handLandmarker.detectForVideo(video, tsMs);
+              const lms = (hr && hr.landmarks) || [];
+              const handed = (hr && hr.handedness) || [];
+              const out = [];
+              for (let i = 0; i < lms.length; i++) {
+                const lmSet = lms[i];
+                if (!lmSet || lmSet.length < 21) continue;
+                const cat = handed[i] && handed[i][0] ? (handed[i][0].categoryName || handed[i][0].displayName || "") : "";
+                const prev = (V.smoothedHands && V.smoothedHands[i] && V.smoothedHands[i].landmarks && V.smoothedHands[i].landmarks.length === lmSet.length)
+                  ? V.smoothedHands[i].landmarks : null;
+                const smoothed = PM ? PM.smoothPoints(prev, lmSet, 0.35) : lmSet;
+                out.push({ landmarks: smoothed, handedness: cat });
+              }
+              V.smoothedHands = out;
+              V.handError = "";
+            } catch (herr) {
+              V.handError = shortText((herr && herr.message) || String(herr), 60);
+            }
+          }
+        } catch (err) {
+          V.poseError = shortText((err && err.message) || String(err), 90);
+        }
+      }
+    }
+
+    if (ts - V.lastObjectAt >= visionObjectInterval() && !V.objectInFlight) {
+      requestVisionObjects(video);
+    }
+    // Refresh object motion display continuously from last known detections.
+    if (V.detections && V.detections.length) {
+      // Keep motion values stable between detection ticks; recompute only when new detections arrived.
+    }
+    drawVisionOverlay(video, V.smoothedImage);
+    const poseHz = visionRate(V.poseTicks, 800, performance.now());
+    maybeRenderVisionDom(ts, poseHz);
+  }
+
+  function startVisionLoop() {
+    if (!V.raf) V.raf = requestAnimationFrame(visionFrame);
+  }
+  function stopVisionLoop() {
+    if (V.raf) cancelAnimationFrame(V.raf);
+    V.raf = 0;
+    V.frames = 0;
+    V.fpsAt = 0;
+    V.lastVideoTime = -1;
+    const canvas = $("#ar-smart-overlay");
+    if (canvas) {
+      try { const ctx = canvas.getContext("2d"); if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height); } catch { /* ignore */ }
+    }
+  }
+
+  function bindVisionControls() {
+    const on = (sel, ev, fn) => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
+    on("#ar-pose-toggle", "click", () => {
+      V.poseEnabled = !V.poseEnabled;
+      V.userTouched = true;
+      if (!V.poseEnabled) {
+        V.lastVideoTime = -1;
+        V.lastHandVideoTime = -1;
+        V.smoothedImage = null;
+        V.smoothedWorld = null;
+        V.metrics = null;
+        V.smoothedHands = [];
+        V.hands = [];
+        V.motion = null;
+        V.domAt = 0;
+      }
+      saveVisionPrefs();
+      syncVisionControls();
+      if (V.poseEnabled && !V.landmarker && AR.active) loadPoseModel();
+    });
+    on("#ar-vision-config-btn", "click", (e) => {
+      e.stopPropagation();
+      V.configOpen = !V.configOpen;
+      syncVisionControls();
+    });
+    on("#ar-pose-model", "change", (e) => {
+      V.userTouched = true;
+      saveVisionPrefs();
+      setPoseModel(e.target.value);
+      if (V.poseEnabled && !V.landmarker && AR.active) loadPoseModel();
+      syncVisionControls();
+    });
+    on("#ar-object-mode", "change", (e) => {
+      V.objectMode = e.target.value;
+      V.lastObjectAt = 0;
+      V.userTouched = true;
+      V.detections = [];
+      saveVisionPrefs();
+      syncVisionControls();
+    });
+    on("#ar-object-fps", "change", (e) => {
+      V.objectFps = Number(e.target.value) || 5;
+      V.lastObjectAt = 0;
+      V.userTouched = true;
+      saveVisionPrefs();
+    });
+    on("#ar-vision-prompts", "input", (e) => {
+      V.prompts = String(e.target.value || "");
+      V.lastObjectAt = 0;
+      V.userTouched = true;
+      saveVisionPrefs();
+    });
+    on("#ar-vision-lock", "change", (e) => {
+      V.lock = !!e.target.checked;
+      V.lastObjectAt = 0;
+      V.userTouched = true;
+      V.detections = [];
+      saveVisionPrefs();
+    });
+    on("#ar-vision-lock-target", "input", (e) => {
+      V.lockTarget = String(e.target.value || "");
+      V.lastObjectAt = 0;
+      V.userTouched = true;
+      V.detections = [];
+      saveVisionPrefs();
+    });
+    document.addEventListener("click", (e) => {
+      if (!V.configOpen) return;
+      const cfg = $("#ar-vision-config"), btn = $("#ar-vision-config-btn");
+      if (cfg && !cfg.contains(e.target) && (!btn || !btn.contains(e.target))) {
+        V.configOpen = false;
+        syncVisionControls();
+      }
+    });
+  }
+
+  function initVision() {
+    loadVisionPrefs();
+    bindVisionControls();
+    syncVisionControls();
+    loadVisionConfig();
+  }
+
   function init() {
     bind();
     ensureSessionId();
+    initVision();
     setLocUI();
     renderHeading();
     renderChat();

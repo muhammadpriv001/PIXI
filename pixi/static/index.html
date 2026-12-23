@@ -6,7 +6,7 @@
 <title>PIXI - Personal Interactive eXpression Interpreter</title>
 <link rel="stylesheet" href="/static/style.css?v=21" />
 <link rel="stylesheet" href="/static/vendor/leaflet/leaflet.css" />
-<link rel="stylesheet" href="/static/ar.css?v=11" />
+<link rel="stylesheet" href="/static/ar.css?v=13" />
 <link rel="icon" href="/static/favicon.png" sizes="32x32" />
 <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" sizes="180x180" />
 </head>
@@ -772,6 +772,50 @@
         </details>
       </section>
 
+      <section class="teach-objects-section">
+        <h3>AR object teaching</h3>
+        <p class="muted small">Teach PIXI new objects for the AR camera. Add a few clear photos (upload, folder path, or live camera capture), give it a name, then use <b>Specific</b> or <b>Combined</b> object mode in AR.</p>
+        <div class="row field-row">
+          <label class="field grow"><span>Object name</span><input id="teach-object-name" placeholder="e.g. My Cup" /></label>
+          <label class="field grow"><span>Category</span><input id="teach-object-category" placeholder="custom" value="custom" /></label>
+        </div>
+        <label class="field"><span>Description (optional)</span><input id="teach-object-description" placeholder="Optional note" /></label>
+        <div class="row field-row">
+          <label class="field grow"><span>Upload photos</span><input id="teach-object-files" type="file" accept="image/*" multiple /></label>
+          <label class="field grow"><span>Or local folder path</span><input id="teach-object-folder" placeholder="D:\Photos\MyCup" /></label>
+        </div>
+        <div class="teach-capture">
+          <div class="teach-capture-head">
+            <span>Live camera capture</span>
+            <div class="row">
+              <button class="btn ghost tiny" id="teach-camera-start" type="button">Open camera</button>
+              <button class="btn ghost tiny" id="teach-camera-shot" type="button">Capture photo</button>
+              <button class="btn ghost tiny" id="teach-camera-stop" type="button">Stop</button>
+            </div>
+          </div>
+          <div class="teach-capture-body">
+            <video id="teach-camera-preview" class="teach-camera-preview" autoplay playsinline muted></video>
+            <div class="teach-capture-meta">
+              <div class="muted small" id="teach-camera-status">Camera off. You can capture training photos in real time.</div>
+              <div class="teach-capture-thumbs" id="teach-capture-thumbs"></div>
+              <button class="btn ghost tiny" id="teach-capture-clear" type="button">Clear captured photos</button>
+            </div>
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn" id="teach-object-save" type="button">Teach object</button>
+          <button class="btn ghost" id="teach-object-refresh" type="button">Refresh list</button>
+        </div>
+        <p class="muted small" id="teach-object-status">No taught objects loaded yet.</p>
+        <label class="field"><span>Taught objects</span>
+          <select id="teach-object-select"><option value="">No taught objects yet</option></select>
+        </label>
+        <div class="row">
+          <button class="btn ghost tiny danger" id="teach-object-delete-selected" type="button">Delete selected</button>
+        </div>
+        <div id="teach-object-list" class="profiles"></div>
+      </section>
+
       <section>
         <h3>Local coding agent</h3>
         <p class="muted small">PIXI hands multi-step coding/app work to <code>opencode</code> on this PC (background, with approval when needed). The AI plans; opencode executes.</p>
@@ -1232,6 +1276,51 @@
         </select>
       </div>
       <video id="ar-smart-camera" class="ar-smart-camera" playsinline muted autoplay></video>
+      <canvas id="ar-smart-overlay" class="ar-smart-overlay" aria-hidden="true"></canvas>
+      <div class="ar-smart-status" id="ar-smart-status">Pose idle · Objects idle</div>
+      <div class="ar-smart-visionbar" id="ar-smart-visionbar" role="group" aria-label="AR vision controls">
+        <button type="button" class="ar-vision-chip on" id="ar-pose-toggle" data-vision-toggle="pose" aria-pressed="true" title="Toggle body tracking">Pose</button>
+        <button type="button" class="ar-vision-chip" id="ar-vision-config-btn" aria-expanded="false" title="Vision settings">Settings</button>
+      </div>
+      <div class="ar-vision-config hidden" id="ar-vision-config" aria-label="Vision settings">
+        <div class="ar-vc-row">
+          <label for="ar-pose-model">Pose model</label>
+          <select id="ar-pose-model">
+            <option value="lite">Lite (default)</option>
+            <option value="full">Full (fallback)</option>
+          </select>
+        </div>
+        <div class="ar-vc-row">
+          <label for="ar-object-mode">Objects</label>
+          <select id="ar-object-mode">
+            <option value="open_vocabulary">Open vocabulary</option>
+            <option value="known">Known (RT-DETR)</option>
+            <option value="specific">Taught objects</option>
+            <option value="combined">Combined (slower)</option>
+          </select>
+        </div>
+        <div class="ar-vc-row">
+          <label for="ar-object-fps">Object rate</label>
+          <select id="ar-object-fps">
+            <option value="2">2 Hz</option>
+            <option value="4">4 Hz</option>
+            <option value="5">5 Hz</option>
+            <option value="8">8 Hz</option>
+          </select>
+        </div>
+        <div class="ar-vc-row">
+          <label for="ar-vision-prompts">Prompts</label>
+          <input id="ar-vision-prompts" type="text" placeholder="cup, laptop, bottle" autocomplete="off" />
+        </div>
+        <div class="ar-vc-row ar-vc-check">
+          <label for="ar-vision-lock"><input type="checkbox" id="ar-vision-lock" /> Lock target</label>
+        </div>
+        <div class="ar-vc-row">
+          <label for="ar-vision-lock-target">Target</label>
+          <input id="ar-vision-lock-target" type="text" placeholder="e.g. My Cup, cup" autocomplete="off" />
+        </div>
+        <div class="ar-vision-error" id="ar-vision-error"></div>
+      </div>
       <div class="ar-smart-empty hidden" id="ar-smart-empty">No camera detected</div>
       <div class="ar-map-ui">
         <form class="ar-search" id="ar-search-form" autocomplete="off">
@@ -1347,7 +1436,8 @@
 <script src="/static/vendor/leaflet/leaflet.js"></script>
 <script type="module" src="/static/world-globe.js?v=12"></script>
 <script src="/static/app.js?v=7.37"></script>
-<script src="/static/ar.js?v=11"></script>
+<script src="/static/pose-metrics.js?v=2"></script>
+<script src="/static/ar.js?v=13"></script>
 <script src="/static/ink.js?v=5.2.1"></script>
 </body>
 </html>

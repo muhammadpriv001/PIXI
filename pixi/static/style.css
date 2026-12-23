@@ -2151,3 +2151,103 @@ body.classic #ws-floor.has-app::before {
   .voice-controls { align-items: stretch; }
   .voice-controls .field { width: 100%; }
 }
+
+
+/* ---------- settings readability / AR object teaching ---------- */
+#settings-modal .modal-card {
+  background: linear-gradient(180deg, rgba(10, 24, 35, 0.98), rgba(6, 16, 24, 0.98));
+}
+#settings-modal .modal-body {
+  gap: 12px;
+}
+#settings-modal .modal-body section {
+  border-radius: 14px;
+  padding: 14px;
+  border: 1px solid rgba(120, 240, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255,255,255,0.03);
+}
+#settings-modal .modal-body section:nth-of-type(odd) {
+  background: linear-gradient(180deg, rgba(13, 34, 48, 0.82), rgba(8, 22, 32, 0.78));
+  border-color: rgba(103, 232, 249, 0.22);
+}
+#settings-modal .modal-body section:nth-of-type(even) {
+  background: linear-gradient(180deg, rgba(20, 30, 44, 0.82), rgba(12, 20, 32, 0.78));
+  border-color: rgba(167, 139, 250, 0.18);
+}
+#settings-modal .modal-body section h3 {
+  color: #d8f7ff;
+  margin-bottom: 4px;
+}
+#settings-modal .modal-body section:nth-of-type(even) h3 {
+  color: #efe7ff;
+}
+#settings-modal .field > span {
+  color: #9ec5d6;
+}
+#settings-modal .muted.small {
+  color: #93b2c3;
+}
+
+.teach-capture {
+  border: 1px solid rgba(103, 232, 249, 0.18);
+  border-radius: 12px;
+  background: rgba(3, 12, 20, 0.45);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.teach-capture-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.teach-capture-head > span {
+  font-size: 11px;
+  color: #b9e9f7;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+}
+.teach-capture-body {
+  display: grid;
+  grid-template-columns: minmax(160px, 220px) 1fr;
+  gap: 10px;
+  align-items: start;
+}
+.teach-camera-preview {
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+  background: #050b10;
+  border-radius: 10px;
+  border: 1px solid rgba(103, 232, 249, 0.16);
+  display: block;
+}
+.teach-capture-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.teach-capture-thumbs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 28px;
+}
+.teach-thumb {
+  width: 56px;
+  height: 42px;
+  object-fit: cover;
+  border-radius: 6px;
+  border: 1px solid rgba(103, 232, 249, 0.22);
+  background: #08131d;
+}
+#teach-object-select {
+  width: 100%;
+}
+@media (max-width: 700px) {
+  .teach-capture-body { grid-template-columns: 1fr; }
+}

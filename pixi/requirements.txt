@@ -15,3 +15,6 @@ pydub>=0.25
 winsdk>=1.0.0b10; sys_platform == "win32"
 # Optional: local semantic memory recall (FTS5-only if not installed; see PIXI_EMBEDDINGS)
 sentence-transformers>=2.6
+# AR live vision: on-device pose runs in the browser; object detection is server-side.
+# ``ultralytics`` loads RT-DETR / YOLO-World lazily on first object tick.
+ultralytics>=8.1.0
