@@ -12,6 +12,7 @@ import html
 import asyncio
 import json
 import logging
+import mimetypes
 import os
 import platform
 import random
@@ -33,12 +34,17 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification, vision
 from . import audio as audio_mod
 from . import speech
 
 # Path to the static directory (relative to this file)
 STATIC = Path(__file__).resolve().parent.parent / "static"
+
+# Ensure ES modules and WebAssembly are served with browser-accepted MIME types
+# on Windows (where the registry may map .mjs to text/plain).
+mimetypes.add_type("text/javascript", ".mjs")
+mimetypes.add_type("application/wasm", ".wasm")
 
 app = FastAPI(title="PIXI", version="5.2.4")
 
@@ -3737,6 +3743,7 @@ def character_profile(char_id: str):
 # static UI
 # --------------------------------------------------------------------------- #
 app.include_router(ar.router)
+app.include_router(vision.router)
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
 

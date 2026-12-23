@@ -1,0 +1,24 @@
+# Open Vocabulary Class Directory
+# Add one category/prompt per line.
+# Lines starting with # are ignored.
+
+person
+cup
+laptop
+smartphone
+water bottle
+backpack
+screwdriver
+coffee mug
+wireless mouse
+keyboard
+chair
+headphone
+book
+keychain
+glass
+glasses
+jacket
+umbrella
+helmet
+desk lamp

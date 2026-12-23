@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-7.0.1-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-8.0.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -432,6 +432,35 @@ designed both for a desktop webcam and for smart glasses or a phone link.
 | **Bottom-center chin** | Upward-opening visual-source dropup: completely transparent (smart glasses), webcams, Phone sensors (GPS + compass) and Phone camera + sensors. Phone sensors drive GPS and heading automatically whenever a phone is connected, even if another visual source is selected. |
 | **Bottom-right smart box** | Defaults to a live camera view with a camera-device dropdown in its header (cameras only, no transparent option). Switches to the **app** dock / clipped embedded application or an **in-box visual** (interactive Three.js visual with title bar and back-to-map button); in Navigation without an active route the same region shows the destination type-ahead panel. |
 | **Center** | Compact navigation cue with three chevrons rotating toward the active route target, plus distance and next maneuver. |
+
+### Smart-box live vision (pose + objects)
+
+The smart-box camera view ships with a real-time body-tracking and object-detection
+overlay, active by default when a camera is open:
+
+- **Pose** (on-device): MediaPipe Pose Landmarker `lite` with `numPoses=1`, GPU
+  delegate with CPU fallback, and segmentation masks disabled. `full` is available
+  from **Settings** as a manual fallback. Assets are vendored under
+  `pixi/static/vendor/mediapipe/` and `pixi/static/models/` for offline use.
+- **Metrics**: visibility/presence gate `>= 0.5`, EMA smoothing (`alpha=0.28`), and
+  pure-math angles (elbows, knees, hips, shoulders, torso lean) plus normalized
+  distances (wrist-to-wrist, ankle stance, wrist-to-hip) and person-object
+  proximity. World landmarks drive angles when visible; image landmarks drive the
+  overlay and proximity. Low-visibility values render as `--`. The shared math
+  lives in `pixi/static/pose-metrics.js` and mirrors `pixi/app/pose_metrics.py`.
+- **Objects** (server-side, throttled): `POST /api/ar/detect` is gated at ~5 Hz
+  by default (`PIXI_LIVE_OBJECT_FPS_CAP`), downscaled to 640 px wide JPEG and
+  skipped while a request is in flight. Last boxes stay on screen between ticks.
+  Default mode is `open_vocabulary`; `known` (RT-DETR), `specific` (taught-object
+  embeddings) and opt-in `combined` are available in **Settings**, along with
+  prompts, lock target and rate. Taught-object SQLite schema is unchanged;
+  `PIXI_OBJECT_DB_PATH` can point at an existing reference `objects.db`.
+- **Status**: the chip shows view FPS, pose inference ms/tick rate and object
+  detection ms/tick rate. Controls can be persisted per browser via localStorage.
+
+Object detections require `ultralytics` (`rtdetr-l.pt` / `yolov8s-worldv2.pt`
+download lazily on first use). Run the tests with
+`.venv\Scripts\python.exe -m unittest tests.test_ar_vision -v` from `pixi/`.
 
 ### AR brain actions
 

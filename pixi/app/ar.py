@@ -705,7 +705,7 @@ _AR_MODE_ALIASES = {
     "keep": "current", "unchanged": "current", "none": "current", "": "current",
 }
 
-_AR_BRAIN_PROMPT = """You are the command interpreter for PIXI's AR/VR navigation HUD.
+_AR_BRAIN_PROMPT = """You are the command interpreter for PIXI's AR/VR HUD.
 The user's connected-device location is: {location}.
 The current time is: {clock}.
 
@@ -714,7 +714,7 @@ follow-ups such as "navigate to the first one", "take me there", "the second caf
 "that place", or "navigate to XYZ" using the conversation and the listed nearby places.
 
 The AR box is ONE multipurpose card with exactly three modes:
-- "map": the map, place search, routes, ETA and recenter view (default).
+- "map": the map, place search, routes, ETA and recenter view.
 - "app": a clipped/embedded Windows application shown inside the box.
 - "visual": a Three.js visual / 3D scene shown inside the box.
 
@@ -731,15 +731,15 @@ Recent conversation (oldest to newest):
 {history_text}
 
 Allowed actions (pick EXACTLY ONE):
-- "navigate": route to a destination, or follow up on a previous result ("take me to the first one", "go there", "navigate to XYZ"). Shows the map.
-- "eta": ask how long/far to a destination ("how long to X", "eta to X", "how far is the second one"). Shows the map.
-- "search": find nearby places without asking for navigation ("find a good cafe near me", "where is X", "show me coffee shops"). Requests phrased as asking PIXI or the manager to find/recommend a nearby place also use "search" with the place/category as query; AR runs the nearby search directly. Shows the map.
-- "cancel": stop/cancel navigation ("stop", "cancel navigation", "end route"). Shows the map.
-- "recenter": re-center the map on the user ("recenter", "where am I"). Shows the map.
+- "navigate": route to a destination, or follow up on a previous result ("take me to the first one", "go there", "navigate to XYZ").
+- "eta": ask how long/far to a destination ("how long to X", "eta to X", "how far is the second one").
+- "search": find nearby places without asking for navigation ("find a good cafe near me", "where is X", "show me coffee shops"). Requests phrased as asking PIXI or the manager to find/recommend a nearby place also use "search" with the place/category as query; AR runs the nearby search directly.
+- "cancel": stop/cancel navigation ("stop", "cancel navigation", "end route").
+- "recenter": re-center the map on the user ("recenter", "where am I").
 - "visual": show, create, or edit a Three.js visual in the AR box ("show me a 3D rocket", "make it spin faster", "show the smart glasses visual"). Set "visual_action" to "load" (show an existing visual unchanged), "edit" (change an existing visual), or "new" (create a new scene). Set "visual_id" to the matching existing visual id for load/edit (use "visuals"; when the user says "this/that/the visual" or it is a follow-up, default to the "active_visual" id), and put a clean description in "visual_prompt" (for new: the scene to create; for edit: only the requested change; for load: empty). Set "mode":"visual".
 - "mode": switch the AR box to an existing mode without doing new work ("show the map", "go back to the map", "switch to the app", "show the visual again"). Set "mode" to "map", "app" or "visual".
-- "pc": control the Windows PC or an application ("open Chrome", "take a screenshot", "type hello", "close Notepad", "play music"). Set "mode":"app" when the user wants an application clipped/shown inside the AR box; otherwise leave "mode":"current".
-- "chat": anything else, general questions, vague requests or conversation. Leave "mode":"current" unless the user explicitly asks to switch modes.
+- "pc": control the Windows PC or an application ("open Chrome", "take a screenshot", "type hello", "close Notepad", "play music").
+- "chat": anything else, general questions, vague requests or conversation.
 
 Context rules:
 - "nearby_places" is the ordered result list (1 = first). If the user refers to one of these results by ordinal, position, pronoun, or by a name/address matching one of them, set "place_index" to its 1-based index.
@@ -747,10 +747,12 @@ Context rules:
 - Resolve references through the recent conversation and active query/route. For example, if a previous turn searched for cafes, "ok navigate to the first one" should be action "navigate" with place_index 1 (if nearby_places has cafes); if the first result was only mentioned in conversation, use its name as "query".
 - A new explicit destination or category replaces the old one; do not carry over stale place_index then.
 - For "pc", "chat", "cancel", "mode", "visual" and "recenter", place_index must be 0.
-- "mode" in the reply is the box mode that should be active after this turn: "map", "app", "visual", or "current" to leave it unchanged. navigate/eta/search/cancel/recenter imply "map"; visual implies "visual"; mode implies its target; pc/chat use "app"/"current" only when appropriate.
+- Smart-box display rule (important): keep the AR smart box/panel in its current state by default. Do NOT switch the panel just because navigation/search/ETA/cancel/recenter/PC/chat was requested. For those actions, perform the work and update status/state but return mode "current" unless the user explicitly asked to show/switch/open/display a specific panel/mode.
+- Only return mode "map"/"app"/"visual" when the user explicitly asked to show/switch/open that panel, or when showing the panel is genuinely required to complete the requested work (for example a visual request, or an app that must be visibly clipped/controlled in the box).
+- If a panel must be shown temporarily for work (e.g. clipping an app to do a task) and the user did not ask to keep it shown, set "restore": true so the UI can return the panel to its previous state after the work.
 
 Return strict JSON only, no markdown, no prose:
-{{"action":"navigate|eta|search|cancel|recenter|visual|mode|pc|chat","mode":"map|app|visual|current","query":"clean place search string or empty","place_index":0,"visual_action":"new|edit|load|","visual_id":"","visual_prompt":"","reply":"short optional confirmation","confidence":0.0}}
+{{"action":"navigate|eta|search|cancel|recenter|visual|mode|pc|chat","mode":"map|app|visual|current","query":"clean place search string or empty","place_index":0,"visual_action":"new|edit|load|","visual_id":"","visual_prompt":"","reply":"short optional confirmation","restore":false,"confidence":0.0}}
 
 Rules:
 - "query" must be a clean place/category name with filler words removed (e.g. "take me to the nearest coffee shop" -> "coffee shop"; "open Chrome" -> "").
@@ -1002,6 +1004,9 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         visual_prompt = ""
     if action == "mode":
         query = ""
+    restore = bool(data.get("restore") is True or str(data.get("restore") or "").strip().lower() in ("1", "true", "yes"))
+    if mode == "current":
+        restore = False
     return {
         "action": action,
         "mode": mode,
@@ -1012,6 +1017,7 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         "visual_action": visual_action,
         "visual_id": visual_id,
         "visual_prompt": visual_prompt,
+        "restore": restore,
     }
 
 
@@ -1177,6 +1183,7 @@ async def execute_command(
     reply = str(intent.get("reply") or "").strip()
     place_index = int(intent.get("place_index") or 0)
     intent_mode = str(intent.get("mode") or "current")
+    restore = bool(intent.get("restore"))
     selected = places[place_index - 1] if 1 <= place_index <= len(places) else None
     result: dict[str, Any]
 
@@ -1188,7 +1195,8 @@ async def execute_command(
             result = {
                 "ok": False,
                 "action": action,
-                "mode": "map",
+                "mode": intent_mode or "current",
+                "restore": restore,
                 "query": "",
                 "reply": reply,
                 "error": "I need a place name or category for that.",
@@ -1206,7 +1214,8 @@ async def execute_command(
             result = {
                 "ok": True,
                 "action": action,
-                "mode": "map",
+                "mode": intent_mode or "current",
+                "restore": restore,
                 "query": query,
                 "reply": reply,
                 "confidence": intent.get("confidence"),
@@ -1219,7 +1228,8 @@ async def execute_command(
         result = {
             "ok": True,
             "action": "cancel",
-            "mode": "map",
+            "mode": intent_mode or "current",
+            "restore": restore,
             "query": "",
             "reply": reply or "Navigation stopped.",
             "engine": engine,
@@ -1229,7 +1239,8 @@ async def execute_command(
         result = {
             "ok": True,
             "action": "recenter",
-            "mode": "map",
+            "mode": intent_mode or "current",
+            "restore": restore,
             "query": "",
             "reply": reply or "Recentering on your location.",
             "engine": engine,
@@ -1254,6 +1265,7 @@ async def execute_command(
             "ok": True,
             "action": "mode",
             "mode": target,
+            "restore": restore,
             "query": "",
             "reply": reply or default_reply,
             "engine": engine,
@@ -1384,7 +1396,8 @@ async def execute_command(
                 result = {
                     "ok": True,
                     "action": action,
-                    "mode": intent_mode if intent_mode in _AR_BOX_MODES else "",
+                    "mode": intent_mode if intent_mode in _AR_BOX_MODES else "current",
+                    "restore": restore,
                     "query": "",
                     "reply": answer,
                     "engine": engine,

@@ -204,6 +204,35 @@ FREEFALL_DIR = ROOT / "freefall_runtime"
 FREEFALL_MODEL = os.environ.get("FREEFALL_MODEL", "pixi-planner").strip()
 FREEFALL_MAX_TURNS = int(os.environ.get("FREEFALL_MAX_TURNS", "12") or "12")
 FREEFALL_TIMEOUT = int(os.environ.get("FREEFALL_TIMEOUT", "240") or "240")
+# --------------------------------------------------------------------------- #
+# AR live vision: pose tracking + throttled object intelligence
+# --------------------------------------------------------------------------- #
+# The web smart box runs MediaPipe Pose Landmarker on-device (lite by default)
+# and throttles object detection requests to this cap.  Model files live in
+# static/ so the AR view works offline after install.
+AR_POSE_MODEL = (os.environ.get("PIXI_AR_POSE_MODEL", "lite") or "lite").strip().lower()
+AR_POSE_MODEL_LITE = STATIC / "models" / "pose_landmarker_lite.task"
+AR_POSE_MODEL_FULL = STATIC / "models" / "pose_landmarker_full.task"
+LIVE_OBJECT_FPS_CAP = max(1.0, min(15.0, _env_float("PIXI_LIVE_OBJECT_FPS_CAP", 5.0)))
+LIVE_FRAME_WIDTH = max(160, _env_int("PIXI_LIVE_FRAME_WIDTH", 640))
+MAX_SPECIFIC_CANDIDATES = max(1, _env_int("PIXI_MAX_SPECIFIC_CANDIDATES", 8))
+LIVE_OBJECT_DEFAULT_MODE = (os.environ.get("PIXI_LIVE_OBJECT_MODE", "open_vocabulary") or "open_vocabulary").strip().lower()
+if LIVE_OBJECT_DEFAULT_MODE not in ("combined", "known", "open_vocabulary", "specific"):
+    LIVE_OBJECT_DEFAULT_MODE = "open_vocabulary"
+
+# Object Intelligence models (same names/formats as the reference detection
+# stack; ultralytics downloads weights lazily on first use).
+OBJECT_DEVICE = (os.environ.get("PIXI_OBJECT_DEVICE", "").strip() or "auto")
+OBJECT_RTDETR_MODEL = os.environ.get("PIXI_OBJECT_RTDETR_MODEL", "rtdetr-l.pt").strip() or "rtdetr-l.pt"
+OBJECT_YOLO_WORLD_MODEL = os.environ.get("PIXI_OBJECT_YOLO_WORLD_MODEL", "yolov8s-worldv2.pt").strip() or "yolov8s-worldv2.pt"
+OBJECT_KNOWN_CONF = _env_float("PIXI_OBJECT_KNOWN_CONF", 0.60)
+OBJECT_OPEN_VOCAB_CONF = _env_float("PIXI_OBJECT_OPEN_VOCAB_CONF", 0.35)
+OBJECT_SPECIFIC_SIMILARITY = _env_float("PIXI_OBJECT_SPECIFIC_SIMILARITY", 0.70)
+OBJECT_IOU_NMS = _env_float("PIXI_OBJECT_IOU_NMS", 0.50)
+OBJECT_VOCAB_PATH = Path(os.environ.get("PIXI_OBJECT_VOCAB_PATH", str(ROOT / "open_vocabulary_classes.txt"))).expanduser()
+OBJECT_DB_PATH = Path(os.environ.get("PIXI_OBJECT_DB_PATH", str(DATA / "object_intelligence.db"))).expanduser()
+OBJECT_DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
 # WhatsApp contact number (with country code) that receives PIXI updates.
 WHATSAPP_NUMBER = os.environ.get("WHATSAPP_NUMBER", "").strip()
 
