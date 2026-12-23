@@ -1353,6 +1353,8 @@ async function refreshCameraOptions(activeId) {
   await listCameras();
   fillCameraSelect($("#camera-select"), activeId);
   fillCameraSelect($("#ob-camera-select"), activeId);
+  fillCameraSelect($("#face-camera-select"), activeId || preferredCameraId());
+  fillCameraSelect($("#teach-camera-select"), activeId || preferredCameraId());
 }
 
 // Swap the live stream in place.  The previous stream is stopped only after
@@ -3891,12 +3893,26 @@ function _renderTeachCaptured() {
 async function startTeachCamera() {
   const video = $("#teach-camera-preview");
   const status = $("#teach-camera-status");
+  const sel = $("#teach-camera-select");
   if (!navigator.mediaDevices?.getUserMedia) { toast("Camera API not available.", "bad"); return; }
   try {
     if (_teachCameraStream) stopTeachCamera();
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+    const wanted = (sel?.value || preferredCameraId() || "");
+    let stream;
+    let chosen = wanted;
+    try {
+      stream = await acquireCameraStream(chosen, { hd: true });
+    } catch (err) {
+      if (!chosen) throw err;
+      stream = await acquireCameraStream("", { hd: true });
+      chosen = "";
+      toast("Couldn't open that camera - switched to default.", "bad");
+    }
     _teachCameraStream = stream;
+    savePreferredCameraId(chosen);
     if (video) { video.srcObject = stream; await video.play().catch(() => {}); }
+    if (sel) sel.value = chosen;
+    await refreshCameraOptions(chosen);
     if (status) status.textContent = `Camera live. Captured ${_teachCaptured.length} photo(s).`;
   } catch (err) {
     toast("Could not open camera: " + (err.message || err), "bad");
@@ -3958,7 +3974,7 @@ async function loadTaughtObjects() {
       const cat = escapeHtml(obj.category || "custom");
       const imgs = Number(obj.images || obj.image_count || 0);
       const embs = Number(obj.embeddings || 0);
-      row.innerHTML = `<div class="profile-meta"><b>${name}</b><span class="muted small">${cat} ? ${imgs} image${imgs===1?"":"s"} ? ${embs} embedding${embs===1?"":"s"}</span></div>`;
+      row.innerHTML = `<div class="profile-meta"><b>${name}</b><span class="muted small" style="display:block;margin-top:2px;">${escapeHtml(cat)} &middot; ${imgs} image${imgs===1?"":"s"} &middot; ${embs} embedding${embs===1?"":"s"}</span></div>`;
       const del = document.createElement("button");
       del.className = "btn ghost tiny danger";
       del.type = "button";
@@ -4077,6 +4093,7 @@ async function openSettings() {
     renderIdentityList($("#face-profiles"), st.faces || [], "face", (f) => `${f.templates || 0} face template${f.templates === 1 ? "" : "s"}`);
     const mem = $("#memory-db-info"); if (mem) mem.textContent = `${st.stats?.memories ?? 0} memories  /  ${st.stats?.turns ?? 0} turns  /  local SQLite`;
     $("#settings-modal").classList.remove("hidden");
+    refreshCameraOptions(preferredCameraId()).catch(() => {});
     loadTaughtObjects().catch(() => {});
   } catch (err) { toast(err.message, "bad"); }
 }
@@ -6500,6 +6517,19 @@ function bind() {
   if (teachCapClear) teachCapClear.onclick = () => { _teachCaptured = []; _renderTeachCaptured(); };
   const teachDelSel = $("#teach-object-delete-selected");
   if (teachDelSel) teachDelSel.onclick = () => { deleteSelectedTaughtObject().catch((err) => toast(err.message || "Delete failed", "bad")); };
+  const teachCamSel = $("#teach-camera-select");
+  if (teachCamSel) teachCamSel.onchange = () => {
+    const wanted = teachCamSel.value || "";
+    savePreferredCameraId(wanted);
+    if (_teachCameraStream) startTeachCamera().catch((err) => toast(err.message || "Camera switch failed", "bad"));
+    else refreshCameraOptions(wanted).catch(() => {});
+  };
+  const faceCamSel = $("#face-camera-select");
+  if (faceCamSel) faceCamSel.onchange = () => {
+    const wanted = faceCamSel.value || "";
+    savePreferredCameraId(wanted);
+    refreshCameraOptions(wanted).catch(() => {});
+  };
   async function refreshGoogleStatus() {
   try {
     const g = await api("/api/google/status");
@@ -6881,6 +6911,7 @@ const _osBtn = $("#open-settings"); if (_osBtn) _osBtn.onclick = openSettings;
   $$("[data-close]").forEach(b => b.onclick = () => {
     const m = b.closest(".modal");
     if (m && m.id === "camera-modal") closeCamera();
+    else if (m && m.id === "settings-modal") { stopTeachCamera(); m.classList.add("hidden"); }
     else if (m) m.classList.add("hidden");
   });
 
