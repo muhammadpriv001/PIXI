@@ -7,6 +7,78 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [8.1.0] - 2026-12-25
+
+Unified real-time Visual Intelligence across New Mode, Character Workspace and AR,
+plus AR HUD, recording, and camera-action workflow fixes.
+
+### Added
+- **Shared camera & visual context:** one browser camera/stream service
+  (`static/vision-core.js`) with a single 2 Hz sampler feeding
+  `POST /api/vision/frame`; server pipeline produces throttled on-device object
+  (existing RT-DETR / YOLO-World / ResNet18 taught objects), YuNet + SFace face,
+  motion and tracking context with TTL, history and graceful failure handling.
+  The Manager brain reads it via local context / semantic visual tools, never
+  keyword routing.
+- **Shared media library:** date-foldered storage `pixi/media/YYYY/MM/DD/images|videos`
+  (git-ignored) with SQLite metadata (`media_items`), `/api/media/*` list, upload,
+  stream, update, filter (date/type/text/subject) and delete.
+- **Main app capture & recording:** capture/record buttons in the composer (both
+  modes), shared `RecordingState` machine (`IDLE -> INITIALIZING -> RECORDING ->
+  STOPPING -> PROCESSING -> COMPLETED/FAILED`), morphing timer badge with blinking
+  dot and stop control, auto-embed in chat, media library manager, and a shared
+  camera-device selector in Settings. Manual captures are never auto-sent.
+- **AR Mode:** carousel Capture, Recorder and Media selection modes; neon-green
+  capture preview centered above the chin (~1s), recorder live-feed preview above
+  the chin while recording that morphs into a timer/stop pill, Smart Box media
+  viewer with arrows only when several items match; AR context now carries
+  smart-box/preview/recording state and the brain can emit `capture`, `record`,
+  `media` actions.
+- **Visual memory & teaching:** natural-language teaching of objects and
+  (explicitly authorized) people into existing detectors/face templates,
+  retrieval, update and forget; authorization gates for facial profiles.
+- **Unknown-face investigation:** separate consent-gated, cached, rate-limited
+  internet investigation service (Google Vision Web Detection / Bing Visual
+  Search / SerpApi Google Lens) with `LOCAL_KNOWN`, `ONLINE_CANDIDATE`,
+  `ONLINE_CORROBORATED`, `UNKNOWN`, `INVESTIGATION_PENDING`,
+  `INVESTIGATION_FAILED`; candidates are never presented as confirmed.
+
+### Changed
+- **AR carousel:** shows a 5-item window (selected center + 2 items on each side),
+  loops in both directions via arrows, wheel/trackpad scroll and drag, and uses a
+  distinct capture icon. The back/exit control is outside the scrollable options,
+  pinned to the extreme right of the carousel bar and styled to match the bar.
+- **Fast camera actions:** character/manager camera capture, recording and camera
+  status requests use semantic LLM tool-call routing (no keyword matching) to
+  dispatch `vision_capture` / `vision_record` / `vision_status` directly, avoiding
+  the slow OpenCode round trip for actionable camera commands.
+- **Main chat UI:** moved the language selector from the chat input row to
+  Settings; the media library grid shows a limited visible height (~15 items)
+  and scrolls vertically when more items are present.
+
+### Fixed
+- **Autonomous camera activation:** the shared camera no longer has to be opened
+  manually before PIXI can see. When a request semantically needs live sight, the
+  assistant (`[[LOOK]]` signal in chat, manager/director, assigned tasks and
+  `vision_context`) broadcasts `vision.command {action: "activate"}`; the
+  connected view opens the shared camera with a hidden transient video owner,
+  waits for a decodable frame, samples it, and releases the camera after
+  `PIXI_VISION_ASSISTANT_IDLE_SEC`. Main-app capture and recording also acquire
+  the shared camera on demand instead of failing with "Camera is not ready yet",
+  and browser permission denial / missing camera / no connected view degrade to
+  a clear error message.
+- **Recording independence:** video recording now uses a dedicated recorder stream
+  owner/hidden video and is not stopped by AR/chat/assistant view cleanup while
+  the recording lifecycle is active; recorder ownership is released only after
+  completion/failure.
+- **Capture/record visibility:** AI-triggered captures/recordings surface in the
+  AR chin preview and main-chat media events; saved AR smart-box videos autoplay
+  when opened and remain clickable/controllable.
+- AR status no longer shows provider/brain names ("OpenCode brain"); it now
+  shows the actual Manager persona display name (`<Manager> is processing your
+  command.`) via `GET /api/ar/manager`; voice status prompts likewise use the
+  Manager name.
+
 ## [8.0.1] - 2026-12-24
 
 Patch release for the AR live-vision workflow: fixes taught-object display/priority,

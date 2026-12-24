@@ -34,7 +34,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification, vision
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification, vision, visual_intelligence
 from . import audio as audio_mod
 from . import speech
 
@@ -288,6 +288,10 @@ async def _monitor_loop() -> None:
 @app.on_event("startup")
 async def _startup() -> None:
     db.init()
+    try:
+        visual_intelligence.get_service().ensure_ready()
+    except Exception:
+        log.debug("visual intelligence init failed", exc_info=True)
     try:
         orchestrator.restore_tasks()
     except Exception:
@@ -3744,6 +3748,7 @@ def character_profile(char_id: str):
 # --------------------------------------------------------------------------- #
 app.include_router(ar.router)
 app.include_router(vision.router)
+app.include_router(visual_intelligence.router)
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
 
 

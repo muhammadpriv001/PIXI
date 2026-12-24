@@ -19,6 +19,13 @@
     applying: false,
     apps: [],
     boxMode: "map",
+    managerName: "Pixi",
+    managerId: "pixi",
+    media: { items: [], index: 0, open: false },
+    preview: { kind: "", active: false },
+    recPreviewTimer: 0,
+    capPreviewTimer: 0,
+    wasRecording: false,
     visual: null,
     visualTimer: 0,
     loc: { lat: null, lng: null, accuracy: 0, source: "", updatedAt: 0, key: "" },
@@ -76,6 +83,12 @@
     liveReply: null,
     replyOpen: false,
     section: "camera",
+    carouselTool: "",
+    carouselIndex: 0,
+    _carouselSectionTool: "",
+    carouselWheelAt: 0,
+    carouselDrag: null,
+    carouselSuppressClickUntil: 0,
     dockOpen: false,
     tool: "menu",
     clockTimer: 0,
@@ -252,7 +265,8 @@
     if (!t) return false;
     // Don't speak transient/status prompts.
     if (b === "VOICE" && /^(listening|processing command|microphone)/i.test(t)) return false;
-    if (b === "OPENCODE" && /^(thinking\b|processing\b)/i.test(t)) return false;
+    if (/^(thinking\b|processing\b)/i.test(t)) return false;
+    if (/is processing your command/i.test(t)) return false;
     if (/^(searching for |connecting to |reconnecting|thinking with )/i.test(t)) return false;
     return true;
   }
@@ -475,7 +489,11 @@
 
   function stopCameraStream() {
     AR.cameraGen++;
-    if (AR.cameraStream) {
+    if (window.PIXIVision) {
+      // Shared stream: only release AR's ownership; the main app may still hold it.
+      if (AR.cameraStream) window.PIXIVision.releaseStream("ar");
+      AR.cameraStream = null;
+    } else if (AR.cameraStream) {
       try { AR.cameraStream.getTracks().forEach((t) => t.stop()); } catch { /* ignore */ }
       AR.cameraStream = null;
     }
@@ -641,6 +659,32 @@
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
       throw new Error("Camera API is not available");
     }
+    if (window.PIXIVision) {
+      // Use the ONE shared camera stream/service for AR as well.
+      if (AR.cameraStream && AR.cameraStreamDeviceId === deviceId && AR.cameraStream.active) {
+        attachCameraStream();
+        return true;
+      }
+      stopCameraStream();
+      const gen = ++AR.cameraGen;
+      try {
+        if (window.PIXIVision.CameraSelector.deviceId !== deviceId) {
+          await window.PIXIVision.selectCamera(deviceId, "");
+        }
+        const stream = await window.PIXIVision.getStream("ar");
+        if (gen !== AR.cameraGen) { window.PIXIVision.releaseStream("ar"); return false; }
+        AR.cameraStream = stream;
+        AR.cameraStreamDeviceId = deviceId;
+        AR.cameraError = "";
+        attachCameraStream();
+        return true;
+      } catch (err) {
+        AR.cameraError = shortText((err && err.message) || "Camera unavailable", 60);
+        AR.cameraStream = null;
+        updateCameraViews();
+        return false;
+      }
+    }
     if (AR.cameraStream && AR.cameraStreamDeviceId === deviceId) {
       attachCameraStream();
       return true;
@@ -771,6 +815,10 @@
       AR.hardwareTouched = true;
       AR.hardware = "cam:" + deviceId;
       rebuildHardwareOptions();
+    }
+    if (window.PIXIVision) {
+      const cam = (AR.devices || []).find((d) => d.deviceId === deviceId);
+      await window.PIXIVision.selectCamera(deviceId, (cam && cam.label) || "");
     }
     await applyHardwareSource();
   }
@@ -906,9 +954,146 @@
 
   function boxMode() {
     const card = $("#ar-map-card");
+    if (card && card.classList.contains("has-media")) return "media";
     if (card && card.classList.contains("has-visual")) return "visual";
     if (card && card.classList.contains("has-app")) return "app";
     return "map";
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Smart Box media-selection mode (photos / recordings)               */
+  /* ------------------------------------------------------------------ */
+  function normalizeArMedia(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const id = String(raw.id || "").replace(/[^A-Za-z0-9_-]/g, "");
+    if (!id) return null;
+    const mtype = String(raw.media_type || raw.type || "image").toLowerCase() === "video" ? "video" : "image";
+    return {
+      id,
+      media_type: mtype,
+      type: mtype,
+      url: raw.url || `/api/media/${id}/file`,
+      created_date: String(raw.created_date || ""),
+      created_time: String(raw.created_time || ""),
+      duration: Number(raw.duration || 0) || 0,
+      description: String(raw.description || ""),
+      subjects: Array.isArray(raw.subjects) ? raw.subjects.slice(0, 6) : [],
+    };
+  }
+
+  function hideMediaView() {
+    const card = $("#ar-map-card");
+    const view = $("#ar-media-view");
+    const stage = $("#ar-media-stage");
+    if (card) card.classList.remove("has-media");
+    if (view) view.classList.add("hidden");
+    if (stage) stage.innerHTML = "";
+    AR.media.open = false;
+    document.body.classList.remove("ar-media-open");
+    if (AR.boxMode === "media") AR.boxMode = "map";
+  }
+
+  function renderArMedia() {
+    const items = AR.media.items || [];
+    const view = $("#ar-media-view");
+    const stage = $("#ar-media-stage");
+    const cap = $("#ar-media-caption");
+    const prev = $("#ar-media-prev");
+    const next = $("#ar-media-next");
+    if (!view || !stage) return;
+    if (!items.length) {
+      stage.innerHTML = '<div class="ar-media-empty">No saved media to show.</div>';
+      if (cap) cap.textContent = "";
+      if (prev) prev.classList.add("hidden");
+      if (next) next.classList.add("hidden");
+      return;
+    }
+    let idx = Number(AR.media.index) || 1;
+    idx = Math.max(1, Math.min(items.length, idx));
+    AR.media.index = idx;
+    const item = items[idx - 1];
+    const escAttr = esc(item.url || "");
+    if (item.media_type === "video") {
+      stage.innerHTML = `<video class="ar-media-el" src="${escAttr}" controls autoplay playsinline preload="auto"></video><span class="ar-media-kind">VIDEO - ${item.duration.toFixed(1)}s</span>`;
+      const v = stage.querySelector("video");
+      if (v) {
+        v.style.pointerEvents = "auto";
+        v.style.position = "relative";
+        v.style.zIndex = "2";
+        try { v.load(); } catch (_) {}
+        const p = v.play();
+        if (p && typeof p.catch === "function") p.catch(() => {
+          // Autoplay may be blocked; controls remain available.
+        });
+      }
+    } else {
+      stage.innerHTML = `<img class="ar-media-el" src="${escAttr}" alt="${esc(item.description || "Saved photo")}" /><span class="ar-media-kind">PHOTO</span>`;
+    }
+    if (cap) {
+      const bits = [item.created_date, (item.created_time || "").slice(5, 10)].filter(Boolean).join(" ");
+      cap.textContent = `${idx} / ${items.length}${bits ? " - " + bits : ""}${item.description ? " - " + shortText(item.description, 48) : ""}`;
+    }
+    // Arrows only appear when there is more than one match in the list.
+    const multi = items.length > 1;
+    if (prev) prev.classList.toggle("hidden", !multi);
+    if (next) next.classList.toggle("hidden", !multi);
+  }
+
+  function showArMediaList(items, index) {
+    const clean = (Array.isArray(items) ? items : []).map(normalizeArMedia).filter(Boolean).slice(0, 24);
+    if (!clean.length) return false;
+    hideVisual();
+    if (typeof window.closeWorldApp === "function" && $("#ar-map-card")?.classList.contains("has-app")) {
+      Promise.resolve(window.closeWorldApp()).catch(() => {});
+      const c = $("#ar-map-card");
+      if (c) c.classList.remove("has-app");
+    }
+    AR.media.items = clean;
+    AR.media.index = Math.max(1, Math.min(clean.length, Number(index) || 1));
+    AR.media.open = true;
+    AR.boxMode = "media";
+    AR.mapVisible = true;
+    const card = $("#ar-map-card");
+    if (card) {
+      card.classList.remove("hidden", "has-visual");
+      card.classList.add("has-media");
+    }
+    const region = $("#ar-map-region");
+    if (region) region.classList.remove("nav-dest");
+    const view = $("#ar-media-view");
+    if (view) view.classList.remove("hidden");
+    document.body.classList.add("ar-media-open");
+    renderArMedia();
+    renderSectionUI();
+    return true;
+  }
+
+  function stepArMedia(delta) {
+    const items = AR.media.items || [];
+    if (!items.length) return 0;
+    const n = items.length;
+    const nextIdx = ((Math.max(1, Number(AR.media.index) || 1) - 1 + delta + n) % n) + 1;
+    AR.media.index = nextIdx;
+    renderArMedia();
+    return nextIdx;
+  }
+
+  async function loadArMediaFromLibrary(filter) {
+    if (!window.PIXIVision) return [];
+    const f = filter || {};
+    try {
+      const items = await window.PIXIVision.listMedia({ date: f.date || "", type: f.media_type || "", q: f.q || "", limit: 24 });
+      return (items || []).map(normalizeArMedia).filter(Boolean);
+    } catch (_) { return []; }
+  }
+
+  async function refreshArMedia() {
+    if (boxMode() !== "media" && !AR.media.open) return;
+    const items = await loadArMediaFromLibrary({});
+    if (!items.length) { hideMediaView(); return; }
+    AR.media.items = items;
+    AR.media.index = Math.min(items.length, Math.max(1, AR.media.index || 1));
+    renderArMedia();
   }
 
   function hideVisual() {
@@ -931,6 +1116,7 @@
 
   function showVisual(item) {
     if (!item || !item.html) return false;
+    hideMediaView();
     const card = $("#ar-map-card");
     const frame = $("#ar-visual-frame");
     const host = $("#ar-visual-host");
@@ -962,7 +1148,7 @@
   function showMap(show) {
     const card = $("#ar-map-card");
     const circle = $("#ar-map-circle");
-    if (show !== false) hideVisual();
+    if (show !== false) { hideVisual(); hideMediaView(); }
     AR.mapVisible = true;
     if (circle) circle.classList.remove("hidden");
     if (card) card.classList.toggle("hidden", show === false);
@@ -1401,11 +1587,30 @@
   /* ------------------------------------------------------------------ */
   /* same OpenCode command brain as the main app                         */
   /* ------------------------------------------------------------------ */
+  function managerName() {
+    return String((AR.managerName || "Pixi").trim() || "Pixi");
+  }
+
+  function DEFAULT_VOICE_STATUS() {
+    return "Hold mic to talk - " + managerName() + " is listening";
+  }
+
+  async function loadManagerName() {
+    try {
+      const res = await fetch("/api/ar/manager");
+      const data = await res.json();
+      if (data && data.name) {
+        AR.managerName = String(data.name).trim() || "Pixi";
+        AR.managerId = String(data.id || "pixi");
+        window.dispatchEvent(new CustomEvent("pixi:manager", { detail: { name: AR.managerName, id: AR.managerId } }));
+        renderChat();
+      }
+    } catch (_) { /* keep default */ }
+  }
+
   function badgeFor(data) {
-    const eng = String((data && data.engine) || "");
-    if (eng.toLowerCase().includes("opencode")) return "OPENCODE";
-    if (data && data.action === "pc") return "PC CONTROL";
-    return "PIXI";
+    // Always the real Manager character display name; never provider/model names.
+    return managerName();
   }
 
   function ensureSessionId() {
@@ -1439,6 +1644,30 @@
       active_tool: AR.tool || "menu",
       box_mode: boxMode(),
       visual: AR.visual ? { id: AR.visual.id || "", prompt: AR.visual.prompt || "" } : null,
+      section: AR.section || "camera",
+      smart_box: {
+        mode: boxMode(),
+        media: (boxMode() === "media" ? (AR.media.items || []) : []).map((m) => ({
+          id: m.id,
+          media_type: m.media_type,
+          type: m.media_type,
+          created_date: m.created_date || "",
+          created_time: m.created_time || "",
+          duration: Number(m.duration || 0),
+          description: m.description || "",
+          subjects: m.subjects || [],
+          url: m.url || `/api/media/${m.id}/file`,
+        })),
+        items: [],
+        media_index: boxMode() === "media" ? (AR.media.index || 0) : 0,
+        count: boxMode() === "media" ? (AR.media.items || []).length : 0,
+      },
+      preview: {
+        kind: (AR.preview && AR.preview.kind) || "",
+        active: !!(AR.preview && AR.preview.active),
+        media_type: "",
+      },
+      recording_state: (window.PIXIVision && window.PIXIVision.state.recording.state) || "IDLE",
     };
   }
 
@@ -1508,8 +1737,18 @@
     showMap(true);
   }
 
-  async function applyBoxMode(target, visualPayload) {
+  async function applyBoxMode(target, visualPayload, mediaPayload, mediaIndex) {
     target = String(target || "").toLowerCase();
+    if (target === "media") {
+      hideVisual();
+      let items = Array.isArray(mediaPayload) && mediaPayload.length
+        ? mediaPayload.map(normalizeArMedia).filter(Boolean)
+        : [];
+      if (!items.length) items = AR.media.open && AR.media.items.length ? AR.media.items : await loadArMediaFromLibrary({});
+      if (!items.length) return false;
+      return showArMediaList(items, mediaIndex || 1);
+    }
+    hideMediaView();
     if (target === "visual") {
       const item = (visualPayload && visualPayload.html) ? visualPayload : AR.visual;
       if (item && item.html) {
@@ -1572,17 +1811,17 @@
             ? (st.mode === "edit" ? "Updated the visual." : (st.mode === "load" ? "Showing the visual." : "Visual ready in the AR box."))
             : "The visual was generated, but it could not be displayed.";
           showReply(badge, doneMsg, 8000);
-          setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+          setVoiceStatus(DEFAULT_VOICE_STATUS());
           return;
         }
         if (st.status === "error" || st.ok === false) {
           showReply(badge, st.error || "Visual generation failed.", 9000);
-          setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+          setVoiceStatus(DEFAULT_VOICE_STATUS());
           return;
         }
       }
       showReply(badge, "Visual generation timed out.", 8000);
-      setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+      setVoiceStatus(DEFAULT_VOICE_STATUS());
       return;
     }
     const item = data.visual && data.visual.html
@@ -1595,8 +1834,197 @@
     }
   }
 
+  /* ------------------------------------------------------------------ */
+  /* shared camera: capture preview, recorder preview, smart-box media  */
+  /* ------------------------------------------------------------------ */
+  function showArCapturePreview(dataUrl) {
+    if (!dataUrl) return;
+    const el = $("#ar-capture-preview");
+    const img = $("#ar-capture-preview-img");
+    if (!el || !img) return;
+    img.src = dataUrl;
+    el.classList.remove("hidden");
+    AR.preview = { kind: "capture", active: true, media_type: "image" };
+    clearTimeout(AR.capPreviewTimer);
+    AR.capPreviewTimer = setTimeout(() => {
+      el.classList.add("hidden");
+      if (AR.preview.kind === "capture") AR.preview = { kind: "", active: false };
+    }, 1000);
+  }
+
+  function arFirstFrameDataUrl() {
+    const vids = [$("#ar-smart-camera"), $("#ar-camera")];
+    for (const v of vids) {
+      if (v && v.readyState >= 2 && v.videoWidth) {
+        try {
+          const c = document.createElement("canvas");
+          const w = 360;
+          c.width = w;
+          c.height = Math.max(1, Math.round(v.videoHeight * (w / v.videoWidth)));
+          c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+          return c.toDataURL("image/jpeg", 0.7);
+        } catch (_) { /* try next */ }
+      }
+    }
+    return "";
+  }
+
+  function tickArRecorder() {
+    const el = $("#ar-rec-elapsed");
+    if (!el) return;
+    if (!window.PIXIVision) { el.textContent = "00:00"; return; }
+    const s = Math.max(0, Math.floor(window.PIXIVision.elapsedSeconds() || 0));
+    el.textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  function updateArRecording(rec) {
+    const r = rec || (window.PIXIVision && window.PIXIVision.state.recording) || { state: "IDLE" };
+    const state = String(r.state || "IDLE");
+    const active = ["INITIALIZING", "RECORDING", "STOPPING", "PROCESSING"].includes(state);
+    const el = $("#ar-recorder-preview");
+    const img = $("#ar-recorder-preview-img");
+    const vid = $("#ar-recorder-preview-video");
+    const recBtn = document.querySelector("#ar-menu-carousel .ar-menu-item[data-tool='recorder']");
+    if (recBtn) {
+      recBtn.classList.toggle("recording", active);
+      recBtn.setAttribute("aria-pressed", active ? "true" : "false");
+      recBtn.title = active ? "Stop recording" : "Start recording";
+    }
+    if (active && el) {
+      const stream = window.PIXIVision && window.PIXIVision.state && window.PIXIVision.state.stream;
+      if (vid && stream) {
+        if (vid.srcObject !== stream) vid.srcObject = stream;
+        vid.muted = true;
+        vid.playsInline = true;
+        const p = vid.play();
+        if (p && p.catch) p.catch(() => {});
+        el.classList.add("has-live-video");
+      } else {
+        el.classList.remove("has-live-video");
+      }
+    }
+    if (state === "RECORDING" && !AR.wasRecording && el) {
+      const frame = arFirstFrameDataUrl();
+      if (img && frame) img.src = frame;
+      el.classList.remove("hidden", "compact");
+      AR.preview = { kind: "recorder", active: true, media_type: "video" };
+      clearTimeout(AR.recPreviewTimer);
+    } else if (active && el) {
+      el.classList.remove("hidden");
+      // Keep live feed visible while recording; compact only when stopping/processing.
+      if (state === "STOPPING" || state === "PROCESSING") el.classList.add("compact");
+      else el.classList.remove("compact");
+    } else if (el) {
+      el.classList.add("hidden");
+      el.classList.remove("compact");
+      el.classList.remove("has-live-video");
+      if (vid) { try { vid.pause(); } catch (_) {} vid.srcObject = null; }
+      if (AR.preview && AR.preview.kind === "recorder") AR.preview = { kind: "", active: false };
+    }
+    AR.wasRecording = active;
+    tickArRecorder();
+  }
+
+  async function ensureArSharedStream() {
+    if (!window.PIXIVision) return false;
+    window.PIXIVision.setSourceEnv("ar");
+    if (window.PIXIVision.state.stream && window.PIXIVision.state.stream.active) return true;
+    try {
+      const stream = await window.PIXIVision.getStream("ar");
+      if (!stream) return false;
+      AR.cameraStream = stream;
+      const track = stream.getVideoTracks && stream.getVideoTracks()[0];
+      if (track && track.getSettings) AR.cameraStreamDeviceId = track.getSettings().deviceId || AR.cameraStreamDeviceId || "";
+      attachCameraStream();
+      updateCameraViews();
+      return true;
+    } catch (err) {
+      AR.cameraError = shortText((err && err.message) || "Camera unavailable", 60);
+      updateCameraViews();
+      return false;
+    }
+  }
+
+  async function triggerArCapture() {
+    if (!window.PIXIVision) { showReply(managerName(), "Camera preview is not available.", 5000); return false; }
+    const okStream = await ensureArSharedStream();
+    if (!okStream) { showReply(managerName(), "I couldn't reach the camera to take a photo.", 6000); return false; }
+    const videoEl = $("#ar-smart-camera") || $("#ar-camera");
+    const item = await window.PIXIVision.capturePhoto({ source: "ar", videoEl: (videoEl && videoEl.readyState >= 2 ? videoEl : null) });
+    if (!item) { showReply(managerName(), "The photo could not be captured.", 6000); return false; }
+    return true;
+  }
+
+  async function triggerArRecord() {
+    if (!window.PIXIVision) { showReply(managerName(), "Recording is not available.", 5000); return false; }
+    const cur = window.PIXIVision.state.recording.state;
+    if (["RECORDING", "INITIALIZING"].includes(cur)) {
+      await window.PIXIVision.stopRecording();
+      return true;
+    }
+    if (["STOPPING", "PROCESSING"].includes(cur)) return false;
+    const okStream = await ensureArSharedStream();
+    if (!okStream) { showReply(managerName(), "I couldn't reach the camera to start recording.", 6000); return false; }
+    const started = await window.PIXIVision.startRecording("ar");
+    if (!started) showReply(managerName(), "The recording could not start.", 6000);
+    return started;
+  }
+
+  async function triggerArMedia() {
+    if (boxMode() === "media" && AR.media.items.length) {
+      showReply(managerName(), "Showing your saved media.", 4500);
+      return true;
+    }
+    const items = await loadArMediaFromLibrary({});
+    if (!items.length) { showReply(managerName(), "There is no saved media in the library yet.", 6000); return false; }
+    showArMediaList(items, 1);
+    showReply(managerName(), `Showing ${items.length} saved media item(s).`, 4500);
+    return true;
+  }
+
+  function bindSharedVisionEvents() {
+    const V = window.PIXIVision;
+    if (!V || AR.sharedVisionBound) return;
+    AR.sharedVisionBound = true;
+    V.on("capture-preview", (d) => { if (AR.active) showArCapturePreview(d && d.dataUrl); });
+    V.on("capture-complete", (item) => {
+      if (AR.active && item) showReply(managerName(), "Photo saved to the media library.", 4500);
+    });
+    V.on("remote-media", (item) => {
+      if (!AR.active || !item) return;
+      // AI/tool-triggered captures can arrive as remote media events; surface
+      // them in the AR chin box like manual captures.
+      if (String(item.media_type || item.type || "").toLowerCase() === "image" && item.url) {
+        showCapturePreview(String(item.url));
+      }
+      if (String(item.media_type || item.type || "").toLowerCase() === "video" && item.url) {
+        // Show a small confirmation; recording preview is handled by the local recorder flow.
+        showReply(managerName(), "Video saved to the media library.", 4500);
+      }
+      if (boxMode() === "media" || AR.media.open) refreshArMedia();
+    });
+    V.on("recording", (rec) => { if (AR.active) updateArRecording(rec); });
+    V.on("recording-complete", (data) => {
+      if (!AR.active) return;
+      const item = data && data.item ? data.item : null;
+      showReply(managerName(), "Recording saved to the media library.", 5000);
+      // Ensure the saved recording is visible like manual actions do.
+      if (item && item.url) {
+        // Keep media panel fresh; chin preview is already shown during recording.
+      }
+      if (boxMode() === "media" || AR.media.open) refreshArMedia();
+    });
+    V.on("error", (err) => {
+      if (AR.active) showReply(managerName(), (err && err.message) || "Camera error.", 6000);
+    });
+    V.on("stream", (stream) => {
+      if (AR.active && stream) AR.preview = AR.preview || { kind: "", active: false };
+    });
+    window.setInterval(() => { if (AR.active) tickArRecorder(); }, 500);
+  }
+
   async function handleCommandResult(data) {
-    if (!data) { showReply("PIXI", "No response from the command brain."); return; }
+    if (!data) { showReply(managerName(), "No response from the command brain."); return; }
     const badge = badgeFor(data);
     if (data.ok === false) {
       showReply(badge, data.reply || data.error || "I could not do that.", 8000);
@@ -1612,16 +2040,65 @@
     }
     if (action === "mode") {
       const target = String(data.mode || "map").toLowerCase();
-      const ok = await applyBoxMode(target, data.visual);
+      const ok = await applyBoxMode(target, data.visual, data.media, data.media_index);
       if (!ok) {
         if (target === "app") showReply(badge, "No application is clipped in the AR box yet.", 7000);
+        else if (target === "media") showReply(badge, reply || "There is no saved media to show yet.", 7000);
         else showReply(badge, reply || "There is no visual to show yet. Ask me to create one.", 7000);
       } else {
-        showReply(badge, reply || (target === "map" ? "Back on the map." : target === "app" ? "Showing the app." : "Showing the visual."), 6000);
+        const okMsg = target === "map" ? "Back on the map."
+          : target === "app" ? "Showing the app."
+          : target === "media" ? "Showing your media in the Smart Box."
+          : "Showing the visual.";
+        showReply(badge, reply || okMsg, 6000);
       }
       return;
     }
     const explicitPanel = String(data.mode || "").toLowerCase();
+    if (action === "capture") {
+      const ok = await triggerArCapture();
+      if (ok && reply) showReply(badge, reply, 4000);
+      return;
+    }
+    if (action === "record") {
+      const cmd = String(data.ar_command || "").toLowerCase();
+      const cur = (window.PIXIVision && window.PIXIVision.state.recording.state) || "IDLE";
+      if (cmd === "record_stop" || (cmd !== "record_start" && ["RECORDING", "INITIALIZING"].includes(cur))) {
+        if (["RECORDING", "INITIALIZING"].includes(cur)) await window.PIXIVision?.stopRecording();
+      } else {
+        const active = ["RECORDING", "INITIALIZING", "STOPPING", "PROCESSING"].includes(cur);
+        if (!active) await triggerArRecord();
+      }
+      showReply(badge, reply || (cmd === "record_stop" ? "Stopping the recording." : "Recording started."), 4500);
+      return;
+    }
+    if (action === "media") {
+      const ma = String(data.media_action || "show").toLowerCase();
+      if (ma === "close") {
+        hideMediaView();
+        if (boxMode() === "map") showMap(true);
+        renderSectionUI();
+        showReply(badge, reply || "Closing the media view.", 4000);
+        return;
+      }
+      const supplied = Array.isArray(data.media) ? data.media.map(normalizeArMedia).filter(Boolean) : [];
+      if (supplied.length) {
+        const idx = ma === "select" ? (Number(data.media_index) || 1)
+          : ma === "next" || ma === "prev" ? (Number(data.media_index) || 1) : 1;
+        showArMediaList(supplied, idx);
+      } else if (AR.media.items.length && ["next", "prev", "select"].includes(ma)) {
+        if (ma === "next") stepArMedia(1);
+        else if (ma === "prev") stepArMedia(-1);
+        else { AR.media.index = Math.max(1, Math.min(AR.media.items.length, Number(data.media_index) || 1)); renderArMedia(); }
+        if (boxMode() !== "media") showArMediaList(AR.media.items, AR.media.index);
+      } else {
+        const items = await loadArMediaFromLibrary({});
+        if (!items.length) { showReply(badge, reply || "There is no saved media to show yet.", 6000); return; }
+        showArMediaList(items, Number(data.media_index) || 1);
+      }
+      showReply(badge, reply || `Showing media ${AR.media.index} of ${AR.media.items.length}.`, 5500);
+      return;
+    }
     if (action === "cancel") {
       endRoute(true);
       // Keep smart box unchanged; status updated only.
@@ -1682,10 +2159,11 @@
        the same Freefall / OpenCode / PIXI pipeline as the main app. */
     const prevSection = AR.section;
     if (data.mode && data.mode !== "current") {
-      await applyBoxMode(data.mode, null);
+      await applyBoxMode(data.mode, null, data.media, data.media_index);
       if (data.restore) {
         setTimeout(() => {
           try {
+            if (data.mode === "media") hideMediaView();
             if (prevSection === "camera") { hideVisual(); AR.section = "camera"; renderSectionUI(); showMap(true); }
             else if (prevSection) { AR.section = prevSection; renderSectionUI(); }
           } catch {}
@@ -1707,7 +2185,7 @@
     AR.busy = true;
     const send = $(".ar-command-send");
     if (send) send.disabled = true;
-    showReply("OPENCODE", "Thinking with PIXI's OpenCode brain…", 0);
+    showReply(managerName(), managerName() + " is processing your command.", 0);
     try {
       await ensureLocation();
       const brain = arBrainPayload();
@@ -1860,7 +2338,7 @@
     AR.interim = "";
     try {
       if (micBtn) { micBtn.classList.add("recording"); micBtn.classList.remove("busy"); }
-      setVoiceStatus("Listening… release to send to OpenCode", "rec");
+      setVoiceStatus("Listening - release to send to " + managerName(), "rec");
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         video: false,
@@ -1880,7 +2358,7 @@
       if (AR.mic) stopMicNodes(AR.mic);
       AR.mic = null;
       if (micBtn) micBtn.classList.remove("recording");
-      setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+      setVoiceStatus(DEFAULT_VOICE_STATUS());
       showReply("VOICE", "Microphone unavailable: " + ((err && err.message) || "permission denied") + ". You can type your command below.", 8000);
     }
   }
@@ -1901,14 +2379,14 @@
     stopMicNodes(m);
     stopBrowserSpeech();
     if (cancelled) {
-      setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+      setVoiceStatus(DEFAULT_VOICE_STATUS());
       return;
     }
     const duration = Date.now() - m.startedAt;
     const samples = downsampleBuffer(mergeFloat32(m.chunks), m.sampleRate, 16000);
     if (duration < 260 || samples.length < 1200) {
       setVoiceStatus("Hold the mic a little longer, then release", "rec");
-      setTimeout(() => { if (!AR.mic) setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI"); }, 2400);
+      setTimeout(() => { if (!AR.mic) setVoiceStatus(DEFAULT_VOICE_STATUS()); }, 2400);
       return;
     }
     const blob = encodeWav(samples, 16000);
@@ -1953,7 +2431,7 @@
     } finally {
       AR.busy = false;
       if (micBtn) { micBtn.disabled = false; micBtn.classList.remove("busy"); }
-      setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+      setVoiceStatus(DEFAULT_VOICE_STATUS());
     }
   }
 
@@ -2268,17 +2746,113 @@
     if (!actionsEl) return;
     const section = AR.section || "camera";
     const meta = sectionMenuMeta(section);
-    actionsEl.innerHTML = `<div class="ar-mode-current" data-section="${esc(section)}">${meta.icon}<span>${esc(meta.label)}</span></div>`;
+    const mediaExtra = (boxMode() === "media" && (AR.media.items || []).length)
+      ? `<span class="ar-mode-extra">Media ${AR.media.index || 1}/${AR.media.items.length}</span>` : "";
+    actionsEl.innerHTML = `<div class="ar-mode-current" data-section="${esc(section)}">${meta.icon}<span>${esc(meta.label)}</span>${mediaExtra}</div>`;
     mobileStatusUI();
+  }
+
+  const CAROUSEL_WINDOW = 2; // 2 options before + selected center + 2 options after
+
+  function carouselItems() {
+    return Array.from(document.querySelectorAll("#ar-menu-carousel .ar-menu-item"));
+  }
+
+  function carouselToolForSection() {
+    if (boxMode() === "media") return "media";
+    const sec = AR.section || "camera";
+    return sec === "location" ? "camera" : sec;
+  }
+
+  function carouselSelectedTool() {
+    const items = carouselItems();
+    const tools = items.map((b) => b.dataset.tool);
+    const sectionTool = carouselToolForSection();
+    if (AR._carouselSectionTool !== sectionTool) {
+      AR._carouselSectionTool = sectionTool;
+      AR.carouselTool = sectionTool;
+    }
+    if (!AR.carouselTool || !tools.includes(AR.carouselTool)) {
+      AR.carouselTool = tools.includes(sectionTool) ? sectionTool : "camera";
+    }
+    return AR.carouselTool;
+  }
+
+  function renderCarousel(selectedTool) {
+    const items = carouselItems();
+    if (!items.length) return;
+    const nav = $("#ar-menu-carousel");
+    const n = items.length;
+    const tools = items.map((b) => b.dataset.tool);
+    let idx = tools.indexOf(selectedTool || AR.carouselTool || "");
+    if (idx < 0) idx = Math.max(0, tools.indexOf(carouselToolForSection()));
+    if (idx < 0) idx = 0;
+    AR.carouselTool = tools[idx];
+    AR.carouselIndex = idx;
+    items.forEach((btn, i) => {
+      const delta = ((i - idx) % n + n) % n;
+      const rel = delta > n / 2 ? delta - n : delta;
+      const dist = Math.abs(rel);
+      const visible = dist <= CAROUSEL_WINDOW;
+      btn.classList.toggle("is-hidden", !visible);
+      btn.classList.toggle("is-center", rel === 0);
+      btn.classList.toggle("is-near", dist === 1);
+      btn.classList.toggle("is-far", dist === CAROUSEL_WINDOW);
+      btn.style.order = String(rel);
+      if (rel === 0) btn.setAttribute("aria-current", "true");
+      else btn.removeAttribute("aria-current");
+    });
+    if (nav) nav.dataset.selected = AR.carouselTool;
+  }
+
+  function selectCarouselTool(tool) {
+    const items = carouselItems();
+    if (!items.some((b) => b.dataset.tool === tool)) return;
+    AR.carouselTool = tool;
+    renderCarousel(tool);
+  }
+
+  function moveCarousel(delta) {
+    const items = carouselItems();
+    if (!items.length) return;
+    const cur = Math.max(0, items.findIndex((b) => b.dataset.tool === (AR.carouselTool || carouselToolForSection())));
+    const step = Number(delta || 0);
+    const n = items.length;
+    const next = ((cur + step) % n + n) % n;
+    const tool = items[next].dataset.tool;
+    AR.carouselTool = tool;
+    renderCarousel(tool);
+    try {
+      const btn = items[next];
+      if (btn && typeof btn.animate === "function") {
+        btn.animate(
+          [{ transform: "scale(0.94)" }, { transform: "scale(1.05)" }],
+          { duration: 150, easing: "ease-out" }
+        );
+      }
+    } catch (_) { /* ignore */ }
   }
 
   function renderSectionUI() {
     const section = AR.section || "camera";
+    const mediaOpen = boxMode() === "media";
+    const activeTool = mediaOpen ? "media" : section;
+    const selectedTool = carouselSelectedTool();
     document.querySelectorAll("#ar-menu-carousel .ar-menu-item").forEach((btn) => {
-      const active = btn.dataset.tool === section;
+      const active = btn.dataset.tool === activeTool || (btn.dataset.tool === "camera" && section === "location" && !mediaOpen);
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-pressed", active ? "true" : "false");
     });
+    renderCarousel(selectedTool);
+    const mediaBtn = document.querySelector("#ar-menu-carousel .ar-menu-item[data-tool='media']");
+    if (mediaBtn) { mediaBtn.classList.toggle("active", mediaOpen); mediaBtn.setAttribute("aria-pressed", mediaOpen ? "true" : "false"); }
+    const recBtn = document.querySelector("#ar-menu-carousel .ar-menu-item[data-tool='recorder']");
+    if (recBtn) {
+      const rs = (window.PIXIVision && window.PIXIVision.state.recording.state) || "IDLE";
+      const recording = ["INITIALIZING", "RECORDING", "STOPPING", "PROCESSING"].includes(rs);
+      recBtn.classList.toggle("recording", recording);
+      recBtn.setAttribute("aria-pressed", recording ? "true" : "false");
+    }
     const region = $("#ar-map-region");
     if (region) {
       region.classList.toggle("show-location", section === "location");
@@ -2321,8 +2895,14 @@
   }
 
   function exitAr() {
-    if (typeof window.setMode === "function") window.setMode("new");
-    else { document.body.classList.remove("ar-mode"); onModeChange("new"); }
+    if (typeof window.setMode === "function") { window.setMode("new"); return; }
+    document.body.classList.remove("ar-mode");
+    const segNew = $("#seg-new"), segAr = $("#seg-ar");
+    if (segNew) segNew.classList.add("active");
+    if (segAr) segAr.classList.remove("active");
+    const hint = $("#stage-hint");
+    if (hint) hint.textContent = 'Hold the orb or the mic " or double-press Space " to speak';
+    onModeChange("new");
   }
 
   function showTool(name) {
@@ -2338,6 +2918,7 @@
   }
 
   function triggerTool(name) {
+    if (name === "exit" || name === "back") { exitAr(); return; }
     if (name === "camera") {
       if (AR.dockOpen) closeAppDock();
       hideVisual();
@@ -2501,6 +3082,8 @@
     const root = $("#ar-view");
     if (!root) return;
     AR.bootstrapped = true;
+    if (window.PIXIVision) window.PIXIVision.setSourceEnv("ar");
+    loadManagerName().catch(() => {});
     try { fetch("/api/ar/ping", { method: "POST" }).catch(() => {}); } catch (_) {}
     clearInterval(AR.pingTimer);
     AR.pingTimer = setInterval(() => {
@@ -2510,12 +3093,14 @@
     hideReply();
     clearVisual();
     AR.boxMode = "map";
-    setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI");
+    setVoiceStatus(DEFAULT_VOICE_STATUS());
     setLocUI();
     setHardwareStatus("Visual hardware: checking…");
     renderHeading();
     AR.tool = "menu";
     AR.section = "camera";
+    AR.carouselTool = "";
+    AR._carouselSectionTool = "";
     AR.focusedResult = -1;
     renderChat();
     renderSectionUI();
@@ -2542,7 +3127,7 @@
     if (okLoc && AR.loc.source.includes("IP")) {
       /* Hint once so the user knows how to get precise device coordinates. */
       setVoiceStatus("Using approximate IP location — connect your phone for precise GPS & compass");
-      setTimeout(() => { if (AR.active && !AR.mic) setVoiceStatus("Hold mic to talk · same OpenCode brain as PIXI"); }, 9000);
+      setTimeout(() => { if (AR.active && !AR.mic) setVoiceStatus(DEFAULT_VOICE_STATUS()); }, 9000);
     }
   }
 
@@ -2554,6 +3139,14 @@
     stopMobilePolling();
     closeAppDock();
     clearVisual();
+    hideMediaView();
+    clearTimeout(AR.recPreviewTimer);
+    clearTimeout(AR.capPreviewTimer);
+    AR.wasRecording = false;
+    AR.preview = { kind: "", active: false };
+    $("#ar-capture-preview")?.classList.add("hidden");
+    $("#ar-recorder-preview")?.classList.add("hidden", "compact");
+    if (window.PIXIVision) window.PIXIVision.setSourceEnv("main");
     if (AR.mic) { const m = AR.mic; AR.mic = null; m.rec = false; stopMicNodes(m); }
     stopBrowserSpeech();
     try { window.pixiStopSpeech?.(); } catch (_) {}
@@ -2581,15 +3174,88 @@
     const on = (sel, ev, fn) => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
 
     const carousel = $("#ar-menu-carousel");
+    const exitBtn = document.querySelector(".ar-exit-btn[data-tool='exit']");
+    if (exitBtn) exitBtn.addEventListener("click", (e) => { e.preventDefault(); exitAr(); });
     if (carousel) {
-      carousel.addEventListener("click", (e) => {
-        const btn = e.target.closest("button[data-tool]");
-        if (!btn) return;
-        const tool = btn.dataset.tool;
-        if (tool === "exit") { exitAr(); return; }
+      const runCarouselTool = (tool) => {
+        if (tool === "exit" || tool === "back") { exitAr(); return; }
+        if (tool === "capture") { triggerArCapture().catch(() => {}); return; }
+        if (tool === "recorder") { triggerArRecord().catch(() => {}); return; }
+        if (tool === "media") { triggerArMedia().catch(() => {}); return; }
         triggerTool(tool);
+      };
+      carousel.addEventListener("click", (e) => {
+        if (Date.now() < AR.carouselSuppressClickUntil) return;
+        const navBtn = e.target.closest("button[data-carousel-nav]");
+        if (navBtn) {
+          e.preventDefault();
+          moveCarousel(navBtn.dataset.carouselNav === "prev" ? -1 : 1);
+          return;
+        }
+        const btn = e.target.closest("button[data-menu-tool], button[data-tool]");
+        if (!btn) return;
+        const tool = btn.dataset.menuTool || btn.dataset.tool;
+        if (!tool) return;
+        selectCarouselTool(tool);
+        runCarouselTool(tool);
+      });
+      // Loop in both directions with wheel / trackpad scrolling.
+      let wheelAccum = 0;
+      carousel.addEventListener("wheel", (e) => {
+        const dx = Number(e.deltaX) || 0;
+        const dy = Number(e.deltaY) || 0;
+        const delta = Math.abs(dx) > Math.abs(dy) ? dx : dy;
+        if (!delta) return;
+        e.preventDefault();
+        wheelAccum += delta;
+        const now = Date.now();
+        if (Math.abs(wheelAccum) < 14 || now - AR.carouselWheelAt < 150) return;
+        moveCarousel(wheelAccum > 0 ? 1 : -1);
+        wheelAccum = 0;
+        AR.carouselWheelAt = now;
+      }, { passive: false });
+      // Horizontal drag/swipe loops the carousel as well.
+      carousel.addEventListener("pointerdown", (e) => {
+        if (e.button !== undefined && e.button !== 0) return;
+        if (e.target.closest("button[data-carousel-nav]")) return;
+        AR.carouselDrag = { id: e.pointerId, x: e.clientX, y: e.clientY, moved: false };
+      });
+      carousel.addEventListener("pointermove", (e) => {
+        const d = AR.carouselDrag;
+        if (!d || d.id !== e.pointerId) return;
+        const dx = e.clientX - d.x;
+        const dy = e.clientY - d.y;
+        if (Math.abs(dx) > 8 && Math.abs(dx) > Math.abs(dy)) {
+          d.moved = true;
+          try { carousel.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+          e.preventDefault();
+        }
+      });
+      const endCarouselDrag = (e) => {
+        const d = AR.carouselDrag;
+        if (!d || (e && d.id !== e.pointerId)) return;
+        AR.carouselDrag = null;
+        if (!d.moved || !e) return;
+        const dx = Number(e.clientX || 0) - d.x;
+        AR.carouselSuppressClickUntil = Date.now() + 320;
+        if (Math.abs(dx) >= 26) moveCarousel(dx < 0 ? 1 : -1);
+      };
+      carousel.addEventListener("pointerup", endCarouselDrag);
+      carousel.addEventListener("pointercancel", () => { AR.carouselDrag = null; });
+      carousel.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowLeft") { e.preventDefault(); moveCarousel(-1); }
+        else if (e.key === "ArrowRight") { e.preventDefault(); moveCarousel(1); }
       });
     }
+
+    const captBtn = $("#ar-capture-preview");
+    if (captBtn) captBtn.addEventListener("click", () => { clearTimeout(AR.capPreviewTimer); captBtn.classList.add("hidden"); if (AR.preview.kind === "capture") AR.preview = { kind: "", active: false }; });
+    on("#ar-rec-stop-btn", "click", (e) => {
+      e.stopPropagation();
+      if (window.PIXIVision) window.PIXIVision.stopRecording();
+    });
+    on("#ar-media-prev", "click", (e) => { e.stopPropagation(); stepArMedia(-1); });
+    on("#ar-media-next", "click", (e) => { e.stopPropagation(); stepArMedia(1); });
 
     const modeActions = $("#ar-mode-actions");
     if (modeActions) {
@@ -3649,6 +4315,8 @@
     bind();
     ensureSessionId();
     initVision();
+    loadManagerName().catch(() => {});
+    bindSharedVisionEvents();
     setLocUI();
     renderHeading();
     renderChat();
@@ -3672,6 +4340,12 @@
     showVisual,
     hideVisual,
     boxMode,
+    triggerArCapture,
+    triggerArRecord,
+    triggerArMedia,
+    showArMediaList,
+    hideMediaView,
+    refreshArMedia,
     runCommand,
     setHeading,
     _state: AR,

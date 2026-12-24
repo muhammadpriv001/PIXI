@@ -123,6 +123,24 @@ def classify_action(name: str, args: dict[str, Any] | None = None) -> tuple[str,
         decision, reason = "allow", ""
     elif tool == "recall":
         decision, reason = "allow", ""
+    elif tool in ("vision_status", "vision_context", "vision_capture", "vision_record",
+                  "vision_identify", "media_library"):
+        decision, reason = "allow", ""
+    elif tool == "vision_teach":
+        if str(a.get("kind") or "object").lower() == "person" and not bool(a.get("authorized")):
+            decision, reason = "deny", "Teaching a facial profile needs explicit user authorization."
+        elif str(a.get("kind") or "object").lower() == "person":
+            decision, reason = "ask", "This enrolls a person's facial profile."
+        else:
+            decision, reason = "ask", "This teaches and persists a visual concept."
+    elif tool == "vision_remember":
+        if str(a.get("kind") or "object").lower() == "person" and not bool(a.get("authorized")):
+            decision, reason = "deny", "Remembering a person's facial identity needs explicit user authorization."
+        else:
+            decision, reason = "allow", ""
+    elif tool == "media_manage":
+        decision, reason = ("ask", "This deletes a saved media item.") if str(
+            a.get("action") or "").lower() == "delete" else ("allow", "")
     risk = policy.tool_risk(tool, a)
     if decision == policy.DENY:
         # A denied action is never softened by a lower risk category.
@@ -745,6 +763,144 @@ TOOLS: list[dict[str, Any]] = [
             "parameters": {"type": "object", "properties": {}},
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_status",
+            "description": "Report the shared camera status, recording state and real-time visual context (visible objects, people, movement) from PIXI's vision pipeline. Read-only; call vision_context when you need live sight and the camera is idle.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_context",
+            "description": "Get live visual context: currently visible objects/tracked items, people with local identity status, movement and scene changes. Use before answering any question about what the camera sees right now. If the camera is idle, this activates the shared camera on demand and waits for a fresh frame (set activate=false to only read cached context).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "activate": {"type": "boolean", "description": "Activate the shared camera on demand if it is idle (default true)."},
+                    "reason": {"type": "string", "description": "Short note on why live sight is needed."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_capture",
+            "description": "Take a photo now with the shared camera and save it into PIXI's media library. The photo is embedded in the conversation as an attachment for the user.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "Optional short label for the saved photo."},
+                    "subjects": {"type": "array", "items": {"type": "string"}},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_record",
+            "description": "Start, stop or toggle a video recording with the shared camera. Recording state is shared across New Mode, Character Workspace Mode and AR Mode; the clip is saved to the media library when stopped.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["start", "stop", "toggle"]},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "media_library",
+            "description": "Search and list saved photos and recordings in the shared media library. Filter by date (YYYY-MM-DD or 'today'/'yesterday'), time range, media type (image/video), free-text query or subject.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "get"], "default": "list"},
+                    "id": {"type": "string", "description": "Media item id when action is get."},
+                    "date": {"type": "string"},
+                    "from_ts": {"type": "number"},
+                    "to_ts": {"type": "number"},
+                    "media_type": {"type": "string", "enum": ["", "image", "video"]},
+                    "q": {"type": "string"},
+                    "subject": {"type": "string"},
+                    "limit": {"type": "integer", "default": 20},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "media_manage",
+            "description": "Update the description/subjects or delete a saved media item from the shared library.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["update", "delete"]},
+                    "id": {"type": "string"},
+                    "description": {"type": "string"},
+                    "subjects": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_teach",
+            "description": "Persist a learned visual concept from explicit user intent. kind='object' remembers an object concept; kind='person' records an authorized facial profile and ALWAYS requires authorized=true (explicit consent). Pass image paths to actually train the object detector / enroll face photos.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["object", "person"], "default": "object"},
+                    "name": {"type": "string"},
+                    "category": {"type": "string"},
+                    "description": {"type": "string"},
+                    "aliases": {"type": "array", "items": {"type": "string"}},
+                    "authorized": {"type": "boolean", "default": False},
+                    "images": {"type": "array", "items": {"type": "string"}, "description": "Optional local image file paths."},
+                },
+                "required": ["name"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_identify",
+            "description": "Run local-first face identity analysis on an image (or the latest camera frame). Locally enrolled faces return LOCAL_KNOWN; unknown faces return UNKNOWN. Internet investigation is a separate consent-gated step and never confirms identity.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "image_path": {"type": "string", "description": "Optional local image path; omit to use the latest camera frame."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "vision_remember",
+            "description": "Store a visual memory (object concept, person, scene, place or fact learned through conversation). kind='person' requires explicit user authorization (authorized=true).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["object", "person", "scene", "place", "note"], "default": "object"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "aliases": {"type": "array", "items": {"type": "string"}},
+                    "authorized": {"type": "boolean", "default": False},
+                },
+                "required": ["name"],
+            },
+        },
+    },
 ]
 
 
@@ -1135,6 +1291,199 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str,
             pass
         return {"ok": True, "shown": True, "mode": payload.get("mode"),
                 "actions": len(payload.get("actions") or []), "steps": len(payload.get("steps") or [])}
+    if name == "vision_status":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        svc.ensure_ready()
+        return svc.status()
+    if name == "vision_context":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        svc.ensure_ready()
+        activate = args.get("activate")
+        activate = True if activate is None else bool(activate)
+        if activate:
+            live = await svc.ensure_live(source_env="main")
+            return {
+                "ok": bool(live.get("ok")),
+                "activated": bool(live.get("activated")),
+                "requested": bool(live.get("requested")),
+                "live": bool(live.get("live")),
+                "error": str(live.get("error") or ""),
+                "context": live.get("context") or svc.context(),
+                "summary": svc.context_summary(),
+            }
+        return {"ok": True, "context": svc.context(), "summary": svc.context_summary()}
+    if name == "vision_capture":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        res = await asyncio.to_thread(
+            svc.capture_latest, description=str(args.get("description") or ""),
+            subjects=[str(s) for s in (args.get("subjects") or []) if str(s).strip()],
+        )
+        if not res.get("ok"):
+            # Fast path: ask the connected browser to capture from the shared
+            # camera immediately. The browser-side capture can open the camera
+            # on demand, so we avoid a long backend live-wait in the tool call.
+            sent = await svc.broadcast_command("capture")
+            if sent:
+                return {
+                    "ok": True,
+                    "requested": True,
+                    "delivered": True,
+                    "reply": "Capturing a photo now.",
+                }
+            # No browser client available: try a short on-demand activation and
+            # capture from the backend frame.
+            live = await svc.ensure_live(source_env="main", timeout=2.5)
+            if live.get("ok"):
+                res = await asyncio.to_thread(
+                    svc.capture_latest, description=str(args.get("description") or ""),
+                    subjects=[str(s) for s in (args.get("subjects") or []) if str(s).strip()],
+                )
+            if not res.get("ok"):
+                sent = await svc.broadcast_command("capture")
+                return {"ok": bool(sent), "error": str(live.get("error") or res.get("error") or "")[:300],
+                        "requested": bool(sent or live.get("requested"))}
+        item = res.get("item") or {}
+        await svc.broadcast_command("captured", item=item)
+        return {"ok": True, "item": item,
+                "reply": f"Saved photo #{item.get('id')} to the media library."}
+    if name == "vision_record":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        act = str(args.get("action") or "toggle").strip().lower()
+        cur = str(svc.camera.recording_snapshot().get("state") or "IDLE").upper()
+        if act == "toggle":
+            act = "stop" if cur in ("INITIALIZING", "RECORDING", "STOPPING") else "start"
+        if act not in ("start", "stop"):
+            return {"ok": False, "error": "action must be start, stop or toggle."}
+        if act == "stop" and cur not in ("INITIALIZING", "RECORDING", "STOPPING"):
+            return {"ok": True, "requested": False, "recording": svc.camera.recording_snapshot(),
+                    "reply": "There is no recording in progress."}
+        sent = await svc.broadcast_command("record_start" if act == "start" else "record_stop")
+        return {"ok": True, "requested": True, "delivered": bool(sent),
+                "recording": svc.camera.recording_snapshot(),
+                "reply": ("Recording started." if act == "start" else "Stopping the recording.")}
+    if name == "media_library":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        svc.ensure_ready()
+        action = str(args.get("action") or "list").lower()
+        if action == "get":
+            item = await asyncio.to_thread(svc.media_item, str(args.get("id") or ""))
+            if not item:
+                return {"ok": False, "error": "Media item not found."}
+            return {"ok": True, "item": item}
+        date = str(args.get("date") or "").strip()
+        if date in ("today", "yesterday"):
+            from datetime import datetime, timedelta
+
+            date = (datetime.now() - (timedelta(days=1) if date == "yesterday" else timedelta(0))).strftime("%Y-%m-%d")
+        limit = max(1, min(int(args.get("limit") or 20), 100))
+        items = await asyncio.to_thread(
+            svc.list_media, date=date, from_ts=args.get("from_ts"), to_ts=args.get("to_ts"),
+            media_type=str(args.get("media_type") or ""), q=str(args.get("q") or ""),
+            subject=str(args.get("subject") or ""), limit=limit,
+        )
+        return {"ok": True, "count": len(items), "items": items}
+    if name == "media_manage":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        svc.ensure_ready()
+        mid = str(args.get("id") or "").strip()
+        if not mid:
+            return {"ok": False, "error": "Media id is required."}
+        if str(args.get("action") or "update").lower() == "delete":
+            return await asyncio.to_thread(svc.delete_media, mid)
+        fields: dict[str, Any] = {}
+        if args.get("description") is not None:
+            fields["description"] = str(args.get("description") or "")[:600]
+        if args.get("subjects") is not None:
+            fields["subjects"] = [str(s).strip()[:80] for s in (args.get("subjects") or []) if str(s).strip()]
+        if not fields:
+            return {"ok": False, "error": "Nothing to update."}
+        return await asyncio.to_thread(svc.update_media, mid, **fields)
+    if name == "vision_teach":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        kind = str(args.get("kind") or "object").strip().lower()
+        name_ = str(args.get("name") or "").strip()
+        if not name_:
+            return {"ok": False, "error": "A name is required."}
+        if kind == "person" and not bool(args.get("authorized")):
+            return {"ok": False, "authorization_required": True,
+                    "error": "Explicit user authorization is required before teaching a person's facial profile."}
+        payloads: list[bytes] = []
+        for raw_path in (args.get("images") or [])[:12]:
+            try:
+                p = _allowed_path(str(raw_path), must_exist=True)
+                if p.is_file() and p.stat().st_size <= 12_000_000:
+                    payloads.append(p.read_bytes())
+            except Exception:
+                continue
+        if kind == "person":
+            if payloads:
+                return await asyncio.to_thread(
+                    svc.enroll_person, name_, payloads, authorized=True,
+                    description=str(args.get("description") or ""),
+                )
+            return await asyncio.to_thread(
+                svc.teach_memory, name_, kind="person", description=str(args.get("description") or ""),
+                aliases=args.get("aliases") or [], authorized=True,
+            )
+        if payloads:
+            return await asyncio.to_thread(
+                svc.teach_object, name_, payloads, category=str(args.get("category") or "custom"),
+                description=str(args.get("description") or ""), aliases=args.get("aliases") or [],
+            )
+        return await asyncio.to_thread(
+            svc.teach_memory, name_, kind="object", description=str(args.get("description") or ""),
+            aliases=args.get("aliases") or [],
+            metadata={"category": str(args.get("category") or "custom")[:80]},
+        )
+    if name == "vision_remember":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        kind = str(args.get("kind") or "object").strip().lower()
+        if kind == "person" and not bool(args.get("authorized")):
+            return {"ok": False, "authorization_required": True,
+                    "error": "Explicit user authorization is required to remember a person's facial profile."}
+        return await asyncio.to_thread(
+            svc.teach_memory, str(args.get("name") or ""), kind=kind,
+            description=str(args.get("description") or ""), aliases=args.get("aliases") or [],
+            authorized=bool(args.get("authorized")),
+        )
+    if name == "vision_identify":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        raw = b""
+        img_path = str(args.get("image_path") or "").strip()
+        if img_path:
+            try:
+                p = _allowed_path(img_path, must_exist=True)
+                raw = p.read_bytes()
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)[:200]}
+        else:
+            frame = svc.pipeline.latest_frame()
+            if frame is not None:
+                import cv2
+
+                ok, enc = cv2.imencode(".jpg", frame)
+                raw = bytes(enc) if ok else b""
+        if not raw:
+            return {"ok": False, "error": "No image or recent camera frame is available."}
+        return await asyncio.to_thread(svc.analyze_identity, raw)
     if name in ("skill_list", "skill_read"):
         from . import extensions
         if name == "skill_list":

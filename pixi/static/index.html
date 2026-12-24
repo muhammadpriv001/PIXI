@@ -519,11 +519,6 @@
           <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12Z"/></svg>
         </button>
         <textarea id="text" rows="1" placeholder="Type to PIXI" title="Enter to send  /  Shift+Enter for a new line"></textarea>
-        <select id="lang" class="lang-select" title="Language">
-          <option value="auto">Auto</option>
-          <option value="en">EN</option>
-          <option value="roman">Roman</option>
-        </select>
         <button class="send-btn" id="send" title="Send">
           <svg viewBox="0 0 24 24"><path d="m3 20 18-8L3 4v6l12 2-12 2Z"/></svg>
         </button>
@@ -636,7 +631,7 @@
           </select>
         </label>
         <label class="field"><span>Language</span>
-          <select id="set-lang">
+          <select id="set-lang" class="lang-select">
             <option value="auto">Auto (detect)</option>
             <option value="en">English</option>
             <option value="roman">Roman Hindi/Urdu</option>
@@ -1149,8 +1144,20 @@
 
   <!-- Top-left HUD panel: horizontal application-section carousel -->
   <nav class="ar-glass ar-menu-carousel" id="ar-menu-carousel" aria-label="Application sections">
+    <button type="button" class="ar-carousel-arrow ar-carousel-prev" data-carousel-nav="prev" title="Previous option" aria-label="Previous option">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m14.5 6-6 6 6 6"/></svg>
+    </button>
     <button type="button" class="ar-menu-item" data-tool="camera" title="Camera View" aria-label="Camera view">
       <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h3l1.4-2h7.2L17 8.5h3v10.2H4Z"/><circle cx="12" cy="13.4" r="3.2"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item" data-tool="capture" title="Capture a photo" aria-label="Capture a photo">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.1" fill="currentColor" stroke="none"/><path d="M12 3.6v2.2M12 18.2v2.2M3.6 12h2.2M18.2 12h2.2"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item ar-menu-record" data-tool="recorder" title="Start / stop recording" aria-label="Recorder">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="2"/><path d="m16 10 5-3v10l-5-3Z"/></svg>
+    </button>
+    <button type="button" class="ar-menu-item" data-tool="media" title="Media selection" aria-label="Media selection">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17 5-5 4 4 3-3 4 4"/></svg>
     </button>
     <button type="button" class="ar-menu-item" data-tool="navigation" title="Route Guidance" aria-label="Route guidance">
       <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 3 3 10.4l7.8 2.8L13.6 21 21 3Z"/></svg>
@@ -1161,7 +1168,10 @@
     <button type="button" class="ar-menu-item" data-tool="phone" title="Connect Mobile Device" aria-label="Connect Mobile Device">
       <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="7" y="2.5" width="10" height="19" rx="2.4"/><path d="M10.5 18.5h3"/></svg>
     </button>
-    <button type="button" class="ar-menu-item" data-tool="exit" title="Exit AR view" aria-label="Exit AR view">
+    <button type="button" class="ar-carousel-arrow ar-carousel-next" data-carousel-nav="next" title="Next option" aria-label="Next option">
+      <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9.5 6 6 6-6 6"/></svg>
+    </button>
+    <button type="button" class="ar-exit-btn" data-tool="exit" title="Back / Exit AR view" aria-label="Back - exit AR view">
       <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 6l-6 6 6 6"/></svg>
     </button>
   </nav>
@@ -1202,7 +1212,7 @@
         <button type="submit" class="ar-command-send">Send</button>
       </div>
     </form>
-    <span class="ar-voice-status" id="ar-voice-status">Hold mic to talk · same OpenCode brain as PIXI</span>
+    <span class="ar-voice-status" id="ar-voice-status">Hold mic to talk to Pixi</span>
   </section>
 
   <!-- Bottom-left HUD pocket: circular compass -->
@@ -1252,6 +1262,20 @@
     </span>
   </div>
 
+  <!-- AR camera previews: centered above the chin HUD (neon-green border, ~1s) -->
+  <div class="ar-preview-layer" aria-live="polite">
+    <div class="ar-shot-preview hidden" id="ar-capture-preview" aria-label="Captured photo preview">
+      <img id="ar-capture-preview-img" alt="Captured photo" />
+    </div>
+    <div class="ar-shot-preview ar-rec-preview hidden" id="ar-recorder-preview" aria-label="Recording preview">
+      <video id="ar-recorder-preview-video" autoplay muted playsinline></video>
+      <img id="ar-recorder-preview-img" alt="Recording preview" />
+      <span class="ar-rec-play" aria-hidden="true">&#9654;</span>
+      <span class="ar-rec-timer"><i class="ar-rec-dot"></i><b id="ar-rec-elapsed">00:00</b></span>
+      <button type="button" class="ar-rec-stop" id="ar-rec-stop-btn" aria-label="Stop recording" title="Stop recording"><i></i></button>
+    </div>
+  </div>
+
   <!-- Bottom-right HUD region: map + application interface -->
   <section class="ar-map-region" id="ar-map-region" aria-label="Map and applications">
     <section class="ar-dest-panel" id="ar-dest-panel" aria-label="Destination search">
@@ -1279,6 +1303,17 @@
       </div>
       <video id="ar-smart-camera" class="ar-smart-camera" playsinline muted autoplay></video>
       <canvas id="ar-smart-overlay" class="ar-smart-overlay" aria-hidden="true"></canvas>
+      <!-- Smart Box media-selection mode (photo / recording viewer) -->
+      <div class="ar-media-view hidden" id="ar-media-view" aria-live="polite">
+        <div class="ar-media-stage" id="ar-media-stage"></div>
+        <button type="button" class="ar-media-arrow prev hidden" id="ar-media-prev" aria-label="Previous media" title="Previous media">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 5-7 7 7 7"/></svg>
+        </button>
+        <button type="button" class="ar-media-arrow next hidden" id="ar-media-next" aria-label="Next media" title="Next media">
+          <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 5 7 7-7 7"/></svg>
+        </button>
+        <div class="ar-media-caption" id="ar-media-caption"></div>
+      </div>
       <div class="ar-smart-status" id="ar-smart-status">Pose idle · Objects idle</div>
       <div class="ar-smart-visionbar" id="ar-smart-visionbar" role="group" aria-label="AR vision controls">
         <button type="button" class="ar-vision-chip on" id="ar-pose-toggle" data-vision-toggle="pose" aria-pressed="true" title="Toggle body tracking">Pose</button>
@@ -1437,10 +1472,12 @@
 <div class="toast-stack" id="toasts"></div>
 <script src="/static/vendor/leaflet/leaflet.js"></script>
 <script type="module" src="/static/world-globe.js?v=12"></script>
-<script src="/static/app.js?v=7.37"></script>
+<script src="/static/vision-core.js?v=1"></script>
+<script src="/static/app.js?v=7.38"></script>
 <script src="/static/pose-metrics.js?v=2"></script>
-<script src="/static/ar.js?v=13"></script>
+<script src="/static/ar.js?v=14"></script>
 <script src="/static/ink.js?v=5.2.1"></script>
+<script src="/static/vision-main-ui.js?v=1"></script>
 </body>
 </html>
 

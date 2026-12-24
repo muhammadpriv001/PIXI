@@ -411,3 +411,60 @@ def safe_roots() -> list[Path]:
         if p not in roots:
             roots.append(p)
     return roots
+
+
+# --------------------------------------------------------------------------- #
+# Visual intelligence (shared camera / real-time vision / media / investigation)
+# --------------------------------------------------------------------------- #
+MEDIA_ROOT = Path(os.environ.get("PIXI_MEDIA_DIR", str(ROOT / "media"))).expanduser()
+EVIDENCE_DIR = DATA / "identity_evidence"
+
+# Sampling and throttling for the real-time vision pipeline.
+VISION_PROCESS_FPS = max(0.2, min(10.0, _env_float("PIXI_VISION_PROCESS_FPS", 2.0)))
+VISION_OBJECT_INTERVAL = max(0.0, _env_float("PIXI_VISION_OBJECT_INTERVAL", 1.0))
+VISION_MOTION_INTERVAL = max(0.0, _env_float("PIXI_VISION_MOTION_INTERVAL", 0.25))
+VISION_CONTEXT_TTL = max(2.0, _env_float("PIXI_VISION_CONTEXT_TTL", 30.0))
+VISION_FRAME_HISTORY = max(2, _env_int("PIXI_VISION_FRAME_HISTORY", 12))
+VISION_OBJECT_MODE = (os.environ.get("PIXI_VISION_OBJECT_MODE", "open_vocabulary") or "open_vocabulary").strip().lower()
+# On-demand camera activation: the assistant's semantic vision router may ask
+# the connected browser to open the shared camera only when a request actually
+# needs live sight, then release it again after an idle period.
+VISION_ON_DEMAND = (
+    os.environ.get("PIXI_VISION_ON_DEMAND", "1").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+VISION_ACTIVATION_TIMEOUT = max(1.0, _env_float("PIXI_VISION_ACTIVATION_TIMEOUT", 7.0))
+VISION_LIVE_FRESH_SEC = max(1.0, _env_float("PIXI_VISION_LIVE_FRESH_SEC", 4.0))
+VISION_ASSISTANT_IDLE_SEC = max(5.0, _env_float("PIXI_VISION_ASSISTANT_IDLE_SEC", 45.0))
+
+# Face identity investigation (public-information fallback). Off for automatic
+# attempts unless explicitly enabled; an explicit user/LLM request can still
+# call the controlled investigation API when a provider key is configured.
+IDENTITY_INVESTIGATION_AUTO = (
+    os.environ.get("PIXI_IDENTITY_INVESTIGATION_AUTO", "0").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+IDENTITY_INVESTIGATION_TTL = max(60.0, _env_float("PIXI_IDENTITY_INVESTIGATION_TTL", 3600.0))
+IDENTITY_INVESTIGATION_MAX_ATTEMPTS = max(1, _env_int("PIXI_IDENTITY_INVESTIGATION_MAX_ATTEMPTS", 2))
+GOOGLE_VISION_API_KEY = (
+    os.environ.get("PIXI_GOOGLE_VISION_API_KEY")
+    or os.environ.get("GOOGLE_VISION_API_KEY")
+    or ""
+).strip()
+IDENTITY_FACE_MIN_PIXELS = max(32, _env_int("PIXI_IDENTITY_FACE_MIN_PIXELS", 72))
+IDENTITY_BLUR_MIN_VAR = _env_float("PIXI_IDENTITY_BLUR_MIN_VAR", 35.0)
+VISION_FACE_INTERVAL = max(0.0, _env_float("PIXI_VISION_FACE_INTERVAL", 0.75))
+VISION_TRACK_TTL = max(0.5, _env_float("PIXI_VISION_TRACK_TTL", 4.0))
+IDENTITY_EVIDENCE_MAX_BYTES = max(4096, _env_int("PIXI_IDENTITY_EVIDENCE_MAX_BYTES", 120_000))
+IDENTITY_INVESTIGATION_TIMEOUT = max(3.0, _env_float("PIXI_IDENTITY_INVESTIGATION_TIMEOUT", 18.0))
+IDENTITY_INVESTIGATION_CORROBORATE_DOMAINS = max(1, _env_int("PIXI_IDENTITY_CORROBORATE_DOMAINS", 2))
+BING_VISUAL_SEARCH_KEY = (
+    os.environ.get("PIXI_BING_VISUAL_SEARCH_KEY")
+    or os.environ.get("BING_VISUAL_SEARCH_KEY")
+    or ""
+).strip()
+SERPAPI_KEY = (
+    os.environ.get("PIXI_SERPAPI_KEY")
+    or os.environ.get("SERPAPI_KEY")
+    or ""
+).strip()
