@@ -24,6 +24,7 @@ import secrets
 import socket
 import threading
 import time
+from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
@@ -216,6 +217,13 @@ async def ar_location() -> dict[str, Any]:
 async def ar_ping() -> dict[str, Any]:
     mark_ar_active()
     return {"ok": True, "ar_mode": True}
+
+
+@router.get("/manager")
+async def ar_manager() -> dict[str, Any]:
+    """Display name of the actual Manager character (never provider/model names)."""
+    info = _ar_manager_name()
+    return {"ok": True, **info}
 
 
 @router.post("/deactivate")
@@ -697,11 +705,13 @@ async def ar_directions(
 _AR_HISTORY: dict[str, list[dict[str, str]]] = {}
 _AR_HISTORY_LOCK = threading.Lock()
 _AR_HISTORY_LIMIT = 16
-_AR_BOX_MODES = ("map", "app", "visual")
+_AR_BOX_MODES = ("map", "app", "visual", "media")
+_AR_SECTIONS = ("camera", "navigation", "apps", "phone")
 _AR_MODE_ALIASES = {
     "navigation": "map", "location": "map", "places": "map", "route": "map", "search": "map",
     "application": "app", "applications": "app", "apps": "app", "clipped": "app", "app_control": "app",
     "visuals": "visual", "visualisation": "visual", "visualization": "visual", "3d": "visual", "scene": "visual",
+    "gallery": "media", "library": "media", "photos": "media", "captures": "media", "recordings": "media",
     "keep": "current", "unchanged": "current", "none": "current", "": "current",
 }
 
@@ -713,19 +723,25 @@ You receive the live AR HUD state and the recent conversation so you can resolve
 follow-ups such as "navigate to the first one", "take me there", "the second cafe",
 "that place", or "navigate to XYZ" using the conversation and the listed nearby places.
 
-The AR box is ONE multipurpose card with exactly three modes:
+The AR box is ONE multipurpose card with exactly four modes:
 - "map": the map, place search, routes, ETA and recenter view.
 - "app": a clipped/embedded Windows application shown inside the box.
 - "visual": a Three.js visual / 3D scene shown inside the box.
+- "media": a saved camera photo or recording shown in the Smart Box. When
+  several matching media items are displayed the Smart Box shows arrows to
+  step through them; a single match has no arrows.
 
 Live AR state (JSON):
 {context_json}
 
 The JSON includes "box_mode" (which mode is active right now), "active_visual"
 (the visual currently loaded in the box, if any) and "visuals" (existing visuals
-with their ids and prompts). Use "box_mode" to understand what the user is
-looking at and to touch ONLY the mode the request needs. Never redo work for a
-mode the request does not change.
+with their ids and prompts). It also includes "section" (which AR HUD carousel
+section is open: camera, navigation, apps or phone), "smart_box" (its mode,
+the currently displayed media list and 1-based selected index) and "preview"
+(whether a capture or recorder preview is visible). Use this state to
+understand what the user is looking at and to touch ONLY the mode/panel the
+request needs. Never redo work for a mode the request does not change.
 
 Recent conversation (oldest to newest):
 {history_text}
@@ -737,7 +753,10 @@ Allowed actions (pick EXACTLY ONE):
 - "cancel": stop/cancel navigation ("stop", "cancel navigation", "end route").
 - "recenter": re-center the map on the user ("recenter", "where am I").
 - "visual": show, create, or edit a Three.js visual in the AR box ("show me a 3D rocket", "make it spin faster", "show the smart glasses visual"). Set "visual_action" to "load" (show an existing visual unchanged), "edit" (change an existing visual), or "new" (create a new scene). Set "visual_id" to the matching existing visual id for load/edit (use "visuals"; when the user says "this/that/the visual" or it is a follow-up, default to the "active_visual" id), and put a clean description in "visual_prompt" (for new: the scene to create; for edit: only the requested change; for load: empty). Set "mode":"visual".
-- "mode": switch the AR box to an existing mode without doing new work ("show the map", "go back to the map", "switch to the app", "show the visual again"). Set "mode" to "map", "app" or "visual".
+- "mode": switch the AR box to an existing mode without doing new work ("show the map", "go back to the map", "switch to the app", "show the visual again", "show my photos"). Set "mode" to "map", "app", "visual" or "media".
+- "capture": take a photo with the shared camera right now ("take a photo", "capture this", "snap a picture"). AR shows the capture preview centered in the HUD, saves the photo to the media library and briefly shows it.
+- "record": start or stop a video recording with the shared camera ("start recording", "stop recording", "record a clip"). Set "record_action" to "start", "stop" or "toggle" (use the current recording state in "recording" from the context to resolve "toggle").
+- "media": show saved photos/recordings in the Smart Box, or step through/select/close the media already shown ("show my photos from today", "show today's recording", "the next one", "previous photo", "open the second one", "show that photo again", "close the photo"). Set "media_action" to "show" (search/display a media list), "next"/"prev" (step through the currently displayed media list), "select" (choose an item in the list by 1-based "media_index"), or "close" (leave media view). Use "media_type" ("image" or "video", empty for any), "media_query" (clean subject/description/date filter) and "media_index" (1-based selection). leave "query"/"place_index" empty/0 for this action.
 - "pc": control the Windows PC or an application ("open Chrome", "take a screenshot", "type hello", "close Notepad", "play music").
 - "chat": anything else, general questions, vague requests or conversation.
 
@@ -746,19 +765,21 @@ Context rules:
 - If the user names a new destination/category not in "nearby_places", set "place_index" to 0 and put the clean place or category in "query".
 - Resolve references through the recent conversation and active query/route. For example, if a previous turn searched for cafes, "ok navigate to the first one" should be action "navigate" with place_index 1 (if nearby_places has cafes); if the first result was only mentioned in conversation, use its name as "query".
 - A new explicit destination or category replaces the old one; do not carry over stale place_index then.
-- For "pc", "chat", "cancel", "mode", "visual" and "recenter", place_index must be 0.
+- For "pc", "chat", "cancel", "capture", "record", "media", "mode", "visual" and "recenter", place_index must be 0.
+- Media follow-ups: "next/previous/that one/the second one/close the photo" refer to the "smart_box" media list and selected index in context. For next/prev/select keep "mode":"media" so the Smart Box stays in media view; for "close" set "mode":"current". If the user asks for media matching a date/subject/type, use media_action "show" with the filter in "media_query" and "media_type", and "mode":"media".
 - Smart-box display rule (important): keep the AR smart box/panel in its current state by default. Do NOT switch the panel just because navigation/search/ETA/cancel/recenter/PC/chat was requested. For those actions, perform the work and update status/state but return mode "current" unless the user explicitly asked to show/switch/open/display a specific panel/mode.
-- Only return mode "map"/"app"/"visual" when the user explicitly asked to show/switch/open that panel, or when showing the panel is genuinely required to complete the requested work (for example a visual request, or an app that must be visibly clipped/controlled in the box).
+- "capture" and "record" act on the HUD preview and shared recorder; they do NOT switch the Smart Box mode unless the user explicitly asked to show a panel too. Use "mode":"current" for those unless a panel was explicitly requested.
+- Only return mode "map"/"app"/"visual"/"media" when the user explicitly asked to show/switch/open that panel, or when showing the panel is genuinely required to complete the requested work (for example a visual request, media browsing, or an app that must be visibly clipped/controlled in the box).
 - If a panel must be shown temporarily for work (e.g. clipping an app to do a task) and the user did not ask to keep it shown, set "restore": true so the UI can return the panel to its previous state after the work.
 
 Return strict JSON only, no markdown, no prose:
-{{"action":"navigate|eta|search|cancel|recenter|visual|mode|pc|chat","mode":"map|app|visual|current","query":"clean place search string or empty","place_index":0,"visual_action":"new|edit|load|","visual_id":"","visual_prompt":"","reply":"short optional confirmation","restore":false,"confidence":0.0}}
+{{"action":"navigate|eta|search|cancel|recenter|visual|mode|capture|record|media|pc|chat","mode":"map|app|visual|media|current","query":"clean place search string or empty","place_index":0,"visual_action":"new|edit|load|","visual_id":"","visual_prompt":"","record_action":"start|stop|toggle|","media_action":"show|next|prev|select|close|","media_type":"image|video|","media_query":"","media_index":0,"reply":"short optional confirmation","restore":false,"confidence":0.0}}
 
 Rules:
 - "query" must be a clean place/category name with filler words removed (e.g. "take me to the nearest coffee shop" -> "coffee shop"; "open Chrome" -> "").
 - Be liberal and context-aware; account for the current location and the current "box_mode" when interpreting places and requests.
 - Use "pc" for any desktop automation/application control request, even vague ones like "open that app" or "clean up my desktop".
-- Use "chat" for normal conversation or requests that are not navigation, PC control, visuals, or mode switching.
+- Use "chat" for normal conversation or requests that are not navigation, PC control, visuals, media, capture/recording, or mode switching.
 - Do not rely on fixed keywords; reason about the user's intent and the current state.
 User utterance: {text}
 """
@@ -814,6 +835,32 @@ def _clean_history(raw: Any, limit: int = _AR_HISTORY_LIMIT) -> list[dict[str, s
     return out[-limit:]
 
 
+def _clean_media_item(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    mid = re.sub(r"[^A-Za-z0-9_-]+", "", str(raw.get("id") or ""))[:40]
+    if not mid:
+        return None
+    mtype = str(raw.get("media_type") or raw.get("type") or "image").strip().lower()
+    if mtype not in ("image", "video"):
+        mtype = "image"
+    subjects = raw.get("subjects")
+    clean_subjects = []
+    if isinstance(subjects, list):
+        clean_subjects = [str(s).strip()[:60] for s in subjects[:8] if str(s).strip()]
+    return {
+        "id": mid,
+        "media_type": mtype,
+        "type": mtype,
+        "created_date": str(raw.get("created_date") or "").strip()[:10],
+        "created_time": str(raw.get("created_time") or "").strip()[:8],
+        "duration": round(float(_parse_float(raw.get("duration")) or 0.0), 2),
+        "description": str(raw.get("description") or "").strip()[:160],
+        "subjects": clean_subjects,
+        "url": f"/api/media/{mid}/file",
+    }
+
+
 def _clean_context(raw: Any) -> dict[str, Any]:
     data = raw if isinstance(raw, dict) else {}
     places: list[dict[str, Any]] = []
@@ -851,6 +898,49 @@ def _clean_context(raw: Any) -> dict[str, Any]:
         vprompt = str(raw_visual.get("prompt") or "").strip()[:240]
         if vid or vprompt:
             active_visual = {"id": vid, "prompt": vprompt}
+    # --- typed HUD context: carousel section, Smart Box media state, preview --- #
+    section = str(
+        data.get("section") or data.get("active_section") or data.get("carousel_mode") or ""
+    ).strip().lower()
+    if section not in _AR_SECTIONS:
+        section = "camera"
+    raw_box = data.get("smart_box") if isinstance(data.get("smart_box"), dict) else {}
+    raw_media = raw_box.get("media") if isinstance(raw_box.get("media"), list) else (
+        raw_box.get("items") if isinstance(raw_box.get("items"), list) else []
+    )
+    media_list = [m for m in (_clean_media_item(it) for it in raw_media[:12]) if m]
+    smart_mode = str(raw_box.get("mode") or box_mode).strip().lower()
+    if smart_mode not in _AR_BOX_MODES:
+        smart_mode = box_mode
+    try:
+        media_index = int(
+            raw_box.get("media_index") or raw_box.get("selected_index")
+            or raw_box.get("index") or 0
+        )
+    except Exception:
+        media_index = 0
+    if media_index < 1 or media_index > len(media_list):
+        media_index = 1 if media_list else 0
+    active_media = media_list[media_index - 1] if 1 <= media_index <= len(media_list) else None
+    raw_preview = data.get("preview") if isinstance(data.get("preview"), dict) else {}
+    preview_kind = str(raw_preview.get("kind") or data.get("preview_kind") or "").strip().lower()
+    if preview_kind not in ("", "capture", "recorder", "media"):
+        preview_kind = ""
+    preview = {
+        "active": bool(raw_preview.get("active") or preview_kind),
+        "kind": preview_kind,
+        "media_type": str(raw_preview.get("media_type") or "").strip().lower()[:12],
+    }
+    rec_state = str(data.get("recording_state") or "").strip().upper()[:20]
+    smart_box = {
+        "mode": smart_mode,
+        "media": media_list,
+        "media_index": media_index,
+        "count": len(media_list),
+        "selected_media": active_media,
+    }
+    if rec_state:
+        smart_box["recording_state"] = rec_state
     return {
         "places": places,
         "last_query": str(data.get("query") or "").strip()[:160],
@@ -858,6 +948,10 @@ def _clean_context(raw: Any) -> dict[str, Any]:
         "active_tool": str(data.get("active_tool") or "").strip()[:40],
         "box_mode": box_mode,
         "visual": active_visual,
+        "section": section,
+        "smart_box": smart_box,
+        "active_media": active_media,
+        "preview": preview,
     }
 
 
@@ -959,15 +1053,22 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         "show_visual": "visual", "generate_visual": "visual", "create_visual": "visual",
         "edit_visual": "visual", "draw": "visual", "scene": "visual",
         "switch": "mode", "switch_mode": "mode", "set_mode": "mode", "box_mode": "mode", "show_mode": "mode",
+        "take_photo": "capture", "photo": "capture", "snapshot": "capture", "take_picture": "capture",
+        "record_video": "record", "recording": "record", "video_record": "record",
+        "media_control": "media", "media_selection": "media", "gallery": "media", "photos": "media",
+        "library": "media", "show_media": "media", "media_show": "media", "media_select": "media",
     }
     action = aliases.get(action, action)
     raw_mode = str(data.get("mode") or "").strip().lower().replace("-", "_")
     mode = _AR_MODE_ALIASES.get(raw_mode, raw_mode)
-    if mode not in ("map", "app", "visual", "current"):
+    if mode not in ("map", "app", "visual", "media", "current"):
         mode = "current"
     if action == "mode" and mode == "current":
         action = "chat"
-    if action not in ("navigate", "eta", "search", "cancel", "recenter", "pc", "chat", "visual", "mode"):
+    if action not in (
+        "navigate", "eta", "search", "cancel", "recenter", "pc", "chat", "visual", "mode",
+        "capture", "record", "media",
+    ):
         return None
     query = str(data.get("query") or "").strip()
     reply = str(data.get("reply") or "").strip()
@@ -979,7 +1080,7 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         place_index = 0
     if place_index < 1:
         place_index = 0
-    if action in ("cancel", "recenter", "pc", "chat", "visual", "mode"):
+    if action in ("cancel", "recenter", "pc", "chat", "visual", "mode", "capture", "record", "media"):
         place_index = 0
     raw_va = str(data.get("visual_action") or data.get("visual_mode") or "").strip().lower().replace("-", "_")
     visual_action = {
@@ -1002,6 +1103,59 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         visual_action = ""
         visual_id = ""
         visual_prompt = ""
+
+    # --- capture / recorder / media selection ------------------------- #
+    raw_ra = str(data.get("record_action") or data.get("recording_action") or "").strip().lower()
+    record_action = {
+        "start": "start", "begin": "start", "on": "start", "record": "start",
+        "stop": "stop", "end": "stop", "finish": "stop", "halt": "stop", "off": "stop",
+        "toggle": "toggle",
+    }.get(raw_ra, "")
+    if action == "record" and record_action not in ("start", "stop", "toggle"):
+        record_action = "toggle"
+    if action != "record":
+        record_action = ""
+    raw_mi = data.get("media_index", data.get("media_item_index", data.get("item_index", 0)))
+    try:
+        media_index = int(float(raw_mi or 0))
+    except Exception:
+        media_index = 0
+    if media_index < 1:
+        media_index = 0
+    raw_ma = str(data.get("media_action") or data.get("gallery_action") or "").strip().lower().replace("-", "_")
+    media_action = {
+        "show": "show", "display": "show", "open": "show", "view": "show", "list": "show",
+        "search": "show", "find": "show", "filter": "show",
+        "next": "next", "forward": "next", "right": "next", "advance": "next",
+        "prev": "prev", "previous": "prev", "back": "prev", "left": "prev", "backward": "prev",
+        "select": "select", "choose": "select", "pick": "select", "open_item": "select",
+        "close": "close", "hide": "close", "dismiss": "close", "exit": "close",
+    }.get(raw_ma, "")
+    if action == "media" and media_action not in ("show", "next", "prev", "select", "close"):
+        media_action = "select" if media_index else "show"
+    if action != "media":
+        media_action = ""
+    raw_mt = str(data.get("media_type") or data.get("media_kind") or "").strip().lower()
+    media_type = {
+        "image": "image", "photo": "image", "picture": "image", "still": "image", "images": "image", "photos": "image",
+        "video": "video", "clip": "video", "recording": "video", "movie": "video", "videos": "video", "recordings": "video",
+    }.get(raw_mt, "")
+    media_query = str(data.get("media_query") or data.get("media_filter") or "").strip()
+    if action == "media":
+        if not media_query and query:
+            media_query = query
+        query = ""
+        if media_action == "close":
+            mode = "current"
+        elif media_action in ("show", "next", "prev", "select"):
+            mode = "media"
+    else:
+        media_action = ""
+        media_index = 0
+        media_type = ""
+        media_query = ""
+    if action in ("capture", "record"):
+        query = ""
     if action == "mode":
         query = ""
     restore = bool(data.get("restore") is True or str(data.get("restore") or "").strip().lower() in ("1", "true", "yes"))
@@ -1017,6 +1171,11 @@ def _normalize_intent(data: dict[str, Any] | None, text: str) -> dict[str, Any] 
         "visual_action": visual_action,
         "visual_id": visual_id,
         "visual_prompt": visual_prompt,
+        "record_action": record_action,
+        "media_action": media_action,
+        "media_index": media_index,
+        "media_type": media_type,
+        "media_query": media_query,
         "restore": restore,
     }
 
@@ -1050,6 +1209,9 @@ async def _classify_with_opencode(
             "box_mode": clean_ctx["box_mode"],
             "active_visual": clean_ctx["visual"],
             "visuals": _visual_gallery_brief(),
+            "section": clean_ctx.get("section") or "camera",
+            "smart_box": clean_ctx.get("smart_box") or {},
+            "preview": clean_ctx.get("preview") or {},
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -1140,6 +1302,56 @@ async def classify_command(
         context=clean_ctx,
     )
     return intent, engine, brain_error, clean_ctx, session_key, merged_history
+
+
+def _resolve_media_date(text: str) -> str:
+    raw = str(text or "").strip().lower()
+    if not raw:
+        return ""
+    m = re.search(r"\b(20\d{2})-(\d{1,2})-(\d{1,2})\b", raw)
+    if m:
+        try:
+            return f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        except Exception:
+            return ""
+    if re.search(r"\byesterday\b", raw):
+        return (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+    if re.search(r"\btoday\b", raw):
+        return datetime.now().strftime("%Y-%m-%d")
+    return ""
+
+
+def _media_public(items: Any, limit: int = 24) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(items, list):
+        return out
+    for raw in items[:limit]:
+        clean = _clean_media_item(raw)
+        if not clean:
+            continue
+        item = dict(clean)
+        try:
+            item["created_at"] = int(raw.get("created_at") or 0)
+            item["duration"] = round(float(raw.get("duration") or 0.0), 2)
+            item["filename"] = str(raw.get("filename") or "")[:160]
+        except Exception:
+            pass
+        out.append(item)
+    return out
+
+
+def _ar_manager_name() -> dict[str, str]:
+    pid = "pixi"
+    name = "Pixi"
+    try:
+        from . import agent
+
+        pid = str(agent.manager_persona_id() or "pixi")
+        p = agent.persona(pid) or {}
+        name = str(p.get("name") or name).strip() or "Pixi"
+    except Exception:
+        pass
+    return {"id": pid, "name": name}
 
 
 async def execute_command(
@@ -1246,21 +1458,163 @@ async def execute_command(
             "engine": engine,
             "brain_error": brain_error,
         }
+    elif action == "capture":
+        result = {
+            "ok": True,
+            "action": "capture",
+            "ar_command": "capture",
+            "mode": intent_mode or "current",
+            "restore": restore,
+            "query": "",
+            "reply": reply or "Capturing a photo.",
+            "engine": engine,
+            "brain_error": brain_error,
+        }
+    elif action == "record":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        rec_snap = svc.camera.recording_snapshot()
+        cur_state = str(rec_snap.get("state") or "IDLE").upper()
+        ra = str(intent.get("record_action") or "toggle").lower()
+        if ra not in ("start", "stop", "toggle"):
+            ra = "toggle"
+        if ra == "toggle":
+            ra = "stop" if cur_state in ("INITIALIZING", "RECORDING", "STOPPING") else "start"
+        active_rec = cur_state in ("INITIALIZING", "RECORDING", "STOPPING")
+        if ra == "start":
+            default_rec_reply = "Recording started." if not active_rec else "Already recording."
+        else:
+            default_rec_reply = "Stopping the recording." if active_rec else "There is no recording in progress."
+        result = {
+            "ok": True,
+            "action": "record",
+            "ar_command": "record_start" if ra == "start" else "record_stop",
+            "record_action": ra,
+            "recording_state": cur_state,
+            "mode": intent_mode or "current",
+            "restore": restore,
+            "query": "",
+            "reply": reply or default_rec_reply,
+            "engine": engine,
+            "brain_error": brain_error,
+        }
+    elif action == "media":
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        svc.ensure_ready()
+        ma = str(intent.get("media_action") or "show").lower()
+        mtype = str(intent.get("media_type") or "")
+        mq = str(intent.get("media_query") or "").strip()
+        box = clean_ctx.get("smart_box") or {}
+        box_media = _media_public(box.get("media") or [])
+        box_index = int(box.get("media_index") or 0)
+        media_items: list[dict[str, Any]] = []
+        out_index = 0
+        if ma == "close":
+            media_items = box_media
+            out_index = 0
+            default_media_reply = "Closing the media view."
+            res_mode = "current"
+        elif ma in ("next", "prev"):
+            if box_media:
+                media_items = box_media
+                base = box_index - 1 if 1 <= box_index <= len(media_items) else 0
+                if ma == "next":
+                    out_index = (base + 1) % len(media_items) + 1
+                else:
+                    out_index = (base - 1) % len(media_items) + 1
+            else:
+                try:
+                    media_items = _media_public(await asyncio.to_thread(svc.list_media, limit=24))
+                except Exception:
+                    media_items = []
+                out_index = 1 if media_items else 0
+            default_media_reply = "Showing the next item." if ma == "next" else "Showing the previous item."
+            res_mode = "media"
+        elif ma == "select":
+            media_items = box_media
+            want = int(intent.get("media_index") or 0)
+            if not media_items:
+                try:
+                    media_items = _media_public(await asyncio.to_thread(svc.list_media, limit=24))
+                except Exception:
+                    media_items = []
+            if media_items:
+                out_index = want if 1 <= want <= len(media_items) else 1
+            default_media_reply = "Showing that item." if out_index else "There is no media to show."
+            res_mode = "media"
+        else:  # show
+            date_str = _resolve_media_date(mq)
+            try:
+                if date_str:
+                    items = await asyncio.to_thread(
+                        svc.list_media, date=date_str, media_type=mtype, limit=24
+                    )
+                else:
+                    items = await asyncio.to_thread(
+                        svc.list_media, media_type=mtype, q=mq, limit=24
+                    )
+            except Exception:
+                items = []
+            media_items = _media_public(items)
+            out_index = 1 if media_items else 0
+            default_media_reply = (
+                f"Showing {len(media_items)} matching media item(s)." if media_items
+                else "I couldn't find any saved media matching that."
+            )
+            res_mode = "media"
+        selected_media = media_items[out_index - 1] if 1 <= out_index <= len(media_items) else None
+        result = {
+            "ok": True,
+            "action": "media",
+            "mode": res_mode,
+            "restore": restore,
+            "media_action": ma,
+            "query": mq,
+            "media_query": mq,
+            "media_type": mtype,
+            "media": media_items,
+            "media_index": out_index,
+            "selected_media": selected_media,
+            "reply": reply or default_media_reply,
+            "engine": engine,
+            "brain_error": brain_error,
+        }
     elif action == "mode":
         target = intent_mode if intent_mode in _AR_BOX_MODES else "map"
         visual_payload = None
+        media_payload = None
+        media_index_out = 0
         if target == "visual":
             active_vid = str((clean_ctx.get("visual") or {}).get("id") or "")
             visual_payload = _load_visual_item(active_vid) if active_vid else None
             if not visual_payload:
                 visual_payload = _load_visual_item("")
+        if target == "media":
+            box_media = _media_public((clean_ctx.get("smart_box") or {}).get("media") or [])
+            if not box_media:
+                try:
+                    from . import visual_intelligence
+
+                    svc = visual_intelligence.get_service()
+                    svc.ensure_ready()
+                    box_media = _media_public(await asyncio.to_thread(svc.list_media, limit=24))
+                except Exception:
+                    box_media = []
+            media_payload = box_media
+            media_index_out = 1 if box_media else 0
         default_reply = {
             "map": "Switching back to the map.",
             "app": "Switching to the app.",
             "visual": "Showing the visual.",
+            "media": "Showing your media." if media_payload else "There is no saved media to show yet.",
         }.get(target, "")
         if target == "visual" and not visual_payload and not reply:
             reply = "There is no visual to show yet. Ask me to create one."
+        if target == "media" and not media_payload and not reply:
+            reply = default_reply
         result = {
             "ok": True,
             "action": "mode",
@@ -1271,6 +1625,9 @@ async def execute_command(
             "engine": engine,
             "brain_error": brain_error,
             "visual": visual_payload,
+            "media": media_payload,
+            "media_index": media_index_out,
+            "media_action": "show" if target == "media" else "",
         }
     elif action == "visual":
         vaction = str(intent.get("visual_action") or "").strip().lower()

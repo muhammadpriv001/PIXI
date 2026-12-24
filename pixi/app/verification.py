@@ -1021,6 +1021,38 @@ def _verify_tool_result(tool: str, args: dict[str, Any], result: Any) -> dict[st
         return _uncertain("External MCP tool effects cannot be independently verified.", method="provider_result")
     if tool == "send_keys":
         return _uncertain("Keystroke delivery cannot be independently confirmed.", method="desktop_engine")
+    if tool == "vision_capture":
+        item = result.get("item") if isinstance(result.get("item"), dict) else {}
+        mid = str(item.get("id") or "")
+        if mid:
+            ok = bool(item.get("url")) and bool(item.get("created_date"))
+            return _combine([_check("media_saved", ok, f"image_id={mid}")], method="media_store")
+        if result.get("requested") or result.get("delivered"):
+            return _uncertain("Capture was requested from the browser camera and may complete asynchronously.", method="event_bus")
+        return _combine([_check("media_saved", False, "no media item was saved")], method="media_store")
+    if tool == "media_library":
+        if str(args.get("action") or "list").lower() == "get":
+            return _combine([_check("media_returned", isinstance(result.get("item"), dict))], method="media_store")
+        return _combine([_check("media_list_returned", isinstance(result.get("items"), list),
+                                f"count={result.get('count', 0)}")], method="media_store")
+    if tool == "media_manage":
+        if str(args.get("action") or "update").lower() == "delete":
+            return _combine([_check("media_deleted", bool(result.get("deleted")))], method="media_store")
+        return _combine([_check("media_updated", isinstance(result.get("item"), dict))], method="media_store")
+    if tool == "vision_teach":
+        ok = isinstance(result.get("memory"), dict) and bool(result.get("ok"))
+        return _combine([_check("visual_memory_saved", ok)], method="memory_store")
+    if tool == "vision_remember":
+        return _combine([_check("visual_memory_saved", isinstance(result.get("memory"), dict))], method="memory_store")
+    if tool == "vision_record":
+        return _uncertain("Recording start/stop is delivered to the browser recorder asynchronously.",
+                         method="event_bus") if result.get("requested") else \
+            _combine([_check("no_active_recording", True)], method="structured_result")
+    if tool in ("vision_status", "vision_context"):
+        return _combine([_check("context_returned", bool(result.get("ok")))], method="structured_result")
+    if tool == "vision_identify":
+        return _combine([_check("identity_result_returned", isinstance(result.get("faces"), list))],
+                        method="structured_result")
     return _uncertain(f"No independent verification is available for '{tool}'.", method="unavailable")
 
 

@@ -82,6 +82,13 @@ def _local_context() -> str:
             parts.append("Proactive notices: " + line)
     except Exception:
         pass
+    try:
+        from . import visual_intelligence
+        vc = visual_intelligence.get_service().context_summary()
+        if vc:
+            parts.append("Live visual intelligence (shared camera):\n" + vc)
+    except Exception:
+        pass
     return "\n\n".join(parts)
 
 
@@ -434,7 +441,36 @@ _PIXI_CONNECTIONS = """PIXI connections and execution capabilities (hard-coded):
    - Coding, files, terminal/PowerShell, web/search, multi-step work, local reminders,
      and general actions not handled directly by the connections above.
 6. Visual session (Vega):
-   - Generates/edits 3D scenes, graphics and interactive visuals."""
+   - Generates/edits 3D scenes, graphics and interactive visuals.
+7. Shared Visual Intelligence (real-time camera, media library, visual memory):
+   - One camera stream and one recording state machine are shared by New Mode,
+     Character Workspace Mode and AR Mode. Capture and recording save photos or
+     clips into the shared media library (media/YYYY/MM/DD/images|videos).
+   - A sampled real-time vision pipeline (throttled, not every raw frame) reuses
+     PIXI's RT-DETR / YOLO-World / ResNet18 taught-object detection, YuNet+SFace
+     local face recognition and motion tracking to provide structured visual
+     context (visible objects, tracked people, movement, scene changes) for the
+     LLM. The shared camera is not kept running: when the live visual context
+     says the camera is idle/stale and your answer needs live sight, reply with
+     exactly [[LOOK]] and PIXI will activate the shared camera on demand, wait
+     for a fresh frame and re-ask you with the refreshed context. Never guess
+     what the camera sees and never claim you cannot see before trying that.
+   - vision_capture takes a photo now; vision_record starts/stops/toggles the
+     shared video recorder; media_library searches saved photos/videos by date,
+     time, type, subject or description; media_manage updates or deletes items.
+   - Visual memory and teaching happen through natural conversation only when
+     the user explicitly asks to learn/remember something: vision_teach trains
+     an object detector or enrolls an authorized facial profile, vision_remember
+     stores a visual fact. Teaching a person's face ALWAYS requires explicit user
+     authorization; never enroll or remember a face without it.
+   - Local face recognition works offline (LOCAL_KNOWN vs UNKNOWN). Unknown
+     faces may be passed to the separate, consent-gated internet identity
+     investigation (visual-search providers). ONLINE_CANDIDATE and
+     ONLINE_CORROBORATED results are never confirmed identities — always say
+     they are unconfirmed leads needing corroboration.
+   - Choose these tools semantically from the user's intent and the live
+     context; never rely on fixed hotwords, and never claim the camera is
+     showing something that is not in the live visual context."""
 
 
 def _system_rules_context(key: str) -> tuple[str, str]:
@@ -1544,9 +1580,9 @@ Decision rules (apply even when the user does not name the service):
 - WHATSAPP = any request to communicate with a person or group on WhatsApp (send/text/message/tell/say/ask a contact or group something, schedule a WhatsApp message, update a WhatsApp group icon/picture, list WhatsApp contacts/groups or scheduled messages, or pick from a contact list). Treat "tell Ali I'll be late", "message Mom I reached home", "ask Sara if she is coming", "say to the family group dinner is at 8", "whatsapp Ali that I reached home" as WHATSAPP even though the word "WhatsApp" is absent. Do NOT confuse with "tell me a joke", "say that again", "text summarization", or "message me the result" (those are CHAT or TASK).
 - SPOTIFY = playback/music control (play, pause, resume, next, previous, loop/repeat, shuffle, play a playlist/song/artist/album, stop the music), including implicit commands like "put on the Zd playlist", "repeat this song", "skip this track".
 - PC_CONTROL = wants something done on the Windows desktop through GUI/screen control: open/launch/switch/close apps, click, type, scroll, drag, keyboard shortcuts, change system settings (volume/brightness/wifi/bluetooth), look at the screen, operate another app's window.
-- TASK = an action/result not covered directly above: coding, files/folders, terminal commands, web searches/research, writing/editing content, local reminders/notes, multi-step work via opencode.
+- TASK = an action/result not covered directly above: coding, files/folders, terminal commands, web searches/research, writing/editing content, local reminders/notes, multi-step work via opencode; ALSO camera actions (taking a photo, starting/stopping a recording), finding/showing saved photos or recordings in the media library, and learning/remembering objects or authorized people from what the camera sees (use the shared Visual Intelligence tools/capabilities for those).
 - CHAT = normal conversation, greeting, opinion, explanation, general question, or discussion with no requested action.
-- VISUAL = the user wants to generate/create/edit/draw/visualize a 3D scene, visual, or graphic.
+- VISUAL = the user wants to generate/create/edit/draw/visualize a 3D scene, visual, or graphic (not camera capture, recording or saved-media browsing).
 
 If a message mixes several things, choose the main requested outcome. Never explain; reply with only the single category word."""
 
@@ -1554,7 +1590,7 @@ If a message mixes several things, choose the main requested outcome. Never expl
 _DECIDER_VERSION_KEY = "opencode_decider_rules_version"
 # Bump when _DECIDER_RULES / _PIXI_CONNECTIONS change so the stored opencode
 # decider session is discarded and re-primed with the new hard-coded brain.
-_DECIDER_RULES_VERSION = "2026-12-v3-group-icon"
+_DECIDER_RULES_VERSION = "2026-12-v4-visual-intelligence"
 
 
 def _decider_session_id() -> str:
@@ -2357,6 +2393,48 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         # Desktop automation goes through Freefall (Agent S3 only as legacy fallback).
         await _run_character_task_pc_control(rec, task, name, requested_by)
         return
+
+    # Fast semantic camera-action path: capture/record/status requests should
+    # execute immediately without the slow OpenCode prompt round trip.
+    fast = await _maybe_fast_camera_tool(task, target, source="task")
+    if fast:
+        _CHAR_BUSY[pid] = True
+        rec["status"] = "running"
+        rec["started_at"] = _task_now()
+        rec["engine"] = "camera_tool"
+        rec["model"] = str(fast.get("model") or rec.get("model") or "")
+        _task_step(rec, f"{name} is handling the camera action now.", "running")
+        try:
+            await _emit_task(rec, "started")
+            reply = str(fast.get("reply") or "Done.").strip()
+            err = str(fast.get("error") or "")
+            if reply:
+                try:
+                    await _add("assistant", reply, pid)
+                except Exception:
+                    pass
+            rec["reply"] = reply
+            rec["error"] = err
+            rec["status"] = "done" if not err else "failed"
+            rec["finished_at"] = _task_now()
+            rec["updated_at"] = rec["finished_at"]
+            _task_step(rec, "Task complete." if not err else "Task failed.", rec["status"])
+            _save_task(rec)
+            await _emit_task(rec, "done")
+            if not err:
+                await _notify_task_completion(rec, True)
+            else:
+                await _notify_task_completion(rec, False)
+        finally:
+            q = _CHAR_QUEUES.get(pid)
+            if q and not q.empty():
+                nxt = q.get_nowait()
+                _CHAR_BUSY[pid] = True
+                asyncio.create_task(_run_character_task(nxt))
+            else:
+                _CHAR_BUSY[pid] = False
+        return
+
     sid = _opencode_session_id(pid)
     ctx = await _maybe_context(task, pid)
     bundle = load_session_bundle(f"character:{pid}")
@@ -2373,7 +2451,8 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         "and then give the concrete result. Be concise and clear.\n\n"
         f"Assigned by: {requested_by}\n"
         f"Task: {task}\n"
-        f"[Context: {ctx}]"
+        f"[Context: {ctx}]\n\n"
+        f"{_VISION_LOOK_RULE}"
     )
     _CHAR_BUSY[pid] = True
     rec["status"] = "running"
@@ -2390,6 +2469,7 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         max_attempts = 4  # initial + 3 automatic continuations for long tasks
         result: dict[str, Any] = {"ok": False, "error": "no attempt"}
         rec_id = str(rec.get("id") or "")
+        vision_retried = False
         for attempt in range(1, max_attempts + 1):
             if rec_id and rec_id in _PREEMPTED_TASKS:
                 rec["status"] = "cancelled"
@@ -2434,8 +2514,46 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
                 rec["reply"] = rec.get("reply") or "Stopped before finishing because you gave new input."
                 break
 
+            raw_task_out = str(result.get("output") or "") if result.get("ok") else ""
+            if raw_task_out and _VISION_LOOK_RE.search(raw_task_out) and not vision_retried:
+                vision_retried = True
+                if bool(getattr(config, "VISION_ON_DEMAND", True)):
+                    _task_step(rec, "Activating the shared camera to look.", "running")
+                    await _emit_task(rec, "progress")
+                    live_res = await _activate_live_camera("main")
+                    ctx = await _maybe_context(task, pid)
+                    if live_res.get("ok"):
+                        look_note = (
+                            "Live camera check: the shared camera was just activated and fresh live visual "
+                            "context is included above. Complete the task now; do not output [[LOOK]] again."
+                        )
+                    else:
+                        look_note = (
+                            "Live camera check: the shared camera could not be activated ("
+                            + str(live_res.get("error") or "unknown error")[:200]
+                            + "). Report honestly that you cannot see through the camera right now; "
+                            "do not output [[LOOK]] again."
+                        )
+                else:
+                    look_note = "On-demand camera activation is disabled. Report honestly that you cannot see through the camera right now."
+                result = await _run_opencode_prompt(
+                    prompt + f"\n\n[Refreshed Context: {ctx}]\n\n{look_note}",
+                    cwd=str(config.ROOT.parent),
+                    session_id=sid,
+                    session_key=f"opencode_session_{pid}",
+                    continue_last=False,
+                )
+                sid = _opencode_session_id(pid) or sid
+                if result.get("preempted") or (rec_id and rec_id in _PREEMPTED_TASKS):
+                    rec["status"] = "cancelled"
+                    rec["error"] = "preempted"
+                    rec["reply"] = rec.get("reply") or "Stopped before finishing because you gave new input."
+                    break
+
             if result.get("ok") and (result.get("output") or "").strip():
-                reply = (result.get("output") or "").strip()
+                reply = _VISION_LOOK_RE.sub("", result.get("output") or "").strip()
+                if not reply:
+                    reply = "I couldn't get a live view from the shared camera right now."
                 ok = True
                 rec["reply"] = reply
                 rec["model"] = str(result.get("model") or "")
@@ -2720,7 +2838,8 @@ async def _enqueue_character_task(target: dict[str, Any], task: str, requested_b
     return {"status": "started", "task": _task_snapshot(rec)}
 
 
-async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[str, Any]]) -> dict[str, Any]:
+async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[str, Any]],
+                           extra_note: str = "") -> dict[str, Any]:
     roster_lines = []
     for p in roster:
         pid = str(p.get("id"))
@@ -2729,6 +2848,7 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
     dir_key = f"opencode_director_session_{main.get('id') or 'pixi'}"
     dir_bundle = load_session_bundle(f"director:{main.get('id') or 'pixi'}")
     team_txt = _manager_team_context()
+    dir_ctx = await _maybe_context(text, str(main.get("id") or "pixi"))
     prompt = (
         (f"Session rules/context (from saved session files):\n{dir_bundle}\n\n" if dir_bundle else "")
         + f"You are {main.get('name','Pixi')}, the manager character in PIXI. "
@@ -2746,7 +2866,10 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
         f"{_PIXI_CONNECTIONS}\n\n"
         f"Team (available workers, not you):\n{roster_txt}\n\n"
         f"User message: {text}\n"
-        "JSON:"
+        f"[Context: {dir_ctx}]\n\n"
+        f"{_VISION_LOOK_RULE}"
+        + (f"\n\n{extra_note}" if extra_note else "")
+        + "\nJSON:"
     )
     # director uses its own stable session
     sid = (db.get_setting(dir_key, "") or "").strip()
@@ -2774,6 +2897,151 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
     return {"action": "reply", "target": "", "task": text, "reply": clean or "Okay."}
 
 
+_VISION_LOOK_RULE = (
+    "Live camera control: the shared camera is OFF unless the live visual context above shows fresh frames. "
+    "If the user asks about their current surroundings or anything that requires seeing through the camera right now "
+    "(and the live visual context is missing, stale, or says the camera is idle), do NOT guess and do NOT say you "
+    "cannot see: reply with exactly [[LOOK]] and nothing else. PIXI will activate the shared camera on demand for "
+    "this request and re-ask you with fresh live visual context. Never output [[LOOK]] when fresh live visual "
+    "context already answers the question, for general conversation, for saved media/history, or when the user "
+    "will provide an image themselves."
+)
+
+
+_VISION_LOOK_RE = re.compile(r"\[\[\s*LOOK\s*\]\]", re.IGNORECASE)
+
+# ---------------------------------------------------------------------------
+# Fast direct camera action dispatch (semantic tool selection, no OpenCode).
+# ---------------------------------------------------------------------------
+_FAST_CAMERA_TOOL_NAMES = {"vision_capture", "vision_record", "vision_status"}
+_FAST_CAMERA_TOOLS = [
+    t for t in tools.TOOLS
+    if isinstance(t, dict) and (t.get("function") or {}).get("name") in _FAST_CAMERA_TOOL_NAMES
+]
+_FAST_CAMERA_ROUTER_SYSTEM = (
+    "You are PIXI's internal camera-action router. "
+    "Decide whether the user's message is explicitly asking PIXI to perform a camera action right now. "
+    "Available actions: vision_capture (take/snap/capture a photo now), "
+    "vision_record (start/stop/toggle video recording now), "
+    "vision_status (report camera/recording state). "
+    "Call at most one tool only when the request is a clear actionable camera command for PIXI to execute now. "
+    "Do NOT call any tool for normal conversation, greetings, hypotheticals, questions about saved media/library/photos/videos, "
+    "requests to analyze or describe what is visible (those need live visual reasoning, not capture/record), "
+    "or any request that is not an immediate camera capture/record/status action. "
+    "If no tool applies, reply with an empty message."
+)
+
+
+def _fast_camera_result_message(name: str, args: dict[str, Any], result: dict[str, Any]) -> str:
+    if name == "vision_capture":
+        item = result.get("item") if isinstance(result.get("item"), dict) else {}
+        if result.get("ok") and item.get("id"):
+            return f"Captured a photo and saved it to the media library (#{item.get('id')})."
+        if result.get("requested") or result.get("delivered"):
+            return "Capturing a photo now."
+        return str(result.get("error") or "I couldn't capture a photo right now.")
+    if name == "vision_record":
+        act = str(args.get("action") or "toggle").lower()
+        rec = result.get("recording") if isinstance(result.get("recording"), dict) else {}
+        state = str(rec.get("state") or "").upper()
+        if act == "start" or state in ("INITIALIZING", "RECORDING"):
+            return "Starting video recording now."
+        if act == "stop" or state in ("STOPPING", "PROCESSING"):
+            return "Stopping the recording now."
+        if result.get("requested") or result.get("delivered"):
+            return "Updated the recording."
+        return str(result.get("reply") or result.get("error") or "I couldn't control the recording right now.")
+    if name == "vision_status":
+        cam = result.get("camera") if isinstance(result.get("camera"), dict) else {}
+        rec = result.get("recording") if isinstance(result.get("recording"), dict) else {}
+        cstate = str(cam.get("status") or "unknown")
+        rstate = str(rec.get("state") or "IDLE")
+        return f"Camera is {cstate}. Recording state: {rstate}."
+    return str(result.get("reply") or result.get("error") or "Done.")
+
+
+async def _maybe_fast_camera_tool(text: str, persona: dict[str, Any], *, source: str = "chat") -> dict[str, Any] | None:
+    """Fast semantic camera-action execution.
+
+    Uses a small LLM tool-call decision (no keyword routing) and executes the
+    selected camera tool directly, avoiding the slower OpenCode chat round trip
+    for simple capture/record commands.
+    """
+    msg = (text or "").strip()
+    if not msg or not grok.available("fast"):
+        return None
+    try:
+        decision = await asyncio.wait_for(
+            grok.complete_chain(
+                [
+                    {"role": "system", "content": _FAST_CAMERA_ROUTER_SYSTEM},
+                    {"role": "user", "content": msg[:1200]},
+                ],
+                tools=_FAST_CAMERA_TOOLS,
+                temperature=0,
+                max_tokens=180,
+                profile="fast",
+            ),
+            timeout=12,
+        )
+    except Exception:
+        return None
+
+    calls = decision.get("tool_calls") or []
+    if not calls:
+        return None
+    call = calls[0] if isinstance(calls[0], dict) else {}
+    name = str(call.get("name") or "").strip()
+    if name not in _FAST_CAMERA_TOOL_NAMES:
+        return None
+    raw_args = call.get("arguments")
+    args: dict[str, Any] = {}
+    if isinstance(raw_args, dict):
+        args = raw_args
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                args = parsed
+        except Exception:
+            args = {}
+
+    persona_id = str((persona or {}).get("id") or "pixi")
+    try:
+        result = await asyncio.wait_for(
+            tools.execute(name, args, persona_id=persona_id, auto_approve=True),
+            timeout=20,
+        )
+    except Exception as exc:
+        result = {"ok": False, "error": str(exc)[:300]}
+
+    reply = _fast_camera_result_message(name, args, result if isinstance(result, dict) else {})
+    reply = str(reply or "Done.").strip()
+    return {
+        "reply": reply,
+        "persona": persona,
+        "persona_id": persona_id,
+        "tools": [name],
+        "model": str(decision.get("model") or decision.get("route") or "groq"),
+        "error": "" if (isinstance(result, dict) and result.get("ok")) else str((result or {}).get("error") or ""),
+        "result": result,
+        "fast_camera_action": True,
+        "source": source,
+    }
+
+
+async def _activate_live_camera(source_env: str = "main") -> dict[str, Any]:
+    """Let the assistant open the shared browser camera on demand for live sight."""
+    try:
+        from . import visual_intelligence
+
+        svc = visual_intelligence.get_service()
+        svc.ensure_ready()
+        return await svc.ensure_live(source_env=source_env)
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:200]}
+
+
 async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: bool = False,
                            route: str = "", profile: str = "") -> dict[str, Any]:
     """A single character (manager small-talk or a directly-addressed teammate) replies."""
@@ -2781,6 +3049,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     name = str(main.get("name") or pid)
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
     ctx = await _maybe_context(text, pid)
+    vision_look_re = _VISION_LOOK_RE
     try:
         hist = memory.history(pid, limit=6)
         hist_lines = []
@@ -2795,31 +3064,36 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     except Exception:
         history_txt = ""
     team_txt = _manager_team_context()
-    if manager_chat:
-        prompt = (
-            f"You are {name}, the manager character in PIXI on the user's Windows PC.\n"
-            f"Role: {main.get('role','')}\n"
-            f"Persona: {main.get('system_prompt','')}\n"
-            f"Skillset: {main.get('skillset','')}\n\n"
-            "Reply to the user naturally and concisely in your own voice and persona. "
-            "If the user refers back to something a teammate did or reported, use the teammate task outputs below as context; do not invent results. "
-            "Memory items marked AI-inferred are unconfirmed; never present them as established user facts. "
-            "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
-            f"{team_txt}{history_txt}User message: {text}\n[Context: {ctx}]"
-        )
-    else:
-        prompt = (
-            f"You are {name}, a character in PIXI on the user's Windows PC.\n"
-            f"Role: {main.get('role','')}\n"
-            f"Persona: {main.get('system_prompt','')}\n"
-            f"Skillset: {main.get('skillset','')}\n\n"
-            "The user is talking directly to you, not through the manager. Reply in your own voice and persona. "
-            "If they ask you to do something, do it yourself with available tools/commands and report back. "
-            "Do not delegate to other characters. "
-            "Memory items marked AI-inferred are unconfirmed; never present them as established user facts. "
-            "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
-            f"{history_txt}User message: {text}\n[Context: {ctx}]"
-        )
+
+    def build_prompt(context_text: str, extra_note: str = "") -> str:
+        if manager_chat:
+            base = (
+                f"You are {name}, the manager character in PIXI on the user's Windows PC.\n"
+                f"Role: {main.get('role','')}\n"
+                f"Persona: {main.get('system_prompt','')}\n"
+                f"Skillset: {main.get('skillset','')}\n\n"
+                "Reply to the user naturally and concisely in your own voice and persona. "
+                "If the user refers back to something a teammate did or reported, use the teammate task outputs below as context; do not invent results. "
+                "Memory items marked AI-inferred are unconfirmed; never present them as established user facts. "
+                "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
+                f"{team_txt}{history_txt}User message: {text}\n[Context: {context_text}]\n\n{_VISION_LOOK_RULE}"
+            )
+        else:
+            base = (
+                f"You are {name}, a character in PIXI on the user's Windows PC.\n"
+                f"Role: {main.get('role','')}\n"
+                f"Persona: {main.get('system_prompt','')}\n"
+                f"Skillset: {main.get('skillset','')}\n\n"
+                "The user is talking directly to you, not through the manager. Reply in your own voice and persona. "
+                "If they ask you to do something, do it yourself with available tools/commands and report back. "
+                "Do not delegate to other characters. "
+                "Memory items marked AI-inferred are unconfirmed; never present them as established user facts. "
+                "Do NOT read or modify PIXI's code or this project's source files unless the user explicitly asks to change PIXI/code.\n\n"
+                f"{history_txt}User message: {text}\n[Context: {context_text}]\n\n{_VISION_LOOK_RULE}"
+            )
+        if extra_note:
+            base += f"\n\n{extra_note}"
+        return base
 
     # Show progress in GUI like assigned tasks (instead of only chat loading dots).
     now_ts = _task_now()
@@ -2843,31 +3117,83 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     preempted = False
     rec_id = str(rec.get("id") or "")
     try:
-        if use_pc_control:
+        fast = None
+        if not use_pc_control:
+            fast = await _maybe_fast_camera_tool(text, main, source="chat")
+        if fast:
+            reply = str(fast.get("reply") or "").strip()
+            model_used = str(fast.get("model") or model_used)
+            error = str(fast.get("error") or "")
+            result = dict(fast)
+        elif use_pc_control:
             res = await _run_pc_control(rec, text, name)
             reply = res.get("reply") or ""
             model_used = res.get("model") or model_used
             error = res.get("error") or ""
             preempted = bool(rec_id and rec_id in _PREEMPTED_TASKS)
         else:
-            result = await _run_opencode_prompt(
-                prompt,
-                cwd=str(config.ROOT.parent),
-                session_id=_opencode_session_id(pid),
-                session_key=f"opencode_session_{pid}",
-                continue_last=False,
-                direct_fallback=True,
-                prefer_direct=True,
-                profile=profile,
-            )
-            preempted = bool(result.get("preempted") or (rec_id and rec_id in _PREEMPTED_TASKS))
-            if result.get("ok") and (result.get("output") or "").strip():
-                reply = (result.get("output") or "").strip()
-                model_used = str(result.get("model") or model_used)
-            else:
+            prompt = build_prompt(ctx)
+            result: dict[str, Any] = {}
+            reply = ""
+            for attempt in range(2):
+                result = await _run_opencode_prompt(
+                    prompt,
+                    cwd=str(config.ROOT.parent),
+                    session_id=_opencode_session_id(pid),
+                    session_key=f"opencode_session_{pid}",
+                    continue_last=False,
+                    direct_fallback=True,
+                    prefer_direct=True,
+                    profile=profile,
+                )
+                preempted = bool(result.get("preempted") or (rec_id and rec_id in _PREEMPTED_TASKS))
+                if preempted:
+                    break
+                raw_out = str(result.get("output") or "").strip() if result.get("ok") else ""
+                # The LLM itself decides it needs live sight; PIXI activates the
+                # shared camera on demand, waits for a fresh frame, then re-asks.
+                if raw_out and vision_look_re.search(raw_out):
+                    if attempt == 0 and bool(getattr(config, "VISION_ON_DEMAND", True)):
+                        _task_step(rec, "Activating the shared camera to look.", "running")
+                        await _emit_task(rec, "progress")
+                        live_res: dict[str, Any]
+                        try:
+                            live_res = await _activate_live_camera("main")
+                        except Exception as exc:
+                            live_res = {"ok": False, "error": str(exc)[:200]}
+                        ctx = await _maybe_context(text, pid)
+                        if live_res.get("ok"):
+                            note = (
+                                "Live camera check: the shared camera was just activated and fresh live "
+                                "visual context is included above. Answer the user's message now; do not "
+                                "output [[LOOK]] again."
+                            )
+                        else:
+                            note = (
+                                "Live camera check: the shared camera could not be activated ("
+                                + str(live_res.get("error") or "unknown error")[:200]
+                                + "). Tell the user briefly and honestly that you cannot see through the "
+                                "camera right now; do not output [[LOOK]] again."
+                            )
+                        prompt = build_prompt(ctx, note)
+                        reply = ""
+                        continue
+                    # Still asking to look on the second pass (or on-demand disabled).
+                    err_msg = "Live camera view is unavailable right now."
+                    if attempt == 0:
+                        err_msg = "On-demand camera activation is disabled."
+                    reply = "I couldn't get a live view from the shared camera right now."
+                    error = err_msg
+                    result = {**result, "ok": False, "error": err_msg, "output": reply}
+                    break
+                if raw_out:
+                    reply = vision_look_re.sub("", raw_out).strip()
+                    model_used = str(result.get("model") or model_used)
+                    break
                 detail = str(result.get("stderr") or result.get("error") or "unknown error")
                 reply = f"I hit an OpenCode error: {detail[:500]}"
                 error = detail[:500]
+                break
     except Exception as exc:
         reply = f"I hit an OpenCode error: {str(exc)[:500]}"
         error = str(exc)[:500]
@@ -2905,7 +3231,8 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
                 "persona_id": pid, "tools": [], "model": model_used,
                 "error": "preempted", "preempted": True, "task_id": rec["id"]}
 
-    await _add("assistant", reply, pid)
+    if reply:
+        await _add("assistant", reply, pid)
     rec["reply"] = reply
     rec["model"] = model_used
     rec["error"] = error
@@ -2914,7 +3241,12 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     rec["updated_at"] = _task_now()
     _task_step(rec, "Reply ready." if not error else "Reply failed.", rec["status"])
     await _emit_task(rec, "done")
-    return {"reply": reply, "persona": main, "persona_id": pid, "tools": [], "model": model_used, "error": error}
+    tools_used = list((result or {}).get("tools") or []) if isinstance(result, dict) else []
+    out = {"reply": reply, "persona": main, "persona_id": pid, "tools": tools_used, "model": model_used, "error": error}
+    if isinstance(result, dict) and result.get("fast_camera_action"):
+        out["fast_camera_action"] = True
+        out["result"] = result.get("result")
+    return out
 
 
 async def respond(text: str, persona_id: str | None = None,
@@ -3124,6 +3456,14 @@ async def respond(text: str, persona_id: str | None = None,
         }
         return await _finalize_external(result, "spotify", "media")
 
+    # Fast semantic camera-action dispatch (capture/record/status). This avoids
+    # slow OpenCode/LOOK round trips for actionable camera commands while still
+    # using LLM tool selection (no keyword routing).
+    if route_hint not in ("whatsapp", "spotify") and not (decision or {}).get("needs_clarification"):
+        fast_cam = await _maybe_fast_camera_tool(text, main, source="respond")
+        if fast_cam:
+            return await _finalize_external(fast_cam, str((fast_cam.get("tools") or ["vision_capture"])[0]), "vision")
+
     # Categories the orchestrator coordinates directly (memory, environment,
     # research, AR, desktop control, and composite multi-step plans).
     if decision and orchestrator.should_execute_directly(decision):
@@ -3189,6 +3529,32 @@ async def respond(text: str, persona_id: str | None = None,
         director_decision = await _director_decide(main, text, workers)
     except Exception:
         director_decision = {"action": "reply", "target": "", "task": text, "reply": ""}
+
+    # The manager/director may decide on its own that answering needs live
+    # sight. It replies [[LOOK]]; PIXI activates the shared camera on demand,
+    # waits for a fresh frame and asks again with the refreshed context.
+    if (str(director_decision.get("action") or "").lower() == "reply"
+            and _VISION_LOOK_RE.search(str(director_decision.get("reply") or ""))):
+        if bool(getattr(config, "VISION_ON_DEMAND", True)):
+            live_res = await _activate_live_camera("main")
+            if live_res.get("ok"):
+                look_note = (
+                    "Live camera check: the shared camera was just activated and fresh live visual "
+                    "context is included above. Answer the user's message now; do not output [[LOOK]] again."
+                )
+            else:
+                look_note = (
+                    "Live camera check: the shared camera could not be activated ("
+                    + str(live_res.get("error") or "unknown error")[:200]
+                    + "). Tell the user briefly and honestly that you cannot see through the camera "
+                    "right now; do not output [[LOOK]] again."
+                )
+            try:
+                director_decision = await _director_decide(main, text, workers, extra_note=look_note)
+            except Exception:
+                pass
+        if _VISION_LOOK_RE.search(str(director_decision.get("reply") or "")):
+            director_decision["reply"] = "I couldn't get a live view from the shared camera right now."
 
     action = str(director_decision.get("action") or "reply").lower().strip()
     target_id = str(director_decision.get("target") or "").strip().lower()

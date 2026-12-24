@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-8.0.1-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-8.1.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -403,7 +403,8 @@ sequenceDiagram
 | **App ribbon & embedding** | Launch desktop apps directly inside the "Your World" app box (New mode), the rendered office floor (Character Workspace), or the AR map card; smooth morph to half-screen width, native window clipping, maximize/close controls, UWP fallback, and a curated app list. Automation opens apps from their ribbon entry, embeds them in the active mode's app area when possible, and clamps Freefall input to the rendered app-area bounds in all three modes. |
 | **Whole-PC control** | [Freefall](https://github.com/walidboulanouar/freefall) (MIT, by the Freefall authors and contributors) drives mouse and keyboard inside the opened app window only, with a breathing screen border + Drop cursor overlay. Agent S3 is a legacy fallback when Freefall is unavailable. |
 | **Action safety, verification & audit** | Allow/ask/deny policy with explicit risk categories (`read_only`, `reversible`, `destructive`, `security_sensitive`, `financial_external`, `system_modification`), independent post-action verification (success is never reported without verified evidence), fingerprint-bound single-use expiring approvals with PIN/typed-phrase confirmation for high-risk actions, redacted SQLite audit trail (schema v4), and voice replay rejection. |
-| **AR / VR HUD** | Full-window AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, always-on circular map at bottom-left, navigation-only destination type-ahead, center navigation cue, compass, chin visual-source dropup, PC app dock, voice command, and phone sensor/camera pairing. The main backdrop defaults to completely transparent; the bottom-right smart box defaults to a live camera view with its own camera-device dropdown and can also host a clipped app or in-box Three.js visual. |
+| **AR / VR HUD** | Full-window AR cockpit with HUD frame, section menu, clock/weather, route metrics, chat panel with clickable location pills, always-on circular map at bottom-left, navigation-only destination type-ahead, center navigation cue, compass, chin visual-source dropup, PC app dock, voice command, and phone sensor/camera pairing. The main backdrop defaults to completely transparent; the bottom-right smart box defaults to a live camera view with its own camera-device dropdown and can host a clipped app, an in-box Three.js visual, or the saved Media Library viewer. |
+| **Visual Intelligence & Media Library** | One shared real-time camera service across New Mode, Character Workspace and AR (continuous sampled frames → throttled on-device object/face/motion analysis → structured visual context for the LLM, never keyword commands). Manual **Capture** and **Record** buttons save photos/recordings into the shared, date-foldered, git-ignored Media Library (`pixi/media/YYYY/MM/DD/images|videos`, SQLite metadata) and embed them in chat without ever auto-sending them to the Manager. Includes the shared recording state machine and morphing timer badge, a filterable media manager (date/type/text/subject), camera-device selection shared by all views, natural-language visual teaching/memory with authorization gates, and a separate opt-in, consent-gated internet identity investigation for locally unknown faces that never presents candidates as confirmed. The camera is **activated autonomously on demand**: when a request needs live sight the assistant itself requests the shared camera, waits for a fresh sampled frame, answers with that live context and releases the camera after an idle window (capture/recording also open the camera without a manual preview). |
 | **AR navigation backend** | Distance-ordered nearby search (Photon, MapTiler, Nominatim, Overpass), OSRM bicycle routing with turn steps, IP location fallback, mode-aware OpenCode command brain with session history and nearby-place resolution, in-box visual create/edit/load jobs, Whisper voice transcription, and a local LAN phone relay on port `8767`. |
 | **Embedded app clipping** | Every mode (New, Character Workspace, AR) embeds apps with native `SetParent` window clipping inside that mode's rendered application area; AR no longer uses a separate DWM thumbnail/source window. |
 | **WhatsApp** | Listen to the `PIXI` group, send messages/contacts, schedule messages, and receive replies back in the group. |
@@ -423,14 +424,15 @@ designed both for a desktop webcam and for smart glasses or a phone link.
 
 | Region | What it does |
 | --- | --- |
-| **Top-left menu** | Camera View, Navigation, PC Applications, Connect Mobile Device and gold Exit AR. Tilted, borderless takeoff/takedown styling. |
+| **Top-left menu** | Scrollable AR carousel (Camera, Capture, Recorder, Media, Navigation, Apps, Phone) with arrows/drag/wheel; shows a 5-item window and loops. Back/Exit is a separate pinned control on the right of the carousel bar (not a scrollable option). |
 | **Top-center** | Local time and weather from PIXI's clock/weather data. |
 | **Top-right** | Current-section badge (icon + label) and far-right route metrics: distance, ETA, duration, status. |
 | **Left chat panel** | Same PIXI/OpenCode brain; full untruncated multi-paragraph replies, history, location pills that focus map pins, text input and hold-to-talk mic. |
 | **Bottom-left circular map** | Always-on Leaflet map clipped into a circle (old compass pocket) at a slightly zoomed-out default level. Navigation dots, place and route markers, search results and live map updates render inside it and stay visible in every section and box mode. |
 | **Bottom-right compass** | Rotating compass dial, needle, heading degrees and cardinal direction driven by device orientation, phone compass or manual aim. |
 | **Bottom-center chin** | Upward-opening visual-source dropup: completely transparent (smart glasses), webcams, Phone sensors (GPS + compass) and Phone camera + sensors. Phone sensors drive GPS and heading automatically whenever a phone is connected, even if another visual source is selected. |
-| **Bottom-right smart box** | Defaults to a live camera view with a camera-device dropdown in its header (cameras only, no transparent option). Switches to the **app** dock / clipped embedded application or an **in-box visual** (interactive Three.js visual with title bar and back-to-map button); in Navigation without an active route the same region shows the destination type-ahead panel. |
+| **Bottom-right smart box** | Defaults to a live camera view with a camera-device dropdown in its header (cameras only, no transparent option). Switches to the **app** dock / clipped embedded application, an **in-box visual** (interactive Three.js visual with title bar and back-to-map button), or **media selection** (photos/recordings viewer with prev/next arrows shown only when several items match). In Navigation without an active route the same region shows the destination type-ahead panel. |
+| **Carousel Capture / Recorder / Media** | The section carousel also exposes Capture and Recorder buttons plus Media selection. Capture shows a neon-green preview centered above the chin for ~1s; Recorder shows the first frame with a play symbol for ~1s and then a compact timer + stop pill; Media opens the right-side Smart Box viewer. Command status lines use the real Manager persona name ("`<Manager>` is processing your command."), never provider or model names. |
 | **Center** | Compact navigation cue with three chevrons rotating toward the active route target, plus distance and next maneuver. |
 
 ### Smart-box live vision (pose + hands + objects)
@@ -728,6 +730,44 @@ PIXI_AR_MOBILE_PORT=8767
 If Windows Firewall prompts, allow the relay port on private networks so your phone
 can reach the QR link. The phone page and relay stay on your local network.
 
+### Visual intelligence & identity investigation (optional)
+
+```env
+# Shared media library root (date folders YYYY/MM/DD/images|videos; git-ignored)
+PIXI_MEDIA_DIR=pixi/media
+
+# Real-time visual context (browser sampling FPS, server work intervals in seconds)
+PIXI_VISION_PROCESS_FPS=2.0
+PIXI_VISION_OBJECT_INTERVAL=1.0
+PIXI_VISION_FACE_INTERVAL=0.75
+PIXI_VISION_MOTION_INTERVAL=0.25
+PIXI_VISION_CONTEXT_TTL=30
+PIXI_VISION_FRAME_HISTORY=12
+# On-demand camera: the assistant decides semantically when it needs live sight;
+# it asks the connected view to open the shared camera, waits for a fresh frame
+# and releases the camera again after the idle window.
+PIXI_VISION_ON_DEMAND=1
+PIXI_VISION_ACTIVATION_TIMEOUT=7
+PIXI_VISION_LIVE_FRESH_SEC=4
+PIXI_VISION_ASSISTANT_IDLE_SEC=45
+
+# Unknown-face internet investigation: OFF by default and also requires
+# explicit user consent in Settings. Local YuNet + SFace recognition works offline.
+PIXI_IDENTITY_INVESTIGATION_AUTO=0
+# Optional visual-search providers (at most one is needed; failures are graceful)
+PIXI_GOOGLE_VISION_API_KEY=
+PIXI_BING_VISUAL_SEARCH_KEY=
+PIXI_SERPAPI_KEY=
+```
+
+Local face recognition always runs first and never needs a key. Only when a face is
+locally **unknown**, consent is enabled and at least one provider key is configured does
+PIXI run a cached, rate-limited public visual search and classify the result as
+`ONLINE_CANDIDATE` (single source / low confidence) or `ONLINE_CORROBORATED` (multiple
+independent public domains). Candidates are always labelled unconfirmed and are never
+proof of identity. Teaching a person's face for recognition requires explicit
+authorization.
+
 ### Voice input, VAD & transcription (optional)
 
 ```env
@@ -989,6 +1029,7 @@ PIXI/
    │  ├─ freefall.py               ← Freefall supervisor, ribbon app catalogue, app-box open handshake, window bounds
    │  ├─ freefall_runner.py        ← Freefall runner inside freefall_runtime/.venv with app-window mouse clamping
    │  ├─ ar.py                     ← AR backend: /api/ar places, directions, command brain, voice, mobile pairing relay (port 8767)
+   ├─ visual_intelligence/         — NEW shared visual service: types, store (media/memory/investigations), camera state machine, pipeline, identity, investigation, service facade, router
    │  ├─ audio.py                  ← audio validation, 16 kHz mono PCM conversion, VAD, silence trimming
    │  ├─ stt.py                    ← speech-to-text (Google Web Speech) + transcription metadata/vocabulary
    │  ├─ voice.py / face.py / mood.py
@@ -1005,6 +1046,8 @@ PIXI/
    │  ├─ app.js                    ← UI, world app embedding, weather, ribbon, tasks, AR mode hooks
    │  ├─ ar.css                    ← AR HUD styling: frame, menu, panels, chat, compass, cue, camera dock, map/app box
    │  ├─ ar.js                     ← AR view: camera, compass, map, search, routing, nav cue, command brain, voice, phone link
+   ├─ vision-core.js            — NEW shared browser camera stream, 2 Hz sampler, recording state machine, capture/upload, media client
+   ├─ vision-main-ui.js         — NEW main-app capture/record buttons, timer badge, media library modal, chat media cards, camera setting
    │  ├─ hud.png                   ← AR HUD visor/chin frame overlay
    │  └─ pixi_profile.png          ← PIXI logo
    ├─ freefall_runtime/            ← upstream Freefall virtualenv (git-ignored)
@@ -1014,7 +1057,8 @@ PIXI/
    │  ├─ freefall/                 ← Freefall app data + screenshots
    │  ├─ freefall_runs/            ← Freefall run logs and artifacts
    │  └─ session_context/<key>/    ← generated rules.md + context.md per brain session
-   ├─ tests/                       ← unit tests (action safety, proactive monitor, memory upgrade, memory API, orchestrator, voice upgrade)
+   ├─ tests/                       — unit tests (action safety, AR vision, visual intelligence, monitor, memory, orchestrator, voice)
+   ├─ media/                       — shared media library (YYYY/MM/DD/images|videos; git-ignored, contents never committed)
    ├─ requirements.txt
    ├─ package.json                 ← Electron + WhatsApp bridge dependencies
    ├─ run.cmd / run.ps1            ← Windows launcher
@@ -1025,7 +1069,7 @@ PIXI/
 
 ## Version
 
-**Current PIXI version: 7.0.1** (released 2026-12-23)
+**Current PIXI version: 8.1.0** (released 2026-12-25)
 
 - Local-first desktop AI companion for Windows
 - License: MIT (see `LICENSE`)

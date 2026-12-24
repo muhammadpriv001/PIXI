@@ -1,6 +1,9 @@
 # PIXI local runtime
 pixi/.venv/
 pixi/venv/
+# Shared visual media library (local photos, recordings; folder stays, contents never commit)
+pixi/media/
+!pixi/media/.gitkeep
 pixi/agent_s_runtime/.venv/
 pixi/freefall_runtime/.venv/
 pixi/data/agent_s_runs/
