@@ -97,28 +97,41 @@
   /* composer buttons + recording badge                                  */
   /* ------------------------------------------------------------------ */
   function injectComposer() {
-    const composer = $(".composer");
-    if (!composer || $("#vision-capture-btn")) return;
+    if ($("#vision-capture-btn")) return;
+    let host = $("#vision-media-pill");
+    if (!host) {
+      const bridge = $("#bridge");
+      if (!bridge) return;
+      host = document.createElement("div");
+      host.className = "vision-media-pill";
+      host.id = "vision-media-pill";
+      host.setAttribute("aria-label", "Camera and media controls");
+      host.innerHTML = `<span class="vision-pill-label">MEDIA</span>`;
+      const hub = $(".hub-panel", bridge);
+      if (hub) bridge.insertBefore(host, hub);
+      else bridge.appendChild(host);
+    }
     const actions = document.createElement("div");
     actions.className = "vision-actions";
     actions.innerHTML = `
       <button type="button" class="vision-btn" id="vision-capture-btn" title="Take a photo (saved to Media Library, not sent automatically)" aria-label="Take a photo">
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5h3l1.4-2h7.2L17 8.5h3v10.2H4Z"/><circle cx="12" cy="13.4" r="3.2"/></svg>
+        <span class="vision-btn-lbl">Photo</span>
       </button>
       <button type="button" class="vision-btn vision-rec-btn" id="vision-record-btn" title="Start / stop recording" aria-label="Record video" aria-pressed="false">
         <span class="vision-rec-dot"></span>
+        <span class="vision-btn-lbl">Record</span>
       </button>
       <button type="button" class="vision-btn" id="vision-media-btn" title="Media Library" aria-label="Open media library">
         <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.6"/><path d="m4 17 5-5 4 4 3-3 4 4"/></svg>
+        <span class="vision-btn-lbl">Library</span>
       </button>
       <button type="button" class="vision-rec-badge hidden" id="vision-rec-badge" title="Stop recording" aria-label="Stop recording">
         <span class="vision-rec-pulse"></span>
         <span class="vision-rec-time" id="vision-rec-time">00:00</span>
         <span class="vision-rec-stop"><i></i></span>
       </button>`;
-    const sendBtn = $("#send", composer);
-    if (sendBtn) composer.insertBefore(actions, sendBtn);
-    else composer.appendChild(actions);
+    host.appendChild(actions);
 
     UI.els.capture = $("#vision-capture-btn");
     UI.els.record = $("#vision-record-btn");

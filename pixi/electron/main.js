@@ -14,6 +14,7 @@ const {
   app,
   BrowserWindow,
   Menu,
+  desktopCapturer,
   dialog,
   ipcMain,
   nativeImage,
@@ -43,13 +44,6 @@ app.commandLine.appendSwitch('disable-background-timer-throttling');
 app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
 app.commandLine.appendSwitch('disable-renderer-backgrounding');
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
-// Embedded desktop applications are reparented below PIXI's native window.
-// Chromium's DirectComposition layer paints over foreign child HWNDs even
-// when they are above it in z-order, so use the classic composition path on
-// Windows to keep embedded applications visible and clickable.
-if (process.platform === 'win32') {
-  app.commandLine.appendSwitch('disable-direct-composition');
-}
 
 let mainWindow = null;
 let serverProc = null;
@@ -255,6 +249,27 @@ function installPermissionHandlers() {
     const type = String(details.deviceType || '');
     return type === 'audioinput' || type === 'videoinput' || type === 'audiooutput';
   });
+
+  // Route getDisplayMedia() directly to Monitor 2 (the secondary/virtual
+  // automation desktop used by NOCA) with hardware-accelerated capture and
+  // live cursor, avoiding any cross-process Win32 GDI popup window.
+  ses.setDisplayMediaRequestHandler(async (_request, callback) => {
+    try {
+      const primary = screen.getPrimaryDisplay();
+      const displays = screen.getAllDisplays();
+      const target = displays.find((d) => d.id !== primary.id) || primary;
+      const sources = await desktopCapturer.getSources({ types: ['screen'] });
+      let match = sources.find((s) => String(s.display_id) === String(target.id));
+      if (!match && target.id !== primary.id && sources.length > 1) {
+        match = sources.find((s) => String(s.display_id) !== String(primary.id)) || sources[sources.length - 1];
+      }
+      if (!match) match = sources[0];
+      callback(match ? { video: match } : {});
+    } catch (err) {
+      log('display media capture failed:', String((err && err.message) || err));
+      callback({});
+    }
+  });
 }
 
 function fetchJsonWithTimeout(url, timeoutMs = 6000) {
@@ -328,9 +343,20 @@ function openExternal(url) {
 
 function createWindow() {
   const iconPath = path.join(ROOT, 'static', 'favicon.png');
+  // Pin PIXI's Electron window to the primary monitor (Monitor 1) so it stays
+  // untouched while NOCA automates applications maximized on Monitor 2.
+  let primaryArea = { x: 0, y: 0, width: 1440, height: 900 };
+  try {
+    const primary = screen.getPrimaryDisplay();
+    if (primary && primary.workArea) {
+      primaryArea = primary.workArea;
+    }
+  } catch { /* use defaults */ }
   mainWindow = new BrowserWindow({
-    width: 1440,
-    height: 900,
+    x: primaryArea.x,
+    y: primaryArea.y,
+    width: primaryArea.width || 1440,
+    height: primaryArea.height || 900,
     minWidth: 1024,
     minHeight: 680,
     show: false,
@@ -479,6 +505,23 @@ function registerIpc() {
   ipcMain.handle('pixi:launch-app', (_event, payload) => launchInstalledApp(payload));
 
   ipcMain.handle('pixi:embed-app-open', (_event, payload) => openEmbeddedApp(payload));
+  ipcMain.handle('pixi:second-desktop-info', () => {
+    try {
+      const primary = screen.getPrimaryDisplay();
+      const displays = screen.getAllDisplays();
+      const secondary = displays.find((d) => d.id !== primary.id) || null;
+      const target = secondary || primary;
+      return {
+        ok: true,
+        hasSecondary: Boolean(secondary),
+        primary: primary ? primary.bounds : null,
+        secondary: secondary ? secondary.bounds : null,
+        target: target ? target.bounds : null,
+      };
+    } catch {
+      return { ok: false, hasSecondary: false, primary: null, secondary: null, target: null };
+    }
+  });
 
   ipcMain.handle('pixi:qr-data-url', async (_event, text) => {
     try {
@@ -802,8 +845,16 @@ async function openEmbeddedApp(payload) {
       name: String(appRecord.name || ''),
       scaled: !!res.scaled,
       desktop: !!res.desktop,
+      secondary: !!res.secondary,
     };
-    return { ok: true, hwnd: res.hwnd, title: res.title || appRecord.name || '', scaled: !!res.scaled, desktop: !!res.desktop };
+    return {
+      ok: true,
+      hwnd: res.hwnd,
+      title: res.title || appRecord.name || '',
+      scaled: !!res.scaled,
+      desktop: !!res.desktop,
+      secondary: !!res.secondary,
+    };
   }
   if (res && res.standalone) {
     let bounds = null;

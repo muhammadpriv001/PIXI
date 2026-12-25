@@ -69,6 +69,119 @@ public static class PixiEmbed {
   [DllImport("user32.dll")] static extern IntPtr BeginPaint(IntPtr hWnd, IntPtr lpPaint);
   [DllImport("user32.dll")] static extern bool EndPaint(IntPtr hWnd, IntPtr lpPaint);
 
+  public delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MONITORINFO {
+    public uint cbSize;
+    public RECT rcMonitor;
+    public RECT rcWork;
+    public uint dwFlags;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct CURSORINFO {
+    public uint cbSize;
+    public uint flags;
+    public IntPtr hCursor;
+    public POINT ptScreenPos;
+  }
+
+  [StructLayout(LayoutKind.Sequential)]
+  public struct ICONINFO {
+    [MarshalAs(UnmanagedType.Bool)] public bool fIcon;
+    public int xHotspot;
+    public int yHotspot;
+    public IntPtr hbmMask;
+    public IntPtr hbmColor;
+  }
+
+  [DllImport("user32.dll")] static extern bool EnumDisplayMonitors(IntPtr hdc, IntPtr lprcClip, MonitorEnumProc lpfnEnum, IntPtr dwData);
+  [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
+  [DllImport("user32.dll")] static extern bool GetCursorInfo(ref CURSORINFO pci);
+  [DllImport("user32.dll")] static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
+  [DllImport("user32.dll")] static extern bool DrawIconEx(IntPtr hdc, int xLeft, int yTop, IntPtr hIcon, int cxWidth, int cyHeight, uint istepIfAniCur, IntPtr hbrFlickerFreeDraw, uint diFlags);
+
+  // Returns { left, top, right, bottom, isSecondary (1 or 0) } for the second
+  // (virtual) monitor used by NOCA, falling back to primary if only 1 exists.
+  public static int[] GetSecondaryMonitorBounds() {
+    RECT prim = new RECT();
+    bool hasPrim = false;
+    RECT sec = new RECT();
+    bool hasSec = false;
+    try {
+      EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, ref RECT r, IntPtr data) {
+        MONITORINFO mi = new MONITORINFO();
+        mi.cbSize = (uint)Marshal.SizeOf(typeof(MONITORINFO));
+        if (GetMonitorInfo(hMon, ref mi)) {
+          if ((mi.dwFlags & 1U) != 0) {
+            if (!hasPrim) { prim = mi.rcMonitor; hasPrim = true; }
+          } else {
+            if (!hasSec) { sec = mi.rcMonitor; hasSec = true; }
+          }
+        }
+        return true;
+      }, IntPtr.Zero);
+    } catch {}
+    if (hasSec) {
+      return new int[] { sec.Left, sec.Top, sec.Right, sec.Bottom, 1 };
+    }
+    if (hasPrim) {
+      return new int[] { prim.Left, prim.Top, prim.Right, prim.Bottom, 0 };
+    }
+    return new int[] { 0, 0, Math.Max(1, GetSystemMetrics(0)), Math.Max(1, GetSystemMetrics(1)), 0 };
+  }
+
+  public static int[] GetSecondaryWorkArea() {
+    RECT prim = new RECT();
+    bool hasPrim = false;
+    RECT sec = new RECT();
+    bool hasSec = false;
+    try {
+      EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, delegate(IntPtr hMon, IntPtr hdc, ref RECT r, IntPtr data) {
+        MONITORINFO mi = new MONITORINFO();
+        mi.cbSize = (uint)Marshal.SizeOf(typeof(MONITORINFO));
+        if (GetMonitorInfo(hMon, ref mi)) {
+          if ((mi.dwFlags & 1U) != 0) {
+            if (!hasPrim) { prim = mi.rcWork; hasPrim = true; }
+          } else {
+            if (!hasSec) { sec = mi.rcWork; hasSec = true; }
+          }
+        }
+        return true;
+      }, IntPtr.Zero);
+    } catch {}
+    if (hasSec) {
+      return new int[] { sec.Left, sec.Top, sec.Right, sec.Bottom, 1 };
+    }
+    if (hasPrim) {
+      return new int[] { prim.Left, prim.Top, prim.Right, prim.Bottom, 0 };
+    }
+    int[] wa = WorkArea();
+    return new int[] { wa[0], wa[1], wa[2], wa[3], 0 };
+  }
+
+  // Move any application window onto the second (virtual) monitor and maximize
+  // it full-window without touching PIXI's Electron window on Monitor 1.
+  public static bool MoveAndMaximizeOnSecondMonitor(IntPtr hWnd) {
+    if (!IsWindow(hWnd)) return false;
+    int[] wa = GetSecondaryWorkArea();
+    int wl = wa[0];
+    int wt = wa[1];
+    int ww = Math.Max(320, wa[2] - wa[0]);
+    int wh = Math.Max(240, wa[3] - wa[1]);
+    try {
+      // Restore first if minimized or currently maximized on Monitor 1 so
+      // SetWindowPos moves it cleanly onto Monitor 2 before maximizing there.
+      ShowWindow(hWnd, 9); // SW_RESTORE
+      SetWindowPos(hWnd, IntPtr.Zero, wl, wt, ww, wh, 0x0010 | 0x0004 | 0x0020); // SWP_NOACTIVATE | SWP_NOZORDER | SWP_FRAMECHANGED
+      ShowWindow(hWnd, 3); // SW_MAXIMIZE
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagInitialize();
   [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagUninitialize();
   [DllImport("Magnification.dll", CallingConvention = CallingConvention.StdCall)] static extern bool MagSetWindowSource(IntPtr hwnd, RECT rect);
@@ -170,11 +283,15 @@ public static class PixiEmbed {
   static IntPtr _thumbParent = IntPtr.Zero;
   static IntPtr _magChild = IntPtr.Zero;
   static long _lastDeskRender = 0;
-  static readonly long _deskTargetInterval = 333333; // ~30 FPS (100ns ticks)
-  static readonly long _deskMaxInterval = 5000000;   // slow-frame backoff ceiling (0.5s)
-  static readonly long _deskFailInterval = 50000000; // failure backoff ceiling (5s)
-  static long _deskIntervalTicks = 333333;
+  static readonly long _deskTargetInterval = 1250000; // ~8 FPS (100ns ticks) — smooth & low CPU
+  static readonly long _deskMaxInterval = 10000000;   // slow-frame backoff ceiling (1.0s)
+  static readonly long _deskFailInterval = 50000000;  // failure backoff ceiling (5.0s)
+  static long _deskIntervalTicks = 1250000;
   static int _deskFailCount = 0;
+  static bool _deskRendering = false;
+  static IntPtr _lastCursorHandle = IntPtr.Zero;
+  static int _lastCursorHotX = 0;
+  static int _lastCursorHotY = 0;
 
   // Persistent GDI resources for the desktop preview. Recreated only when the
   // desktop or host client size changes; never per frame.
@@ -235,8 +352,7 @@ public static class PixiEmbed {
       return false;
     }
     IntPtr old = SelectObject(dc, bmp);
-    SetStretchBltMode(dc, 4); // HALFTONE (best GDI downscale)
-    SetBrushOrgEx(dc, 0, 0, IntPtr.Zero);
+    SetStretchBltMode(dc, 3); // COLORONCOLOR (fast, low-CPU GDI downscale)
     _bufDc = dc; _bufBmp = bmp; _bufOld = old;
     _bufW = w; _bufH = h;
     return true;
@@ -246,35 +362,61 @@ public static class PixiEmbed {
      loop waits on stdin, so without this the thumbnail host never receives
      mouse/keyboard/paint messages and the embedded app appears frozen. */
   public static void RenderDesktopThumb() {
+    if (_deskRendering) return;
     if (!_thumbDesktop || _thumbHost == IntPtr.Zero || !IsWindow(_thumbHost)) return;
     if (!IsWindowVisible(_thumbHost)) return;
+    if (_thumbParent != IntPtr.Zero && IsWindow(_thumbParent) && IsIconic(_thumbParent)) return;
     RECT rc; GetClientRect(_thumbHost, out rc);
-    int w = Math.Max(1, rc.Right - rc.Left);
-    int h = Math.Max(1, rc.Bottom - rc.Top);
+    int w = rc.Right - rc.Left;
+    int h = rc.Bottom - rc.Top;
+    if (w < 4 || h < 4) return;
     int vw = Math.Max(1, _deskW);
     int vh = Math.Max(1, _deskH);
-    double fit = Math.Min((double)w / (double)vw, (double)h / (double)vh);
-    int dw = Math.Max(1, (int)Math.Round(vw * fit));
-    int dh = Math.Max(1, (int)Math.Round(vh * fit));
-    int dx = (w - dw) / 2;
-    int dy = (h - dh) / 2;
 
-    IntPtr hdcScreen = GetDC(IntPtr.Zero);
-    if (hdcScreen == IntPtr.Zero) { _deskFailCount++; return; }
+    _deskRendering = true;
+    IntPtr hdcScreen = IntPtr.Zero;
     IntPtr hdcDest = IntPtr.Zero;
     try {
-      // Capture full desktop into a persistent RAM bitmap, compose the scaled
-      // frame into the persistent backbuffer, then present the whole frame to
-      // the window with one atomic BitBlt (no black fill on the window DC).
+      hdcScreen = GetDC(IntPtr.Zero);
+      if (hdcScreen == IntPtr.Zero) { _deskFailCount++; return; }
+      // Capture the second (NOCA) monitor into a persistent RAM bitmap, draw the
+      // live mouse cursor when it is on that monitor, stretch-fit the frame
+      // edge-to-edge into the persistent backbuffer, then present atomically.
       if (!EnsureCaptureBuffer(hdcScreen, vw, vh)) { _deskFailCount++; return; }
       if (!EnsureBackBuffer(hdcScreen, w, h)) { _deskFailCount++; return; }
-      BitBlt(_capDc, 0, 0, vw, vh, hdcScreen, _deskX, _deskY, 0x00CC0020 /*SRCCOPY*/);
+      if (!BitBlt(_capDc, 0, 0, vw, vh, hdcScreen, _deskX, _deskY, 0x00CC0020 /*SRCCOPY*/)) {
+        _deskFailCount++;
+        return;
+      }
 
-      IntPtr brush = CreateSolidBrush(0x000000);
-      RECT full = new RECT(); full.Left = 0; full.Top = 0; full.Right = w; full.Bottom = h;
-      FillRect(_bufDc, ref full, brush);
-      DeleteObject(brush);
-      StretchBlt(_bufDc, dx, dy, dw, dh, _capDc, 0, 0, vw, vh, 0x00CC0020 /*SRCCOPY*/);
+      // Composite live cursor so the user can watch NOCA working on Monitor 2.
+      // Cache hotspot by cursor handle to avoid per-frame GDI bitmap allocations.
+      try {
+        CURSORINFO ci = new CURSORINFO();
+        ci.cbSize = (uint)Marshal.SizeOf(typeof(CURSORINFO));
+        if (GetCursorInfo(ref ci) && (ci.flags & 1U) != 0 && ci.hCursor != IntPtr.Zero) {
+          int cx = ci.ptScreenPos.X;
+          int cy = ci.ptScreenPos.Y;
+          if (cx >= _deskX && cx < _deskX + vw && cy >= _deskY && cy < _deskY + vh) {
+            if (ci.hCursor != _lastCursorHandle) {
+              _lastCursorHandle = ci.hCursor;
+              _lastCursorHotX = 0;
+              _lastCursorHotY = 0;
+              ICONINFO ii;
+              if (GetIconInfo(ci.hCursor, out ii)) {
+                _lastCursorHotX = ii.xHotspot;
+                _lastCursorHotY = ii.yHotspot;
+                if (ii.hbmMask != IntPtr.Zero) DeleteObject(ii.hbmMask);
+                if (ii.hbmColor != IntPtr.Zero) DeleteObject(ii.hbmColor);
+              }
+            }
+            DrawIconEx(_capDc, (cx - _deskX) - _lastCursorHotX, (cy - _deskY) - _lastCursorHotY, ci.hCursor, 0, 0, 0, IntPtr.Zero, 0x0003 /*DI_NORMAL*/);
+          }
+        }
+      } catch {}
+
+      // Completely fit the second desktop inside the application viewport.
+      StretchBlt(_bufDc, 0, 0, w, h, _capDc, 0, 0, vw, vh, 0x00CC0020 /*SRCCOPY*/);
 
       hdcDest = GetDC(_thumbHost);
       if (hdcDest != IntPtr.Zero) {
@@ -287,7 +429,8 @@ public static class PixiEmbed {
       _deskFailCount++;
     } finally {
       if (hdcDest != IntPtr.Zero) ReleaseDC(_thumbHost, hdcDest);
-      ReleaseDC(IntPtr.Zero, hdcScreen);
+      if (hdcScreen != IntPtr.Zero) ReleaseDC(IntPtr.Zero, hdcScreen);
+      _deskRendering = false;
     }
   }
 
@@ -296,11 +439,16 @@ public static class PixiEmbed {
     RECT rc; GetClientRect(hwnd, out rc);
     int w = Math.Max(1, rc.Right - rc.Left);
     int h = Math.Max(1, rc.Bottom - rc.Top);
-    if (_bufDc == IntPtr.Zero || _bufW != w || _bufH != h) {
-      try { RenderDesktopThumb(); } catch { _deskFailCount++; }
-    }
-    if (_bufDc != IntPtr.Zero && _bufW == w && _bufH == h) {
-      BitBlt(hdc, 0, 0, w, h, _bufDc, 0, 0, 0x00CC0020 /*SRCCOPY*/);
+    if (_bufDc != IntPtr.Zero && _bufW > 0 && _bufH > 0) {
+      if (_bufW == w && _bufH == h) {
+        BitBlt(hdc, 0, 0, w, h, _bufDc, 0, 0, 0x00CC0020 /*SRCCOPY*/);
+      } else {
+        StretchBlt(hdc, 0, 0, w, h, _bufDc, 0, 0, _bufW, _bufH, 0x00CC0020 /*SRCCOPY*/);
+      }
+    } else {
+      IntPtr brush = CreateSolidBrush(0x000b0706);
+      FillRect(hdc, ref rc, brush);
+      DeleteObject(brush);
     }
   }
 
@@ -323,12 +471,12 @@ public static class PixiEmbed {
           long started = DateTime.Now.Ticks;
           try { RenderDesktopThumb(); } catch { _deskFailCount++; }
           long elapsed = DateTime.Now.Ticks - started;
-          if (elapsed > 800000) {
-            // Slow frame (>80ms): ease off toward _deskMaxInterval.
-            _deskIntervalTicks = Math.Min(_deskMaxInterval, Math.Max(_deskIntervalTicks, elapsed * 2));
+          if (elapsed > 500000) {
+            // Slow frame (>50ms): ease off toward _deskMaxInterval (1s).
+            _deskIntervalTicks = Math.Min(_deskMaxInterval, Math.Max(_deskIntervalTicks, elapsed * 3));
           } else if (_deskFailCount == 0 && _deskIntervalTicks > _deskTargetInterval) {
-            // Healthy frames: recover gradually toward ~30 FPS.
-            _deskIntervalTicks = Math.Max(_deskTargetInterval, _deskIntervalTicks - 33333);
+            // Healthy frames: recover gradually toward ~8 FPS.
+            _deskIntervalTicks = Math.Max(_deskTargetInterval, _deskIntervalTicks - 50000);
           }
         }
       }
@@ -704,15 +852,16 @@ public static class PixiEmbed {
     if (!IsWindow(parent) || w <= 0 || h <= 0) return IntPtr.Zero;
     DestroyThumb();
 
-    int vx = 0; // primary screen origin
-    int vy = 0;
-    int vw = Math.Max(1, GetSystemMetrics(0)); // SM_CXSCREEN (primary)
-    int vh = Math.Max(1, GetSystemMetrics(1)); // SM_CYSCREEN (primary)
+    int[] mon = GetSecondaryMonitorBounds();
+    int vx = mon[0];
+    int vy = mon[1];
+    int vw = Math.Max(1, mon[2] - mon[0]);
+    int vh = Math.Max(1, mon[3] - mon[1]);
 
     EnsureThumbClass();
     POINT origin; origin.X = 0; origin.Y = 0;
     ClientToScreen(parent, ref origin);
-    // CPU/GDI preview (no Magnifier/GPU pipeline) to keep AR mode stable.
+    // View-only GDI mirror of the second (NOCA) monitor with live cursor.
     IntPtr host = CreateWindowEx(0x00000080U, "PixiAppViewport", "", 0x80000000U, origin.X + x, origin.Y + y, w, h, parent, IntPtr.Zero, GetModuleHandle(null), IntPtr.Zero);
     if (host == IntPtr.Zero) return IntPtr.Zero;
 
@@ -740,10 +889,11 @@ public static class PixiEmbed {
       ShowWindow(host, 0);
       return true;
     }
-    int vx = 0; // primary screen origin
-    int vy = 0;
-    int vw = Math.Max(1, GetSystemMetrics(0)); // SM_CXSCREEN (primary)
-    int vh = Math.Max(1, GetSystemMetrics(1)); // SM_CYSCREEN (primary)
+    int[] mon = GetSecondaryMonitorBounds();
+    int vx = mon[0];
+    int vy = mon[1];
+    int vw = Math.Max(1, mon[2] - mon[0]);
+    int vh = Math.Max(1, mon[3] - mon[1]);
     _deskX = vx; _deskY = vy; _deskW = vw; _deskH = vh;
     _thumbW = vw; _thumbH = vh;
     POINT origin; origin.X = 0; origin.Y = 0;
@@ -994,10 +1144,19 @@ function Find-AppWindow {
     if (((Get-Date) - $started).TotalMilliseconds -ge 2800) {
       $bestExisting = [IntPtr]::Zero
       $bestExistingScore = 0.0
+      $secMon = [PixiEmbed]::GetSecondaryMonitorBounds()
+      $hasSec = ($secMon[4] -eq 1)
       foreach ($h in [PixiEmbed]::TopWindows()) {
         $r = [PixiEmbed]::RectOf($h)
         $area = [int64]($r[2] - $r[0]) * [int64]($r[3] - $r[1])
         if ($area -lt 20000) { continue }
+        # Never steal a pre-existing window from Monitor 1 when Monitor 2 is active.
+        if ($hasSec -and $Before.ContainsKey($h.ToInt64())) {
+          $cx = [int](($r[0] + $r[2]) / 2)
+          $cy = [int](($r[1] + $r[3]) / 2)
+          $onSec = ($cx -ge $secMon[0] -and $cx -lt $secMon[2] -and $cy -ge $secMon[1] -and $cy -lt $secMon[3])
+          if (-not $onSec) { continue }
+        }
         $wpid = [int][PixiEmbed]::PidOf($h)
         $pi = Get-ProcInfo $wpid
         if ($pi.name -match '^(electron|pixi|explorer|powershell|pwsh|conhost)$') { continue }
@@ -1026,7 +1185,7 @@ function Close-Embedded {
   if (-not $script:embedded) { return @{ ok = $true } }
   $e = $script:embedded
   $script:embedded = $null
-  if ($e.mode -eq 'desktop') {
+  if ($e.mode -eq 'desktop' -or $e.mode -eq 'desktop_app') {
     try { [PixiEmbed]::DestroyThumb() } catch {}
     return @{ ok = $true }
   }
@@ -1122,21 +1281,18 @@ function Open-App($req) {
   $x = [int]$req.x; $y = [int]$req.y; $w = [int]$req.width; $h = [int]$req.height
   $parent = [IntPtr][long]$req.electronHwnd
 
-  if ($script:embedded) { Close-Embedded | Out-Null }
+  if ($script:embedded -and $script:embedded.mode -notin @('desktop', 'desktop_app')) { Close-Embedded | Out-Null }
 
-  # Desktop mode: show a live, scaled DWM thumbnail of the whole virtual
-  # desktop inside the box (AR spatial workspace). No source window is moved.
+  # Second-desktop mode: Electron mirrors Monitor 2 natively via hardware-accelerated
+  # desktopCapturer (<video>) — no cross-process Win32 popup window needed.
   if ($launch -eq 'desktop' -or $appId -eq '__desktop__') {
-    $hostHwnd = [PixiEmbed]::DesktopThumbnail($parent, $x, $y, $w, $h)
-    if ($hostHwnd -eq [IntPtr]::Zero) {
-      return @{ ok = $false; error = 'Could not create desktop preview.' }
-    }
+    $mon = [PixiEmbed]::GetSecondaryMonitorBounds()
     $script:embedded = @{
       mode = 'desktop'
       parent = $parent.ToInt64()
-      name = $(if ($name) { $name } else { 'Desktop' })
+      name = $(if ($name) { $name } else { 'Second Desktop (NOCA)' })
       hwnd = 0
-      hostHwnd = $hostHwnd.ToInt64()
+      hostHwnd = 0
       windowPid = 0
       launchedPid = 0
       origStyle = [int64]0
@@ -1145,14 +1301,45 @@ function Open-App($req) {
       matchExe = ''
       x = $x; y = $y; width = $w; height = $h
     }
-    return @{ ok = $true; hwnd = 0; pid = 0; title = 'Desktop (Whole Screen)'; desktop = $true }
+    return @{ ok = $true; hwnd = 0; pid = 0; title = 'Second Desktop (NOCA)'; desktop = $true; secondary = ($mon[4] -eq 1) }
   }
 
   $before = @{}
   foreach ($wh in [PixiEmbed]::TopWindows()) { $before[$wh.ToInt64()] = $true }
 
   $launchedPid = 0
-  if ($launch -eq 'exe') {
+  # Resolve exe + new-window flags for browsers and multi-window apps so launching
+  # them opens a SEPARATE window on Monitor 2 instead of focusing Monitor 1's window.
+  $newWinExe = ''
+  $newWinArgs = @()
+  $hintText = ("$exe $matchExe $name $appId").ToLowerInvariant()
+  if ($hintText -match 'chrome\.exe|google chrome|\bchrome\b') {
+    $cands = @($exe, $matchExe, "$env:ProgramFiles\Google\Chrome\Application\chrome.exe", "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe", "$env:LocalAppData\Google\Chrome\Application\chrome.exe")
+    foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { $newWinExe = $c; $newWinArgs = @('--new-window', 'about:blank'); break } }
+  } elseif ($hintText -match 'msedge\.exe|microsoft edge|\bedge\b') {
+    $cands = @($exe, $matchExe, "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe", "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe")
+    foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { $newWinExe = $c; $newWinArgs = @('--new-window', 'about:blank'); break } }
+  } elseif ($hintText -match 'brave\.exe|\bbrave\b') {
+    $cands = @($exe, $matchExe, "$env:ProgramFiles\BraveSoftware\Brave-Browser\Application\brave.exe", "$env:LocalAppData\BraveSoftware\Brave-Browser\Application\brave.exe")
+    foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { $newWinExe = $c; $newWinArgs = @('--new-window', 'about:blank'); break } }
+  } elseif ($hintText -match 'firefox\.exe|\bfirefox\b') {
+    $cands = @($exe, $matchExe, "$env:ProgramFiles\Mozilla Firefox\firefox.exe", "${env:ProgramFiles(x86)}\Mozilla Firefox\firefox.exe")
+    foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { $newWinExe = $c; $newWinArgs = @('-new-window', 'about:blank'); break } }
+  } elseif ($hintText -match 'code\.exe|visual studio code') {
+    $cands = @($exe, $matchExe, "$env:LocalAppData\Programs\Microsoft VS Code\Code.exe", "$env:ProgramFiles\Microsoft VS Code\Code.exe")
+    foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c)) { $newWinExe = $c; $newWinArgs = @('--new-window'); break } }
+  }
+
+  if ($newWinExe) {
+    try {
+      $wd = Split-Path -Path $newWinExe -Parent
+      $proc = Start-Process -FilePath $newWinExe -ArgumentList $newWinArgs -WorkingDirectory $wd -PassThru -ErrorAction Stop
+      if ($proc) { $launchedPid = [int]$proc.Id }
+      if (-not $matchExe) { $matchExe = $newWinExe }
+    } catch {
+      return @{ ok = $false; error = ("Could not start new window: " + $_.Exception.Message); standalone = $false }
+    }
+  } elseif ($launch -eq 'exe') {
     if (-not $exe -or -not (Test-Path -LiteralPath $exe)) {
       return @{ ok = $false; error = "Application not found: $exe"; standalone = $false }
     }
@@ -1173,75 +1360,43 @@ function Open-App($req) {
   }
 
   $hwnd = Find-AppWindow -Before $before -Launch $launch -MatchExe $matchExe -LaunchedPid $launchedPid -Name $name -TimeoutSec 22
-  if ($hwnd -eq [IntPtr]::Zero) {
-    return @{ ok = $false; error = 'Could not find the application window.'; standalone = $true; hwnd = 0; pid = 0 }
+  if ($hwnd -ne [IntPtr]::Zero) {
+    # Always open the application full-window maximized on Monitor 2 so NOCA
+    # can automate it cleanly while PIXI remains untouched on Monitor 1.
+    $null = [PixiEmbed]::MoveAndMaximizeOnSecondMonitor($hwnd)
+    $winPid = [int][PixiEmbed]::PidOf($hwnd)
+    $title = [PixiEmbed]::Text($hwnd)
+  } else {
+    $winPid = $launchedPid
+    $title = $(if ($name) { $name } else { 'Second Desktop (NOCA)' })
   }
 
-  # UWP / MSIX (Windows Store) applications host their UI in a shared frame
-  # or packaged WinUI process and break when reparented into another app.
-  # Leave them in their own normal window instead of trying to embed them.
-  $preWinPid = [int][PixiEmbed]::PidOf($hwnd)
-  $preCls = [PixiEmbed]::Cls($hwnd)
-  $preInfo = Get-ProcInfo $preWinPid
-  $prePath = ([string]$preInfo.path).ToLowerInvariant()
-  if ($preCls -eq 'ApplicationFrameWindow' -or $prePath.Contains('\windowsapps\')) {
-    try { [void][PixiEmbed]::ShowWindow($hwnd, 9); [void][PixiEmbed]::SetForegroundWindow($hwnd) } catch {}
-    return @{ ok = $false; error = 'This application does not support embedding; it opened in its own window.'; standalone = $true; hwnd = $hwnd.ToInt64(); pid = $preWinPid }
-  }
-
-  $origStyle = [int64]0
-  $origEx = [int64]0
-  $alpha = 255
-  if ($req.alpha -ne $null) { try { $alpha = [int]$req.alpha } catch { $alpha = 255 } }
-  $useThumb = ($req.thumbnail -eq $true)
-  $scale = 0.75
-  if ($req.scale -ne $null) { try { $scale = [double]$req.scale } catch { $scale = 0.75 } }
-  if ($useThumb) {
-    $hostHwnd = [PixiEmbed]::Thumbnail($hwnd, $parent, $x, $y, $w, $h, $scale, [ref]$origStyle, [ref]$origEx)
-    if ($hostHwnd -ne [IntPtr]::Zero) {
-      $winPid = [int][PixiEmbed]::PidOf($hwnd)
-      $title = [PixiEmbed]::Text($hwnd)
-      $script:embedded = @{
-        hwnd = $hwnd.ToInt64()
-        windowPid = $winPid
-        launchedPid = $launchedPid
-        origStyle = $origStyle
-        origEx = $origEx
-        embedded = $true
-        mode = 'thumbnail'
-        hostHwnd = $hostHwnd.ToInt64()
-        scale = $scale
-        matchExe = $matchExe
-        name = $name
-        parent = $parent.ToInt64()
-      }
-      try { [void][PixiEmbed]::SetForegroundWindow($parent) } catch {}
-      return @{ ok = $true; hwnd = $hwnd.ToInt64(); pid = $winPid; title = $title; scaled = $true }
-    }
-  }
-  $err = [PixiEmbed]::Embed($hwnd, $parent, $x, $y, $w, $h, [ref]$origStyle, [ref]$origEx, $alpha)
-  $nextPid = [int][PixiEmbed]::PidOf($hwnd)
-  if ($err -ne 0) {
-    try { [void][PixiEmbed]::ShowWindow($hwnd, 9); [void][PixiEmbed]::SetForegroundWindow($hwnd) } catch {}
-    return @{ ok = $false; error = ("Could not embed application window (error $err)."); standalone = $true; hwnd = $hwnd.ToInt64(); pid = $nextPid }
-  }
-
-  $winPid = [int][PixiEmbed]::PidOf($hwnd)
-  $title = [PixiEmbed]::Text($hwnd)
+  # Electron mirrors Monitor 2 natively via desktopCapturer (<video>) — no
+  # cross-process Win32 popup window or GDI polling loop.
+  $mon = [PixiEmbed]::GetSecondaryMonitorBounds()
   $script:embedded = @{
-    hwnd = $hwnd.ToInt64()
+    hwnd = $(if ($hwnd -ne [IntPtr]::Zero) { $hwnd.ToInt64() } else { [int64]0 })
     windowPid = $winPid
     launchedPid = $launchedPid
-    origStyle = $origStyle
-    origEx = $origEx
+    origStyle = [int64]0
+    origEx = [int64]0
     embedded = $true
-    mode = 'embedded'
+    mode = 'desktop_app'
+    hostHwnd = 0
     matchExe = $matchExe
     name = $name
     parent = $parent.ToInt64()
+    keepOpen = ($req.keepOpen -eq $true)
+    x = $x; y = $y; width = $w; height = $h
   }
-  try { [void][PixiEmbed]::SetForegroundWindow($parent) } catch {}
-  return @{ ok = $true; hwnd = $hwnd.ToInt64(); pid = $winPid; title = $title }
+  return @{
+    ok = $true
+    hwnd = $(if ($hwnd -ne [IntPtr]::Zero) { $hwnd.ToInt64() } else { [int64]0 })
+    pid = $winPid
+    title = $title
+    desktop = $true
+    secondary = ($mon[4] -eq 1)
+  }
 }
 
 function Invoke-PixiEmbedCommand($req) {
@@ -1254,10 +1409,7 @@ function Invoke-PixiEmbedCommand($req) {
       $visible = $true
       if ($req.visible -ne $null -and -not [bool]$req.visible) { $visible = $false }
       if ($w -le 0 -or $h -le 0) { $visible = $false }
-      if ($script:embedded.mode -eq 'desktop') {
-        $parentHwnd = [IntPtr][long]$script:embedded.parent
-        $hostHwnd = [IntPtr][long]$script:embedded.hostHwnd
-        $null = [PixiEmbed]::LayoutDesktopThumb($hostHwnd, $parentHwnd, $x, $y, $w, $h, $visible)
+      if ($script:embedded.mode -eq 'desktop' -or $script:embedded.mode -eq 'desktop_app') {
         $script:embedded.x = $x; $script:embedded.y = $y; $script:embedded.width = $w; $script:embedded.height = $h
         return @{ ok = $true; embedded = $true; desktop = $true }
       }
@@ -1292,7 +1444,7 @@ function Invoke-PixiEmbedCommand($req) {
       if (-not $script:embedded) { return @{ ok = $false; error = 'No embedded application.' } }
       $e = $script:embedded
       $script:embedded = $null
-      if ($e.mode -eq 'desktop') {
+      if ($e.mode -eq 'desktop' -or $e.mode -eq 'desktop_app') {
         try { [PixiEmbed]::DestroyThumb() } catch {}
         return @{ ok = $true; desktop = $true }
       }
@@ -1309,9 +1461,19 @@ function Invoke-PixiEmbedCommand($req) {
     }
     'close' { return Close-Embedded }
     'bounds' {
-      if ($script:embedded -and $script:embedded.mode -eq 'desktop') {
-        $wa = [PixiEmbed]::WorkArea()
-        return @{ ok = $true; x = $wa[0]; y = $wa[1]; width = [Math]::Max(1, $wa[2] - $wa[0]); height = [Math]::Max(1, $wa[3] - $wa[1]); hwnd = 0; pid = 0; desktop = $true }
+      if ($script:embedded -and ($script:embedded.mode -eq 'desktop' -or $script:embedded.mode -eq 'desktop_app')) {
+        $mon = [PixiEmbed]::GetSecondaryMonitorBounds()
+        return @{
+          ok = $true
+          x = $mon[0]
+          y = $mon[1]
+          width = [Math]::Max(1, $mon[2] - $mon[0])
+          height = [Math]::Max(1, $mon[3] - $mon[1])
+          hwnd = [int64]$script:embedded.hwnd
+          pid = [int]$script:embedded.windowPid
+          desktop = $true
+          secondary = ($mon[4] -eq 1)
+        }
       }
       $h = [IntPtr]::Zero
       if ($req.hwnd) { try { $h = [IntPtr][long]$req.hwnd } catch { $h = [IntPtr]::Zero } }
@@ -1335,7 +1497,8 @@ if ($Persistent) {
     # the thumbnail host window runs on this thread, so its input/paint
     # messages must be dispatched while we idle between commands.
     $ready = $false
-    try { $ready = $readTask.Wait(8) } catch { break }
+    $waitMs = if ($script:embedded) { 35 } else { 80 }
+    try { $ready = $readTask.Wait($waitMs) } catch { break }
     if (-not $ready) {
       try { [PixiEmbed]::PumpMessages() } catch {}
       continue
@@ -1360,6 +1523,6 @@ if ($Persistent) {
     [Console]::Out.Flush()
     try { [PixiEmbed]::PumpMessages() } catch {}
   }
-  # Electron closed its end of stdin: clean up any embedded application.
-  if ($script:embedded) { Close-Embedded | Out-Null }
+  # Electron closed its end of stdin: clean up any embedded application unless keepOpen was requested.
+  if ($script:embedded -and -not $script:embedded.keepOpen) { Close-Embedded | Out-Null }
 }

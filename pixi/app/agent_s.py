@@ -99,7 +99,9 @@ def tesseract_path() -> str:
 
 
 def available() -> bool:
-    """True when the Agent S3 runtime, OCR engine and model bridge exist."""
+    """True when legacy Agent S3 fallback is explicitly enabled and its runtime exists."""
+    if not getattr(config, "LEGACY_AUTOMATION_FALLBACK", False):
+        return False
     if not runtime_python().exists() or not RUNNER_SCRIPT.exists():
         return False
     if not tesseract_path():

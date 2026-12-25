@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (agent_s, config, db, events, freefall, google, grok, memory,
-               monitor, orchestrator, spotify, tools, verification, whatsapp)
+               monitor, noca, orchestrator, spotify, tools, verification, whatsapp)
 
 log = logging.getLogger("pixi.agent")
 OPENCODE_TIMEOUT = 300
@@ -1202,6 +1202,10 @@ def _collect_active_automation() -> dict[str, Any] | None:
     app_name = ""
 
     try:
+        nc = noca.get_state()
+    except Exception:
+        nc = {}
+    try:
         ff = freefall.get_state()
     except Exception:
         ff = {}
@@ -1210,12 +1214,22 @@ def _collect_active_automation() -> dict[str, Any] | None:
     except Exception:
         as3 = {}
 
+    if nc.get("active"):
+        active = True
+        engine = "noca"
+        original_task = str(nc.get("task") or "").strip()
+        steps = _task_step_texts(nc.get("steps") or nc.get("last_steps") or [])
+        app_name = str((nc.get("app") or {}).get("name") or "")
     if ff.get("active"):
         active = True
-        engine = "freefall"
-        original_task = str(ff.get("task") or "").strip()
-        steps = _task_step_texts(ff.get("steps") or ff.get("last_steps") or [])
-        app_name = str((ff.get("app") or {}).get("name") or "")
+        if not engine:
+            engine = "freefall"
+        if not original_task:
+            original_task = str(ff.get("task") or "").strip()
+        if not steps:
+            steps = _task_step_texts(ff.get("steps") or ff.get("last_steps") or [])
+        if not app_name:
+            app_name = str((ff.get("app") or {}).get("name") or "")
     if as3.get("active"):
         active = True
         if not engine:
@@ -1264,6 +1278,7 @@ def _collect_active_automation() -> dict[str, Any] | None:
         "task": original_task,
         "steps": steps,
         "app": app_name,
+        "noca": bool(nc.get("active")),
         "freefall": bool(ff.get("active")),
         "agent_s3": bool(as3.get("active")),
         "opencode": opencode_running,
@@ -1307,7 +1322,12 @@ async def _preempt_active_automation(reason: str = "user input") -> dict[str, An
     if procs:
         await asyncio.gather(*(_kill_process_tree(p) for p in procs), return_exceptions=True)
 
-    # Stop Freefall / Agent S3 runtimes.
+    # Stop NOCA / legacy Freefall / Agent S3 runtimes.
+    if info.get("noca"):
+        try:
+            await noca.stop()
+        except Exception:
+            log.debug("noca preempt stop failed", exc_info=True)
     if info.get("freefall"):
         try:
             await freefall.stop()
@@ -1378,6 +1398,10 @@ async def interrupt_active_automation(reason: str = "voice_input") -> dict[str, 
 
 def _automation_runtime_state() -> dict[str, Any]:
     try:
+        nc = noca.get_state()
+    except Exception:
+        nc = {}
+    try:
         ff = freefall.get_state()
     except Exception:
         ff = {}
@@ -1386,6 +1410,7 @@ def _automation_runtime_state() -> dict[str, Any]:
     except Exception:
         as3 = {}
     return {
+        "noca": bool(nc.get("active")),
         "freefall": bool(ff.get("active")),
         "agent_s3": bool(as3.get("active")),
         "opencode": bool(_OPENCODE_PROCS),
@@ -1510,6 +1535,8 @@ def _combine_preempted_task(info: dict[str, Any], user_text: str, action: str) -
 
 def _preemption_engine_label(engine: str) -> str:
     e = str(engine or "").lower()
+    if e == "noca":
+        return "NOCA"
     if e == "freefall":
         return "Freefall"
     if e in ("agent_s3", "agent_s"):
@@ -2191,14 +2218,82 @@ async def _run_freefall_control(rec: dict[str, Any], task: str, name: str) -> di
     }
 
 
+async def _run_noca_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
+    """Run a desktop-interaction task through NVIDIA NOCA on the second monitor."""
+    provider = f"NVIDIA NOCA ({config.NOCA_MODEL or 'configured model'}, Monitor 2)"
+    rec["engine"] = "noca"
+    rec["model"] = provider
+    _task_step(rec, f"{name} is handing off to NVIDIA NOCA on Monitor 2...", "running")
+
+    async def on_update(ev: dict[str, Any]) -> None:
+        kind = str(ev.get("kind") or "")
+        text = str(ev.get("text") or "").strip()
+        if not text:
+            return
+        if kind == "step":
+            _task_step(rec, f"{name}: {text[:280]}", "running")
+            await _emit_task(rec, "progress")
+        elif kind == "say":
+            rec["message"] = f"{name}: {text[:240]}"
+            rec["updated_at"] = _task_now()
+            _save_task(rec)
+            await _emit_task(rec, "progress")
+
+    res = await noca.run_task(
+        task, task_id=str(rec.get("id") or ""), on_update=on_update,
+    )
+    raw_ok = bool(res.get("ok"))
+    result = str(res.get("result") or "").strip()
+    error = str(res.get("error") or "").strip()
+    steps = [str(s) for s in (res.get("steps") or []) if str(s).strip()]
+    app_name = str((res.get("app") or {}).get("name") or "").strip()
+    ver = verification.verify_desktop_result({**res, "engine": "noca"})
+    verified = ver.get("status") == verification.VERIFIED
+    ok = raw_ok and verified
+    if ok:
+        reply = str(res.get("reply") or result or "").strip()
+        if not reply:
+            reply = f"Done - NOCA completed the task on Monitor 2{f' in {app_name}' if app_name else ''}."
+        if steps:
+            shown = steps[-10:]
+            reply += "\n\nActions:\n" + "\n".join(f"- {s}" for s in shown)
+    elif raw_ok and not verified:
+        detail = str(ver.get("detail") or "the outcome could not be independently confirmed")
+        reply = f"NOCA reported completion, but I couldn't independently verify it: {detail[:500]}"
+        error = detail
+    else:
+        detail = error or result or "unknown error"
+        reply = f"I couldn't finish the task with NOCA: {detail[:500]}"
+        if steps:
+            shown = steps[-6:]
+            reply += "\n\nLast actions:\n" + "\n".join(f"- {s}" for s in shown)
+    return {
+        "ok": ok,
+        "raw_ok": raw_ok,
+        "verified": verified,
+        "verification": ver,
+        "reply": reply,
+        "model": provider,
+        "error": "" if ok else (error or result or "NOCA failed.")[:500],
+        "result": result,
+        "steps": steps,
+        "engine": "noca",
+        "app": res.get("app") or {},
+        "bounds": res.get("bounds") or {},
+    }
+
+
 async def _run_pc_control(rec: dict[str, Any], task: str, name: str) -> dict[str, Any]:
-    """Run a task through Freefall (preferred) or Agent S3 desktop control."""
+    """Run a task through NVIDIA NOCA (primary) or disabled legacy Freefall/Agent S3 fallbacks."""
+    if noca.available():
+        return await _run_noca_control(rec, task, name)
     if freefall.available():
         return await _run_freefall_control(rec, task, name)
     if not agent_s.available():
+        hint = noca.setup_hint()
         return {
-            "ok": False, "reply": f"I couldn't run desktop automation: neither Freefall nor Agent S3 is installed.",
-            "model": "", "error": "No desktop automation runtime is available.",
+            "ok": False, "reply": f"I couldn't run desktop automation. {hint}",
+            "model": "", "error": hint,
         }
     provider = "pixi-gui (Copilot GPT-4.1 / Groq Qwen fallback)"
     rec["engine"] = "agent_s3"
@@ -2258,7 +2353,7 @@ async def _run_pc_control(rec: dict[str, Any], task: str, name: str) -> dict[str
 
 async def _task_heartbeat(rec: dict[str, Any]) -> None:
     """While a worker is busy, keep its live progress and the UI fresh."""
-    if rec.get("engine") in ("agent_s3", "freefall", "spotify"):
+    if rec.get("engine") in ("noca", "agent_s3", "freefall", "spotify"):
         return
     notes = [
         "Checking progress and continuing...",
@@ -2389,8 +2484,8 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     if sp_probe is not None:
         await _run_character_task_spotify(rec, task, name, requested_by, sp_probe)
         return
-    if route_hint == "pc_control" and (freefall.available() or agent_s.available()):
-        # Desktop automation goes through Freefall (Agent S3 only as legacy fallback).
+    if route_hint == "pc_control" and (noca.available() or freefall.available() or agent_s.available()):
+        # Desktop automation goes through NVIDIA NOCA (Freefall / Agent S3 kept as disabled fallbacks).
         await _run_character_task_pc_control(rec, task, name, requested_by)
         return
 
@@ -2626,7 +2721,7 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
     pid = str(rec.get("target_id") or "pixi")
     rec["status"] = "running"
     rec["started_at"] = _task_now()
-    rec["engine"] = "freefall" if freefall.available() else "agent_s3"
+    rec["engine"] = "noca" if noca.available() else ("freefall" if freefall.available() else "agent_s3")
     ok = False
     try:
         await _emit_task(rec, "started")
@@ -2656,6 +2751,8 @@ async def _run_character_task_pc_control(rec: dict[str, Any], task: str, name: s
         rec["reply"] = f"{name} hit an error while controlling the PC: {str(exc)[:400]}"
     finally:
         try:
+            if noca.is_active():
+                await noca.stop()
             if agent_s.is_active():
                 await agent_s.stop()
             if freefall.is_active():
@@ -3111,7 +3208,9 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     }
     _save_task(rec)
     await _emit_task(rec, "started")
-    use_pc_control = str(route or "").strip().lower() == "pc_control" and (freefall.available() or agent_s.available())
+    use_pc_control = str(route or "").strip().lower() == "pc_control" and (
+        noca.available() or freefall.available() or agent_s.available()
+    )
     heartbeat = None if use_pc_control else asyncio.create_task(_task_heartbeat(rec))
     error = ""
     preempted = False
@@ -3206,6 +3305,11 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
             except Exception:
                 pass
         if use_pc_control:
+            if noca.is_active():
+                try:
+                    await noca.stop()
+                except Exception:
+                    pass
             if agent_s.is_active():
                 try:
                     await agent_s.stop()
@@ -3302,7 +3406,7 @@ async def respond(text: str, persona_id: str | None = None,
             combined = _combine_preempted_task(preempt_info, raw_text, preempt_action)
             orig_engine = str(preempt_info.get("engine") or "").lower()
             text = combined
-            if orig_engine in ("freefall", "agent_s3", "agent_s", "pc_control", "desktop_control"):
+            if orig_engine in ("noca", "freefall", "agent_s3", "agent_s", "pc_control", "desktop_control"):
                 route_hint = "pc_control"
                 route = "pc_control"
 

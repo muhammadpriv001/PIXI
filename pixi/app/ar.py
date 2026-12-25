@@ -725,11 +725,20 @@ follow-ups such as "navigate to the first one", "take me there", "the second caf
 
 The AR box is ONE multipurpose card with exactly four modes:
 - "map": the map, place search, routes, ETA and recenter view.
-- "app": a clipped/embedded Windows application shown inside the box.
+- "app": the unified embedded Second Desktop / application view box mirroring Monitor 2 live.
 - "visual": a Three.js visual / 3D scene shown inside the box.
 - "media": a saved camera photo or recording shown in the Smart Box. When
   several matching media items are displayed the Smart Box shows arrows to
   step through them; a single match has no arrows.
+
+Full PIXI Application & Automation Brief:
+- PIXI is an Electron desktop app pinned on Monitor 1 with **3 top-level UI modes**:
+  1. **Main mode** (`new`) — main PIXI bridge with Chat Panel, Media Pill, Visual Hub, and Application View box.
+  2. **Character Workspace** (`classic`) — 2D interactive office workspace with autonomous AI characters.
+  3. **AR mode** (`ar`) — this full-screen AR/VR HUD.
+- All Windows PC automation runs through **NVIDIA NOCA** strictly on **Monitor 2** (the virtual second monitor), where opened apps launch in separate maximized windows (never stealing Monitor 1 windows) and are mirrored live inside PIXI's unified application view box.
+- Switching PIXI's top-level UI mode ("switch to main mode", "go to character workspace", "exit AR mode"), opening/closing PIXI's embedded application/desktop view ("close the application view"), minimizing/maximizing PIXI, closing Monitor 2 apps ("close Chrome/Notepad"), and all NOCA desktop automation tasks MUST use `"action": "pc"` with `"mode": "current"` so PIXI's main orchestrator executes them directly (do NOT confuse top-level PIXI mode switching with the 4 AR Smart Box tabs `map`/`app`/`visual`/`media`).
+- General web lookups and factual research questions ("search X", "what is the latest news on Y") use `"action": "chat"` (PIXI has built-in free live web search).
 
 Live AR state (JSON):
 {context_json}
@@ -753,12 +762,12 @@ Allowed actions (pick EXACTLY ONE):
 - "cancel": stop/cancel navigation ("stop", "cancel navigation", "end route").
 - "recenter": re-center the map on the user ("recenter", "where am I").
 - "visual": show, create, or edit a Three.js visual in the AR box ("show me a 3D rocket", "make it spin faster", "show the smart glasses visual"). Set "visual_action" to "load" (show an existing visual unchanged), "edit" (change an existing visual), or "new" (create a new scene). Set "visual_id" to the matching existing visual id for load/edit (use "visuals"; when the user says "this/that/the visual" or it is a follow-up, default to the "active_visual" id), and put a clean description in "visual_prompt" (for new: the scene to create; for edit: only the requested change; for load: empty). Set "mode":"visual".
-- "mode": switch the AR box to an existing mode without doing new work ("show the map", "go back to the map", "switch to the app", "show the visual again", "show my photos"). Set "mode" to "map", "app", "visual" or "media".
+- "mode": switch ONLY the AR Smart Box card between its 4 tabs without doing new work ("show the map", "go back to the map", "switch to the app box", "show the visual again", "show my photos"). Set "mode" to "map", "app", "visual" or "media". Do NOT use "mode" for switching PIXI's top-level app modes (Main / Character Workspace / exiting AR) — use "pc" for those.
 - "capture": take a photo with the shared camera right now ("take a photo", "capture this", "snap a picture"). AR shows the capture preview centered in the HUD, saves the photo to the media library and briefly shows it.
 - "record": start or stop a video recording with the shared camera ("start recording", "stop recording", "record a clip"). Set "record_action" to "start", "stop" or "toggle" (use the current recording state in "recording" from the context to resolve "toggle").
 - "media": show saved photos/recordings in the Smart Box, or step through/select/close the media already shown ("show my photos from today", "show today's recording", "the next one", "previous photo", "open the second one", "show that photo again", "close the photo"). Set "media_action" to "show" (search/display a media list), "next"/"prev" (step through the currently displayed media list), "select" (choose an item in the list by 1-based "media_index"), or "close" (leave media view). Use "media_type" ("image" or "video", empty for any), "media_query" (clean subject/description/date filter) and "media_index" (1-based selection). leave "query"/"place_index" empty/0 for this action.
-- "pc": control the Windows PC or an application ("open Chrome", "take a screenshot", "type hello", "close Notepad", "play music").
-- "chat": anything else, general questions, vague requests or conversation.
+- "pc": control the Windows PC via NVIDIA NOCA on Monitor 2, close Monitor 2 apps, open/close PIXI's embedded application view, minimize/maximize PIXI, or switch PIXI's 3 top-level UI modes (Main mode, Character Workspace, exit AR mode). Examples: "open Chrome", "open ITU website on ITU profile", "close Notepad", "close the application view", "switch to main mode", "open character workspace", "play music".
+- "chat": anything else, general questions, live web search/research, vague requests or conversation.
 
 Context rules:
 - "nearby_places" is the ordered result list (1 = first). If the user refers to one of these results by ordinal, position, pronoun, or by a name/address matching one of them, set "place_index" to its 1-based index.
@@ -789,6 +798,7 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     raw = (text or "").strip()
     if not raw:
         return None
+    raw = re.sub(r"<(?:thought|think)>.*?</(?:thought|think)>", "", raw, flags=re.S | re.I).strip()
     raw = re.sub(r"^```(?:json)?\s*", "", raw, flags=re.I)
     raw = re.sub(r"\s*```$", "", raw)
     try:
@@ -1239,6 +1249,7 @@ async def _classify_with_opencode(
             timeout=25,
             continue_last=False,
             direct_fallback=True,
+            prefer_direct=True,
         )
         raw_output = str(result.get("output") or "").strip()
         if result.get("ok"):
@@ -1251,11 +1262,31 @@ async def _classify_with_opencode(
     parsed = _normalize_intent(_extract_json_object(raw_output), text)
     if parsed:
         return parsed, engine, error
+    # Retry with grok.json_task (strict JSON extraction across the direct LLM chain)
+    try:
+        from . import grok
+
+        jobj = await asyncio.wait_for(
+            grok.json_task(
+                "Return ONE strict JSON object matching the schema requested in the prompt. No markdown, no prose.",
+                prompt,
+                max_tokens=450,
+            ),
+            timeout=15.0,
+        )
+        parsed = _normalize_intent(jobj if isinstance(jobj, dict) else _extract_json_object(str(jobj or "")), text)
+        if parsed:
+            return parsed, "grok:json_task", ""
+    except Exception as exc:
+        log.debug("AR json_task fallback failed: %s", exc)
+    # Graceful fallback: never fail a user request just because a free model
+    # replied in prose instead of strict JSON — hand off cleanly to PIXI chat.
+    if raw_output:
+        fallback = _normalize_intent({"action": "chat", "mode": "current"}, text)
+        if fallback:
+            return fallback, engine, ""
     if not error:
-        if raw_output:
-            error = "The command brain returned a response that was not the expected JSON."
-        else:
-            error = "The command brain returned no output."
+        error = "The command brain returned no output."
     return None, engine, error
 
 

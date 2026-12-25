@@ -62,11 +62,158 @@ def is_desktop_mode() -> bool:
 
 
 def desktop_mode_state() -> dict[str, Any]:
+    displays = desktop_displays()
     return {
         "desktop_mode": bool(_DESKTOP_MODE),
         "updated": _DESKTOP_MODE_UPDATED,
         "primary": primary_desktop_bounds(),
+        "secondary": secondary_desktop_bounds(),
+        "has_secondary": bool(displays.get("has_secondary")),
+        "displays": displays.get("displays") or [],
     }
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint),
+        ("szDevice", ctypes.c_wchar * 32),
+    ]
+
+
+def desktop_displays() -> dict[str, Any]:
+    """Enumerate all Windows displays, separating primary (PIXI) and secondary (NOCA)."""
+    primary_bounds = primary_desktop_bounds()
+    fallback_primary = {
+        "index": 0,
+        "device": r"\\.\DISPLAY1",
+        "primary": True,
+        "bounds": list(primary_bounds),
+        "work": list(primary_bounds),
+        "x": primary_bounds[0],
+        "y": primary_bounds[1],
+        "width": max(1, primary_bounds[2] - primary_bounds[0]),
+        "height": max(1, primary_bounds[3] - primary_bounds[1]),
+    }
+    if sys.platform != "win32":
+        return {
+            "displays": [fallback_primary],
+            "primary": fallback_primary,
+            "secondary": None,
+            "has_secondary": False,
+            "automation_target": fallback_primary,
+        }
+    _ensure_dpi_aware()
+    found: list[dict[str, Any]] = []
+    try:
+        user32 = ctypes.windll.user32
+        MonitorEnumProc = ctypes.WINFUNCTYPE(
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_RECT),
+            ctypes.c_longlong,
+        )
+
+        def _cb(hmon, _hdc, _lprect, _lparam):
+            info = _MONITORINFOEXW()
+            info.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+            if user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(info)):
+                m = info.rcMonitor
+                w = info.rcWork
+                is_prim = bool(info.dwFlags & 1)
+                found.append({
+                    "index": len(found),
+                    "device": str(info.szDevice or ""),
+                    "primary": is_prim,
+                    "bounds": [int(m.left), int(m.top), int(m.right), int(m.bottom)],
+                    "work": [int(w.left), int(w.top), int(w.right), int(w.bottom)],
+                    "x": int(m.left),
+                    "y": int(m.top),
+                    "width": max(1, int(m.right - m.left)),
+                    "height": max(1, int(m.bottom - m.top)),
+                })
+            return 1
+
+        user32.EnumDisplayMonitors(None, None, MonitorEnumProc(_cb), 0)
+    except Exception:
+        found = []
+
+    if not found:
+        found = [fallback_primary]
+    primary = next((d for d in found if d.get("primary")), found[0])
+    secondary = next((d for d in found if not d.get("primary")), None)
+    return {
+        "displays": found,
+        "primary": primary,
+        "secondary": secondary,
+        "has_secondary": secondary is not None,
+        "automation_target": secondary if secondary is not None else primary,
+    }
+
+
+def has_secondary_display() -> bool:
+    return bool(desktop_displays().get("has_secondary"))
+
+
+def secondary_desktop_bounds() -> tuple[int, int, int, int]:
+    """Physical-pixel bounds (left, top, right, bottom) of the secondary monitor (NOCA target).
+    Falls back to the primary desktop when no second monitor is connected."""
+    info = desktop_displays()
+    target = info.get("secondary") or info.get("primary")
+    if isinstance(target, dict) and isinstance(target.get("bounds"), list) and len(target["bounds"]) == 4:
+        b = target["bounds"]
+        return (int(b[0]), int(b[1]), int(b[2]), int(b[3]))
+    return primary_desktop_bounds()
+
+
+def secondary_desktop_work_area() -> tuple[int, int, int, int]:
+    """Physical-pixel work area of the secondary monitor (or primary fallback)."""
+    info = desktop_displays()
+    target = info.get("secondary") or info.get("primary")
+    if isinstance(target, dict) and isinstance(target.get("work"), list) and len(target["work"]) == 4:
+        w = target["work"]
+        return (int(w[0]), int(w[1]), int(w[2]), int(w[3]))
+    return secondary_desktop_bounds()
+
+
+def secondary_desktop_rect() -> dict[str, int]:
+    l, t, r, b = secondary_desktop_bounds()
+    return {"x": l, "y": t, "width": max(1, r - l), "height": max(1, b - t)}
+
+
+def second_desktop_instruction(kind: str = "automation") -> str:
+    """Prompt constraint keeping NOCA strictly on the second monitor while
+    leaving PIXI's Electron window on the primary monitor untouched."""
+    info = desktop_displays()
+    prim = info.get("primary") or {}
+    sec = info.get("secondary")
+    pl, pt, pr, pb = (prim.get("bounds") or list(primary_desktop_bounds()))[:4]
+    if sec:
+        sl, st, sr, sb = sec["bounds"][:4]
+        return (
+            f"IMPORTANT MULTI-DISPLAY ISOLATION: PIXI's Electron UI lives on Monitor 1 "
+            f"(primary: x={pl}..{pr}, y={pt}..{pb}) and must NEVER be clicked, focused, moved, or closed. "
+            f"Perform ALL {kind} strictly on Monitor 2 (secondary automation desktop: "
+            f"x={sl}..{sr}, y={st}..{sb}, {sr - sl}x{sb - st}). "
+            f"Applications are opened full-window maximized on Monitor 2. "
+            f"If you launch any new window, ensure it is placed and maximized on Monitor 2."
+        )
+    return (
+        f"IMPORTANT: Only one monitor is currently detected (x={pl}..{pr}, y={pt}..{pb}). "
+        f"Avoid closing or modifying PIXI's own window while performing {kind}."
+    )
 
 
 def primary_desktop_bounds() -> tuple[int, int, int, int]:

@@ -138,10 +138,9 @@ class LifecycleTests(BaseOrchTest):
         async def fake_research(prompt, profile=""):
             orchestrator.cancel_task(task["id"], "User cancelled mid-task.")
             return {"ok": True, "output": "NASA results"}
-        with patch("app.freefall.available", return_value=True), \
-             patch("app.agent_s.available", return_value=False), \
-             patch("app.freefall.run_task", AsyncMock(return_value={
-                 "ok": True, "app": {"name": "Chrome"}})):
+        with patch("app.noca.available", return_value=True), \
+             patch("app.noca.run_task", AsyncMock(return_value={
+                 "ok": True, "engine": "noca", "app": {"name": "Chrome"}})):
             out = await orchestrator.execute_decision(
                 decision, handlers={"research_runner": fake_research}
             )
@@ -233,18 +232,17 @@ class ChatAcceptanceTests(BaseOrchTest):
 
         calls: list[str] = []
 
-        async def fake_open(task, *, task_id=""):
+        async def fake_open(task, **kwargs):
             calls.append("open")
-            return {"ok": True, "app": {"name": "Chrome"}, "steps": ["launched Chrome"]}
+            return {"ok": True, "engine": "noca", "app": {"name": "Chrome"}, "steps": ["launched Chrome"]}
 
         async def fake_research(prompt, **kwargs):
             calls.append("research")
             return {"ok": True, "output": "NASA Earth science missions include PACE and SWOT.",
                     "model": "test-model"}
 
-        with patch("app.freefall.available", return_value=True), \
-             patch("app.agent_s.available", return_value=False), \
-             patch("app.freefall.run_task", side_effect=fake_open), \
+        with patch("app.noca.available", return_value=True), \
+             patch("app.noca.run_task", side_effect=fake_open), \
              patch.object(agent, "_run_opencode_prompt", side_effect=fake_research):
             res = await agent.respond(
                 "Open Chrome and search for the latest NASA Earth science missions."
@@ -264,10 +262,9 @@ class ChatAcceptanceTests(BaseOrchTest):
         from app import agent
 
         research = AsyncMock(return_value={"ok": True, "output": "should not run"})
-        with patch("app.freefall.available", return_value=True), \
-             patch("app.agent_s.available", return_value=False), \
-             patch("app.freefall.run_task", AsyncMock(return_value={
-                 "ok": False, "error": "Chrome failed to open"})), \
+        with patch("app.noca.available", return_value=True), \
+             patch("app.noca.run_task", AsyncMock(return_value={
+                 "ok": False, "engine": "noca", "error": "Chrome failed to open"})), \
              patch.object(agent, "_run_opencode_prompt", research):
             res = await agent.respond(
                 "Open Chrome and search for the latest NASA Earth science missions."
@@ -323,11 +320,12 @@ class ChatAcceptanceTests(BaseOrchTest):
     async def test_task_requiring_approval_approved(self):
         from app import agent, tools
 
-        with patch.object(tools, "request_approval", AsyncMock(
+        with patch("app.noca.available", return_value=True), \
+             patch.object(tools, "request_approval", AsyncMock(
                 return_value=(True, "approved"))) as approval, \
              patch.object(tools, "execute", AsyncMock(return_value={
                  "ok": True, "result": "Deleted the requested file",
-                 "steps": ["removed file"], "engine": "freefall",
+                 "steps": ["removed file"], "engine": "noca",
              })):
             res = await agent.respond("Open Chrome and delete my saved passwords file")
         approval.assert_awaited_once()
