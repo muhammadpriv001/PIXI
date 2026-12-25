@@ -6,6 +6,7 @@ pixi/media/
 !pixi/media/.gitkeep
 pixi/agent_s_runtime/.venv/
 pixi/freefall_runtime/.venv/
+pixi/noca_runtime/
 pixi/data/agent_s_runs/
 pixi/data/
 pixi/models/

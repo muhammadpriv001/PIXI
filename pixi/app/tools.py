@@ -417,6 +417,103 @@ def _send_keys(keys: str) -> dict[str, Any]:
     return _run_shell(script, timeout=30)
 
 
+def _close_app_sync(target: str) -> dict[str, Any]:
+    """Close a named Windows application cleanly (or the active app on Monitor 2
+    when target is blank), never touching PIXI's own Electron window or shells."""
+    from . import automation
+
+    clean = (target or "").strip()
+    sec_l, sec_t, sec_r, sec_b = automation.secondary_desktop_bounds()
+    has_sec = automation.has_secondary_display()
+    ps = r"""
+param([string]$Target, [int]$SL, [int]$ST, [int]$SR, [int]$SB, [int]$HasSec)
+Add-Type @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class PixiCloseHelper {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder sb, int max);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT r);
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr w, IntPtr l);
+  public static List<IntPtr> VisibleWindows() {
+    var list = new List<IntPtr>();
+    EnumWindows(delegate(IntPtr h, IntPtr l) {
+      if (IsWindowVisible(h)) list.Add(h);
+      return true;
+    }, IntPtr.Zero);
+    return list;
+  }
+  public static string Title(IntPtr h) {
+    var sb = new StringBuilder(512);
+    GetWindowText(h, sb, sb.Capacity);
+    return sb.ToString();
+  }
+  public static uint Pid(IntPtr h) { uint p = 0; GetWindowThreadProcessId(h, out p); return p; }
+  public static int[] Rect(IntPtr h) { RECT r; GetWindowRect(h, out r); return new int[] { r.Left, r.Top, r.Right, r.Bottom }; }
+}
+"@
+$skip = @('explorer','powershell','pwsh','conhost','textinputhost','applicationframehost','shellexperiencehost','searchhost','startmenuexperiencehost')
+$q = $Target.ToLowerInvariant().Trim()
+$closed = New-Object System.Collections.ArrayList
+foreach ($h in [PixiCloseHelper]::VisibleWindows()) {
+  $title = [PixiCloseHelper]::Title($h)
+  if (-not $title -or $title -like '*PIXI - Personal Interactive*') { continue }
+  $wpid = [int][PixiCloseHelper]::Pid($h)
+  $pname = ''
+  try { $pname = (Get-Process -Id $wpid -ErrorAction SilentlyContinue).ProcessName.ToLowerInvariant() } catch {}
+  if (-not $pname -or $skip -contains $pname) { continue }
+  if ($pname -eq 'electron' -and $title -like '*PIXI*') { continue }
+  $r = [PixiCloseHelper]::Rect($h)
+  $cx = [int](($r[0] + $r[2]) / 2); $cy = [int](($r[1] + $r[3]) / 2)
+  $onSec = ($HasSec -eq 1) -and ($cx -ge $SL) -and ($cx -lt $SR) -and ($cy -ge $ST) -and ($cy -lt $SB)
+  $matched = $false
+  if ($q) {
+    if ($title.ToLowerInvariant().Contains($q) -or $pname.Contains($q)) { $matched = $true }
+  } elseif ($onSec) {
+    $matched = $true
+  }
+  if ($matched) {
+    [void][PixiCloseHelper]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero)
+    [void]$closed.Add("$pname ($title)")
+    if (-not $q) { break }
+  }
+}
+@{ ok = ($closed.Count -gt 0); closed = @($closed); target = $Target } | ConvertTo-Json -Compress
+"""
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command", f"& {{ {ps} }} -Target {json.dumps(clean)} -SL {sec_l} -ST {sec_t} -SR {sec_r} -SB {sec_b} -HasSec {1 if has_sec else 0}"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if sys.platform == "win32" else 0,
+        )
+        raw = (proc.stdout or "").strip()
+        data = json.loads(raw.splitlines()[-1]) if raw else {}
+        if data.get("ok"):
+            closed_list = data.get("closed") or []
+            if isinstance(closed_list, str):
+                closed_list = [closed_list]
+            return {
+                "ok": True,
+                "target": clean or "Monitor 2 active app",
+                "closed": ", ".join(str(x) for x in closed_list[:5]),
+                "message": f"Closed {', '.join(str(x) for x in closed_list[:5])}.",
+            }
+        return {
+            "ok": False,
+            "target": clean,
+            "error": f"No matching open window found for '{clean}'." if clean else "No open application window found on Monitor 2.",
+        }
+    except Exception as exc:
+        return {"ok": False, "target": clean, "error": str(exc)[:240]}
+
+
 # --------------------------------------------------------------------------- #
 # tool catalogue
 # --------------------------------------------------------------------------- #
@@ -519,11 +616,51 @@ TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "pc_control",
-            "description": "Open an installed application from the app ribbon and interact with it using Freefall desktop automation: Freefall sees the screen, clicks/types/scrolls, and works inside the opened application window. The app is opened from its applicationRibbon entry and embedded in the PIXI app box when possible; mouse actions are restricted to that app window above the taskbar. When Desktop (Whole Screen) mode is active, all automation is restricted to the primary desktop area only. Do NOT use this to send WhatsApp messages - use whatsapp_send / whatsapp_schedule instead.",
+            "description": "Control the PC and installed Windows applications on Monitor 2 (the local virtual second monitor) using NVIDIA NOCA desktop automation: NOCA sees Monitor 2, clicks/types/scrolls, uses UI Automation/browser/terminal tools, and opens apps full-window maximized on Monitor 2 while PIXI stays untouched on Monitor 1. Do NOT use this to send WhatsApp messages (use whatsapp_send / whatsapp_schedule), and do NOT use this to open or close PIXI's own embedded desktop preview box (use desktop_view instead).",
             "parameters": {
                 "type": "object",
                 "properties": {"task": {"type": "string", "description": "Complete natural-language instruction for what to do on the PC."}},
                 "required": ["task"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_view",
+            "description": "Control PIXI's own Electron app window, its 3 UI modes (Main / 'new', Character Workspace / 'classic', AR mode / 'ar'), and its unified embedded Second Desktop / application preview box. Use this whenever the user asks to switch PIXI modes, open or close the embedded desktop/app view in PIXI, or minimize/maximize PIXI's Electron window (never use pc_control for PIXI's own UI).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["open", "close", "minimize_pixi", "maximize_pixi", "switch_mode"],
+                        "description": "UI action to perform on PIXI's modes, embedded desktop view, or Electron window.",
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": ["new", "classic", "ar"],
+                        "description": "Target PIXI UI mode when action='switch_mode': 'new' (Main mode), 'classic' (Character Workspace), or 'ar' (AR mode).",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_app",
+            "description": "Close an opened Windows application cleanly (by application name/title, or the active app on Monitor 2 if omitted). Never closes PIXI's own Electron window or system shells.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {
+                        "type": "string",
+                        "description": "Name or window title of the application to close (e.g. 'Chrome', 'Notepad', 'Spotify'), or empty to close the active app on Monitor 2.",
+                    }
+                },
+                "required": [],
             },
         },
     },
@@ -1146,7 +1283,67 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str,
         return await asyncio.to_thread(_send_keys, str(args.get("keys", "")))
     if name == "system_info":
         return await asyncio.to_thread(_system_info)
+    if name == "desktop_view":
+        from . import automation, events
+        action = str(args.get("action") or "close").strip().lower()
+        if action == "open":
+            automation.set_desktop_mode(True)
+            await events.broadcast({
+                "type": "automation.app.open",
+                "request_id": f"dv-{int(time.time())}",
+                "engine": "pixi_ui",
+                "app": {
+                    "id": "__desktop__",
+                    "name": "Second Desktop (NOCA)",
+                    "appId": "__desktop__",
+                    "launch": "desktop",
+                    "kind": "desktop",
+                    "exe": "",
+                },
+            })
+            return {"ok": True, "action": "open", "message": "Opened PIXI's embedded Second Desktop view."}
+        if action == "switch_mode":
+            raw_mode = str(args.get("mode") or "new").strip().lower()
+            mode_map = {
+                "new": ("new", "Main"),
+                "main": ("new", "Main"),
+                "bridge": ("new", "Main"),
+                "classic": ("classic", "Character Workspace"),
+                "workspace": ("classic", "Character Workspace"),
+                "character_workspace": ("classic", "Character Workspace"),
+                "character workspace": ("classic", "Character Workspace"),
+                "office": ("classic", "Character Workspace"),
+                "ar": ("ar", "AR"),
+                "vr": ("ar", "AR"),
+            }
+            target_mode, label = mode_map.get(raw_mode, ("new", "Main"))
+            await events.broadcast({"type": "pixi.mode.switch", "mode": target_mode, "engine": "pixi_ui"})
+            return {"ok": True, "action": "switch_mode", "mode": target_mode, "message": f"Switched PIXI to {label} mode."}
+        if action == "minimize_pixi":
+            await events.broadcast({"type": "pixi.window.minimize", "engine": "pixi_ui"})
+            return {"ok": True, "action": "minimize_pixi", "message": "Minimized PIXI."}
+        if action == "maximize_pixi":
+            await events.broadcast({"type": "pixi.window.maximize", "engine": "pixi_ui"})
+            return {"ok": True, "action": "maximize_pixi", "message": "Toggled PIXI window maximize."}
+        automation.set_desktop_mode(False)
+        await events.broadcast({"type": "automation.app.close", "engine": "pixi_ui"})
+        return {"ok": True, "action": "close", "message": "Closed PIXI's embedded Second Desktop view."}
+    if name == "close_app":
+        return await asyncio.to_thread(_close_app_sync, str(args.get("target") or "").strip())
     if name == "pc_control":
+        from . import noca
+
+        if noca.available():
+            res = await noca.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}",
+                                      approved=approved)
+            return {
+                "ok": bool(res.get("ok")),
+                "result": res.get("result", ""),
+                "error": res.get("error", ""),
+                "steps": res.get("steps", []),
+                "provider": res.get("model", "noca"),
+                "engine": "noca",
+            }
         from . import freefall
 
         if freefall.available():
@@ -1162,15 +1359,24 @@ async def _dispatch(name: str, args: dict[str, Any], persona_id: str,
             }
         from . import agent_s
 
-        res = await agent_s.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}",
-                                     approved=approved)
+        if agent_s.available():
+            res = await agent_s.run_task(str(args.get("task", "")), task_id=f"tool-{persona_id}",
+                                         approved=approved)
+            return {
+                "ok": bool(res.get("ok")),
+                "result": res.get("result", ""),
+                "error": res.get("error", ""),
+                "steps": res.get("steps", []),
+                "provider": res.get("provider", ""),
+                "engine": "agent_s3",
+            }
         return {
-            "ok": bool(res.get("ok")),
-            "result": res.get("result", ""),
-            "error": res.get("error", ""),
-            "steps": res.get("steps", []),
-            "provider": res.get("provider", ""),
-            "engine": "agent_s3",
+            "ok": False,
+            "result": "",
+            "error": noca.setup_hint(),
+            "steps": [],
+            "provider": "",
+            "engine": "noca",
         }
     if name == "run_opencode":
         return await _run_opencode(args)

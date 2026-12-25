@@ -34,7 +34,7 @@ from fastapi.responses import FileResponse, JSONResponse, HTMLResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification, vision, visual_intelligence
+from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, noca, noca_provider, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification, vision, visual_intelligence
 from . import audio as audio_mod
 from . import speech
 
@@ -361,9 +361,13 @@ async def _startup() -> None:
         _MEMORY_GROWTH_TASK = _asyncio.create_task(_memory_growth_loop())
     except Exception:
         _MEMORY_GROWTH_TASK = None
-    # Native control overlay (hidden until Agent S3 takes control of the PC).
+    # Native control overlay (breathing border / Drop cursor) is disabled for
+    # NOCA background automation; only launch it if legacy fallback is enabled.
     try:
-        agent_s.ensure_overlay(force=True)
+        if config.LEGACY_AUTOMATION_FALLBACK:
+            agent_s.ensure_overlay(force=True)
+        else:
+            agent_s.stop_overlay()
     except Exception:
         pass
     # WhatsApp WebSocket bridge server: accepts connections from the Node.js
@@ -426,6 +430,10 @@ async def _shutdown() -> None:
     except Exception:
         pass
     try:
+        await noca.stop_all()
+    except Exception:
+        pass
+    try:
         await agent_s.stop_all()
     except Exception:
         pass
@@ -463,9 +471,26 @@ class ControlIn(BaseModel):
 @app.get("/api/control/state")
 def control_state() -> dict[str, Any]:
     """State polled by the desktop overlay and the UI (no auth: localhost only)."""
-    return {"ok": True, **agent_s.get_state(), "available": agent_s.available(),
-            "freefall": freefall.get_state(), "freefall_available": freefall.available(),
-            "desktop_mode": automation.desktop_mode_state()}
+    return {
+        "ok": True,
+        **noca.get_state(),
+        "available": noca.available(),
+        "noca": noca.get_state(),
+        "noca_available": noca.available(),
+        "noca_status": noca.status_summary(),
+        "agent_s": agent_s.get_state(),
+        "agent_s_available": agent_s.available(),
+        "freefall": freefall.get_state(),
+        "freefall_available": freefall.available(),
+        "desktop_mode": automation.desktop_mode_state(),
+        "displays": automation.desktop_displays(),
+    }
+
+
+@app.get("/api/noca/status")
+def noca_status() -> dict[str, Any]:
+    """Readiness diagnostics for NVIDIA NOCA and the second display."""
+    return {"ok": True, **noca.status_summary()}
 
 
 @app.post("/api/apps/catalog")
@@ -497,7 +522,7 @@ async def automation_app_ready(request: Request) -> dict[str, Any]:
         body = {}
     if not isinstance(body, dict):
         raise HTTPException(400, "Invalid payload.")
-    accepted = freefall.resolve_app_ready(body)
+    accepted = noca.resolve_app_ready(body) or freefall.resolve_app_ready(body)
     return {"ok": True, "accepted": accepted}
 
 
@@ -533,22 +558,48 @@ async def control_start(body: ControlIn, token: str = Header("", alias="X-Pixi-T
     task = (body.task or "").strip()
     if not task:
         raise HTTPException(400, "No task text.")
+    if noca.is_active():
+        raise HTTPException(409, "NOCA is already controlling the second desktop.")
+    if noca.available():
+        asyncio.create_task(noca.run_task(task))
+        await asyncio.sleep(0)
+        return {"ok": True, **noca.get_state()}
     if agent_s.is_active():
         raise HTTPException(409, "Agent S3 is already controlling the PC.")
-    if not agent_s.available():
-        raise HTTPException(503, "Agent S3 runtime, OCR or model provider is unavailable.")
-    asyncio.create_task(agent_s.run_task(task, max_turns=body.max_turns))
-    await asyncio.sleep(0)
-    return {"ok": True, **agent_s.get_state()}
+    if agent_s.available():
+        asyncio.create_task(agent_s.run_task(task, max_turns=body.max_turns))
+        await asyncio.sleep(0)
+        return {"ok": True, **agent_s.get_state()}
+    raise HTTPException(503, noca.setup_hint())
 
 
 @app.post("/api/control/stop")
 async def control_stop(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
+    if noca.is_active():
+        await noca.stop()
     await agent_s.stop()
     if freefall.is_active():
         await freefall.stop()
-    return {"ok": True, **agent_s.get_state(), "freefall": freefall.get_state()}
+    return {"ok": True, **noca.get_state(), "noca": noca.get_state(), "freefall": freefall.get_state()}
+
+
+# Loopback OpenAI-compatible model-chain proxy for NVIDIA NOCA (free/mixed
+# model fallback with automatic cooldown, matching OpenCode's model chain).
+@app.post("/api/noca/v1/chat/completions")
+async def noca_chat_completions(request: Request):
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Loopback only.")
+    return await noca_provider.chat_completions(request)
+
+
+@app.get("/api/noca/v1/models")
+async def noca_list_models(request: Request):
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1", "localhost"):
+        raise HTTPException(403, "Loopback only.")
+    return noca_provider.list_models()
 
 
 # Loopback OpenAI-compatible endpoint used by the local Agent S3 runtime for

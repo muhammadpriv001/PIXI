@@ -7,6 +7,70 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [8.2.0] - 2026-12-26
+
+NVIDIA NOCA desktop automation on an isolated virtual second monitor, free multi-provider
+model chaining (Gemini, Kilo, OpenRouter, Groq, OpenCode), free built-in live web search,
+unified PIXI UI / 3-mode control across Main, Character Workspace and AR, and UI polish.
+
+### Added
+- **NVIDIA NOCA desktop automation (`pixi/app/noca.py`, `pixi/scripts/setup_noca.ps1`):**
+  replaced default PC-control automation with [NVIDIA NOCA](https://github.com/NVIDIA/NOCA),
+  auto-starting local Windows `computer_controller` (`:8000`) and `terminal_controller` (`:8002`)
+  with locally generated TLS certificates and bearer auth, plus automatic Windows compatibility
+  patches for `msvcrt` runner locking and temporary task workspaces.
+- **OpenCode-style NOCA model-chain proxy (`pixi/app/noca_provider.py`, `/api/noca/v1`):**
+  loopback OpenAI-compatible proxy supporting `NOCA_MODEL` + `NOCA_MODELS` fallback chaining
+  across Google AI Studio (`GEMINI_API_KEY` — live-verified `gemini-3.5-flash-lite`,
+  `gemini-3-flash-preview`, `gemini-3.1-flash-lite`, `gemini-helium`, `gemma-4-26b-a4b-it`),
+  Kilo Code (`KILO_API_KEY`), OpenRouter (`OPENROUTER_API_KEY`), OpenCode (`OPENCODE_API_KEY`),
+  Groq (`GROQ_API_KEY`), NVIDIA NIM (`NVIDIA_API_KEY`), and custom OpenAI-compatible endpoints.
+  Includes smart text-vs-vision routing, PNG-to-JPEG screenshot compression (preserving exact
+  coordinates), Gemini `thought_signature` caching, tool-attached image adaptation, and
+  oversized JSON-schema simplification for Gemini's constrained-decoding limits.
+- **Virtual second-monitor isolation & zero-touch setup (`pixi/scripts/install_virtual_display.ps1`, `pixi/run.ps1`, `pixi/app/automation.py`, `pixi/electron/main.js`, `pixi/electron/embed_app.ps1`):**
+  `run.ps1` automatically installs the signed Virtual Display Driver and NOCA runtime if missing.
+  PIXI's Electron window stays pinned on Monitor 1 while NOCA and ribbon-launched apps open
+  full-window maximized in separate windows (`--new-window` for browsers/VS Code) on Monitor 2,
+  mirrored live edge-to-edge in PIXI's unified view-only `<video>` application box via Electron's
+  hardware-accelerated `desktopCapturer` (with no automation cursor/border overlays).
+- **100% free, zero-API-key live web search (`pixi/app/web_search.py`, `pixi/app/orchestrator.py`):**
+  added DuckDuckGo HTML/Lite + Wikipedia OpenSearch grounding directly into PIXI's research
+  specialist so any active LLM (Groq, OpenCode, Gemini, Kilo, OpenRouter) gets real, cited
+  live web results without paid search APIs.
+- **Full PIXI UI & 3-mode voice/chat control (`pixi/app/tools.py`, `pixi/app/orchestrator.py`, `pixi/app/ar.py`, `pixi/static/app.js`, `pixi/skillset.md`):**
+  added `desktop_view` (`open`, `close`, `minimize_pixi`, `maximize_pixi`, `switch_mode` for
+  Main `new`, Character Workspace `classic`, and AR `ar`) and `close_app` tools with semantic
+  intent classification (`pixi_ui`, `close_app`, `close_both`, `noca`) and full app briefs in
+  both the main orchestrator and AR command brain.
+- **Dedicated media pill (`pixi/static/index.html`, `pixi/static/style.css`, `pixi/static/vision-main-ui.js`):**
+  moved camera photo/record/library controls out of the chat composer into `#vision-media-pill`
+  between the Chat Panel and Visual Hub, switching automatically to compact icon-only buttons
+  while recording, morphed, or narrow.
+- **Legacy fallback toggle (`PIXI_LEGACY_AUTOMATION_FALLBACK=0`):**
+  Freefall and Agent S3 remain in the codebase as disabled fallbacks by default.
+
+### Changed
+- **OpenCode & direct HTTP model chains (`pixi/app/config.py`, `pixi/app/grok.py`, `pixi/.env.example`):**
+  added `google/` + `gemini/` provider support and live-verified Gemini models to `OPENCODE_MODELS`
+  and `NOCA_MODELS`.
+- **Contextual follow-ups for NOCA (`pixi/app/orchestrator.py`, `pixi/app/noca.py`):**
+  short desktop follow-ups (e.g. `"open the website"`) automatically pass recent chat turns as
+  context to NOCA; completed runs whose assessor pauses on evidence formatting return `ok: true`
+  with the assessor's conclusion, and genuine `awaiting_input` pauses surface NOCA's exact question.
+
+### Fixed
+- **Electron UI hang:** removed the cross-process Win32 `PixiAppViewport` popup window and GDI
+  polling loop in favor of native `desktopCapturer` mirroring, eliminating Electron/PowerShell hangs.
+- **AR mode stuck on thinking/processing & JSON errors (`pixi/app/ar.py`, `pixi/static/ar.js`):**
+  enabled `prefer_direct=True` for fast AR intent classification, added geolocation/request timeouts
+  in `ar.js`, stripped `<thought>`/`<think>` blocks before JSON parsing, and added `grok.json_task`
+  + graceful chat fallbacks so non-JSON model replies never fail AR tasks.
+- **Desktop routing accuracy (`pixi/app/orchestrator.py`):**
+  fixed `"open ... on <name> google profile"` being misrouted to web research, fixed
+  `_classify_desktop_intent()` calling nonexistent `grok.chat()` (now `grok.json_task()`), and
+  prevented `"switch to AR mode"` from being intercepted by AR map navigation.
+
 ## [8.1.0] - 2026-12-25
 
 Unified real-time Visual Intelligence across New Mode, Character Workspace and AR,

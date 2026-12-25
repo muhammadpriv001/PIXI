@@ -26,6 +26,7 @@ contextBridge.exposeInMainWorld(
     close: () => ipcRenderer.invoke('pixi:window-close'),
     listInstalledApps: () => ipcRenderer.invoke('pixi:list-installed-apps'),
     openEmbeddedApp: (payload) => ipcRenderer.invoke('pixi:embed-app-open', payload && typeof payload === 'object' ? payload : {}),
+    secondDesktopInfo: () => ipcRenderer.invoke('pixi:second-desktop-info'),
     layoutEmbeddedApp: (rect) => ipcRenderer.invoke('pixi:embed-app-layout', rect && typeof rect === 'object' ? rect : {}),
     maximizeEmbeddedApp: () => ipcRenderer.invoke('pixi:embed-app-maximize'),
     closeEmbeddedApp: () => ipcRenderer.invoke('pixi:embed-app-close'),

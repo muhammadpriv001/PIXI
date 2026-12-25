@@ -497,10 +497,19 @@ def classify_request(text: str, *, route_hint: str = "",
         return _finish_decision(decision, "system_information", 0.85,
                                 reason="system information keywords")
 
-    # AR / map navigation.  Skipped while executing an AR hand-off to avoid recursion.
+    # AR / map navigation.  Skipped while executing an AR hand-off to avoid recursion,
+    # and skipped when the user is explicitly asking to switch PIXI's UI mode (handled by pixi_ui).
+    _is_mode_switch = _has_any(
+        low,
+        r"\b(?:switch|change|go|enter|open|launch|back|exit|leave)\b.{0,24}\b"
+        r"(?:ar\s+mode|main\s+mode|new\s+mode|classic\s+mode|character\s+workspace|workspace\s+mode)\b",
+    )
+    if _is_mode_switch:
+        return _finish_decision(decision, "pc_control", 0.9, reason="PIXI UI mode switch")
+
     if not _IN_AR_EXECUTION.get() and _has_any(
         low,
-        r"\baugmented\s+reality\b|\bar\s+(?:mode|map|navigation|view)\b|"
+        r"\baugmented\s+reality\b|\bar\s+(?:map|navigation|view)\b|"
         r"\bnavigate\s+to\b|\bdirections\s+to\b|\bnearby\b|\bnear\s+me\b|"
         r"\bshow\s+(?:it\s+)?on\s+(?:the\s+)?map\b|\bmap\s+of\b",
     ):
@@ -524,11 +533,19 @@ def classify_request(text: str, *, route_hint: str = "",
         return decision
 
     # Research / live information lookup.
-    if _has_any(
+    # Only treat "google <topic>" as a web-search verb when it is NOT part of a
+    # desktop action ("open ... in google / on ITU google profile / google chrome").
+    _starts_desktop_action = _has_any(
+        low,
+        r"^(?:please\s+|can\s+you\s+|could\s+you\s+)?(?:open|launch|close|click|type|switch\s+to|show)\b",
+    )
+    if not _starts_desktop_action and _has_any(
         low,
         r"\bresearch\b|\bsearch\s+(?:the\s+)?(?:web|internet|online)\b|"
+        r"\bsearch\b.+\bon\s+(?:google|the\s+web|internet|online)\b|"
         r"\bweb\s+search\b|\blook\s+(?:it\s+)?up\b|\blook\s+up\b|"
-        r"\bgoogle\s+(?!chrome\b)|\blatest\s+(?:news|on|about|version|release)\b|"
+        r"(?:^|(?:please|just|can\s+you|could\s+you)\s+)google\s+(?!(?:chrome|profile|account|docs|drive|sheets|slides|maps|meet|calendar|mail|classroom)\b)|"
+        r"\blatest\s+(?:news|on|about|version|release)\b|"
         r"\bfind\s+(?:out|information)\b|\bcurrent\s+(?:events|news)\b|"
         r"\bbrowse\s+(?:for|the\s+web)\b|\bwhat(?:'s|\s+is)\s+the\s+latest\b",
     ):
@@ -1081,10 +1098,13 @@ async def _execution_open_app(task: dict[str, Any], app: str,
                 "error": "No application was named.", "reply": "Which app should I open?",
                 "evidence": {"engine": ""}}
     try:
-        from . import agent_s, freefall, tools
+        from . import agent_s, freefall, noca, tools
 
         engine = ""
-        if freefall.available():
+        if noca.available():
+            res = await noca.run_task(f"Open {target}", task_id=str(task.get("id") or ""))
+            engine = "noca"
+        elif freefall.available():
             res = await freefall.run_task(f"Open {target}", task_id=str(task.get("id") or ""))
             engine = "freefall"
         elif agent_s.available():
@@ -1122,18 +1142,164 @@ async def _execution_open_app(task: dict[str, Any], app: str,
             "reply": reply, "evidence": evidence, "model": ""}
 
 
+async def _classify_desktop_intent(text: str) -> dict[str, Any]:
+    """Semantically decide whether a desktop/window request is:
+    - a PIXI Electron UI action (open/close the unified embedded desktop view,
+      minimize/maximize PIXI itself),
+    - closing an opened Windows application on Monitor 2, or
+    - a real desktop automation task for NVIDIA NOCA.
+
+    Uses the configured lightweight LLM (no hardcoded keyword lists). Returns
+    {"route": "noca"} on any error or when offline so NOCA remains the default.
+    """
+    try:
+        from . import automation, grok
+
+        dm = automation.is_desktop_mode()
+        sys_prompt = (
+            "Classify the user's request into ONE compact JSON object with no extra text.\n"
+            "Full PIXI Application Brief:\n"
+            "- PIXI is an Electron desktop app pinned on Monitor 1.\n"
+            "- PIXI has 3 built-in UI modes that the user can switch between at any time:\n"
+            "  * 'new' = Main mode (default PIXI bridge with Chat Panel, Media Pill, Visual Hub, and Application View box).\n"
+            "  * 'classic' = Character Workspace mode (2D interactive office with autonomous AI characters).\n"
+            "  * 'ar' = AR mode (full-screen AR/VR HUD with live camera, map, navigation, smart box, and voice overlay).\n"
+            "- PIXI also has a unified embedded Second Desktop / application view box "
+            "(also called 'application view', 'app view', 'application box', 'desktop view', 'embedded view', or 'preview box'; currently "
+            + ("OPEN" if dm else "CLOSED")
+            + "). Apps launched for automation run on Monitor 2 and are mirrored inside PIXI's application view box.\n"
+            "Routes:\n"
+            "1. {\"route\":\"pixi_ui\",\"action\":\"switch_mode\",\"mode\":\"new\"|\"classic\"|\"ar\"}\n"
+            "   Use when the user asks to switch/open/go to Main mode ('new'), Character Workspace ('classic'), or AR mode ('ar'), or exit AR/workspace back to Main mode.\n"
+            "2. {\"route\":\"pixi_ui\",\"action\":\"open\"|\"close\"|\"minimize_pixi\"|\"maximize_pixi\"}\n"
+            "   Use when the user wants to open/close PIXI's own embedded application view / desktop view box (e.g. 'close the application view in our app', 'close the desktop view', 'hide the app box'), or minimize/maximize PIXI's Electron window.\n"
+            "3. {\"route\":\"close_app\",\"target\":\"<app name or empty>\"}\n"
+            "   Use when the user wants to close an opened Windows application on Monitor 2 (e.g. Chrome/Google, Notepad, VS Code, Calculator) WITHOUT closing PIXI's view.\n"
+            "4. {\"route\":\"close_both\",\"target\":\"<app name or empty>\"}\n"
+            "   Use when the user asks to BOTH close an opened Windows application AND close PIXI's application view / desktop view.\n"
+            "5. {\"route\":\"noca\"}\n"
+            "   Use for all other desktop automation tasks (opening external Windows apps/websites, clicking, typing, browsing, multi-step UI work)."
+        )
+        parsed = await asyncio.wait_for(
+            grok.json_task(sys_prompt, text, max_tokens=320),
+            timeout=12.0,
+        )
+        if isinstance(parsed, dict) and parsed.get("route") in ("pixi_ui", "close_app", "close_both", "noca"):
+            return parsed
+    except Exception:
+        pass
+    return {"route": "noca"}
+
+
 async def _execution_pc_control(task: dict[str, Any], text: str,
                                 persona_id: str) -> dict[str, Any]:
     try:
-        from . import agent_s, freefall, tools
+        from . import agent_s, freefall, noca, tools
 
-        if not freefall.available() and not agent_s.available():
+        # Semantically handle PIXI Electron UI / embedded desktop-view controls
+        # and simple app-closing directly instead of sending them to NOCA.
+        intent = await _classify_desktop_intent(text)
+        route = str(intent.get("route") or "noca")
+        if route == "pixi_ui":
+            action = str(intent.get("action") or "close").strip().lower()
+            ui_args: dict[str, Any] = {"action": action}
+            if action == "switch_mode":
+                ui_args["mode"] = str(intent.get("mode") or "new").strip().lower()
+            res = await tools.execute(
+                "desktop_view", ui_args,
+                persona_id=persona_id or "pixi", auto_approve=True,
+            )
+            ok = bool(isinstance(res, dict) and res.get("ok"))
+            msg = str((res or {}).get("message") or ("Done." if ok else "Could not update PIXI view."))
+            return {
+                "ok": ok,
+                "tool": "desktop_view",
+                "specialist": "execution",
+                "error": "" if ok else str((res or {}).get("error") or "desktop_view failed"),
+                "reply": msg,
+                "evidence": {"engine": "pixi_ui", "action": action, "result": msg, "raw_ok": ok},
+                "model": "",
+            }
+        if route == "close_both":
+            target = str(intent.get("target") or "").strip()
+            app_res = await tools.execute(
+                "close_app", {"target": target},
+                persona_id=persona_id or "pixi", auto_approve=True,
+            )
+            view_res = await tools.execute(
+                "desktop_view", {"action": "close"},
+                persona_id=persona_id or "pixi", auto_approve=True,
+            )
+            ok_app = bool(isinstance(app_res, dict) and app_res.get("ok"))
+            ok_view = bool(isinstance(view_res, dict) and view_res.get("ok"))
+            ok = ok_view or ok_app
+            parts: list[str] = []
+            if ok_app:
+                parts.append(str(app_res.get("message") or f"Closed {target or 'the application'}."))
+            elif target:
+                parts.append(str((app_res or {}).get("error") or f"Could not close {target}."))
+            if ok_view:
+                parts.append(str(view_res.get("message") or "Closed PIXI's embedded application view."))
+            msg = " ".join(p.strip() for p in parts if p and p.strip()) or "Closed the application and PIXI view."
+            return {
+                "ok": ok,
+                "tool": "desktop_view",
+                "specialist": "execution",
+                "error": "" if ok else "Could not close application and view.",
+                "reply": msg,
+                "evidence": {"engine": "pixi_ui", "action": "close_both", "target": target, "result": msg, "raw_ok": ok},
+                "model": "",
+            }
+        if route == "close_app":
+            target = str(intent.get("target") or "").strip()
+            res = await tools.execute(
+                "close_app", {"target": target},
+                persona_id=persona_id or "pixi", auto_approve=True,
+            )
+            ok = bool(isinstance(res, dict) and res.get("ok"))
+            msg = str((res or {}).get("message") or (res or {}).get("error") or ("Closed the application." if ok else "Could not close the application."))
+            return {
+                "ok": ok,
+                "tool": "close_app",
+                "specialist": "execution",
+                "error": "" if ok else str((res or {}).get("error") or "close_app failed"),
+                "reply": msg,
+                "evidence": {"engine": "close_app", "target": target, "result": msg, "raw_ok": ok},
+                "model": "",
+            }
+
+        if not noca.available() and not freefall.available() and not agent_s.available():
+            hint = noca.setup_hint()
             return {"ok": False, "tool": "pc_control", "specialist": "execution",
-                    "error": "No desktop automation runtime is available.",
-                    "reply": "I couldn't run that desktop task because neither Freefall nor Agent S3 is available.",
+                    "error": hint,
+                    "reply": f"I couldn't run that desktop task. {hint}",
                     "evidence": {"engine": ""}}
+        task_text = text
+        # For short or contextual follow-ups ("open the website", "open it",
+        # "click that"), attach the last few chat turns so NOCA resolves
+        # pronouns/references instead of pausing to ask which target was meant.
+        if len(text.strip()) < 140:
+            try:
+                with db.connect() as conn:
+                    rows = conn.execute(
+                        "select role, text from turns where persona_id = ? "
+                        "and role in ('user', 'assistant') order by id desc limit 5",
+                        (persona_id or "pixi",),
+                    ).fetchall()
+                recent_lines: list[str] = []
+                for role, rtxt in reversed(rows):
+                    rt = str(rtxt or "").strip()
+                    if not rt or rt.lower() == text.strip().lower():
+                        continue
+                    recent_lines.append(f"{role}: {rt[:180]}")
+                if recent_lines:
+                    ctx = " | ".join(recent_lines[-4:])
+                    task_text = f"{text}\n(Recent chat context: {ctx})"
+            except Exception:
+                pass
+
         res = await tools.execute(
-            "pc_control", {"task": text}, persona_id=persona_id or "pixi",
+            "pc_control", {"task": task_text}, persona_id=persona_id or "pixi",
             auto_approve=True,
         )
     except Exception as exc:
@@ -1169,18 +1335,44 @@ async def _research_specialist(task: dict[str, Any], query: str, persona_id: str
                                decision: dict[str, Any],
                                handlers: dict[str, Any] | None = None) -> dict[str, Any]:
     q = str(query or "").strip()
-    prompt = (
-        "You are PIXI's research specialist. Research the user's request using the "
-        "available web/search tools in this session. Return a concise, factual summary "
-        "with source links. Never invent sources, facts, or claim you searched if a tool "
-        "did not run. If no live web access is available, say clearly that you could not "
-        "access live web information.\n\n"
-        f"Current date: {time.strftime('%Y-%m-%d')}\n"
-        f"Research request: {q}\n\n"
-        "Findings:"
-    )
     profile = str(decision.get("model_profile") or "")
     runner = (handlers or {}).get("research_runner") if handlers else None
+
+    live_search: dict[str, Any] = {}
+    live_block = ""
+    if runner is None:
+        try:
+            from . import web_search
+
+            live_search = await web_search.search(q, max_results=6)
+            if live_search.get("ok"):
+                live_block = web_search.format_results(live_search)
+        except Exception:
+            live_search = {}
+            live_block = ""
+
+    if live_block:
+        prompt = (
+            "You are PIXI's research specialist. Use the LIVE web search results fetched "
+            "below to answer the user's request accurately and concisely with exact source "
+            "links. Only state facts supported by these results (or additional tools you ran).\n\n"
+            f"Current date: {time.strftime('%Y-%m-%d')}\n"
+            f"Research request: {q}\n\n"
+            f"Live web search results ({live_search.get('provider', 'web')}):\n{live_block}\n\n"
+            "Findings:"
+        )
+    else:
+        prompt = (
+            "You are PIXI's research specialist. Research the user's request using the "
+            "available web/search tools in this session. Return a concise, factual summary "
+            "with source links. Never invent sources, facts, or claim you searched if a tool "
+            "did not run. If no live web access is available, say clearly that you could not "
+            "access live web information.\n\n"
+            f"Current date: {time.strftime('%Y-%m-%d')}\n"
+            f"Research request: {q}\n\n"
+            "Findings:"
+        )
+
     try:
         if runner is not None:
             try:
@@ -1199,6 +1391,16 @@ async def _research_specialist(task: dict[str, Any], query: str, persona_id: str
                 profile=profile,
             )
     except Exception as exc:
+        if live_block:
+            return {
+                "ok": True,
+                "tool": "research",
+                "specialist": "research",
+                "error": "",
+                "reply": f"Here are the live web results for \"{q}\":\n\n{live_block}",
+                "evidence": {"query": q, "output": live_block[:12000], "provider": str(live_search.get("provider") or "web")},
+                "model": str(live_search.get("provider") or "web"),
+            }
         return {"ok": False, "tool": "research", "specialist": "research",
                 "error": str(exc)[:300],
                 "reply": f"I couldn't complete the research: {str(exc)[:200]}",
@@ -1206,6 +1408,9 @@ async def _research_specialist(task: dict[str, Any], query: str, persona_id: str
     res = res if isinstance(res, dict) else {"ok": False, "error": "invalid result"}
     output = str(res.get("output") or res.get("text") or "").strip()
     ok = bool(res.get("ok")) and bool(output)
+    if not ok and live_block:
+        output = f"Here are the live web results for \"{q}\":\n\n{live_block}"
+        ok = True
     error = "" if ok else str(
         res.get("error") or res.get("stderr") or ("No research output returned." if not output else "")
     )[:300]
@@ -1216,8 +1421,8 @@ async def _research_specialist(task: dict[str, Any], query: str, persona_id: str
         "specialist": "research",
         "error": error,
         "reply": reply,
-        "evidence": {"query": q, "output": output[:12000], "model": str(res.get("model") or "")},
-        "model": str(res.get("model") or ""),
+        "evidence": {"query": q, "output": output[:12000], "model": str(res.get("model") or live_search.get("provider") or "")},
+        "model": str(res.get("model") or live_search.get("provider") or ""),
     }
 
 
@@ -1294,7 +1499,7 @@ def verify_outcome(category: str, out: dict[str, Any], *,
     if action == "open_app" or category == "open_app":
         engine = str(ev.get("engine") or "")
         confirmed = bool(ev.get("app") or ev.get("opened") or (
-            engine in ("freefall", "agent_s3") and (ev.get("result") or ev.get("steps"))
+            engine in ("noca", "freefall", "agent_s3") and (ev.get("result") or ev.get("steps"))
         ))
         add("app_open_confirmed", confirmed, f"engine={engine or 'none'}")
         return ok and confirmed, checks
@@ -1334,7 +1539,7 @@ def verify_outcome(category: str, out: dict[str, Any], *,
     if category == "pc_control":
         engine = str(ev.get("engine") or "")
         has_result = bool(ev.get("result") or ev.get("steps"))
-        engine_ok = engine in ("freefall", "agent_s3") or bool(ev.get("raw_ok"))
+        engine_ok = engine in ("noca", "freefall", "agent_s3") or bool(ev.get("raw_ok"))
         add("desktop_result_recorded", has_result, f"engine={engine or 'none'}")
         add("known_desktop_engine", engine_ok)
         return ok and has_result and engine_ok, checks

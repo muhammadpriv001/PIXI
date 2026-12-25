@@ -2186,13 +2186,19 @@
     const send = $(".ar-command-send");
     if (send) send.disabled = true;
     showReply(managerName(), managerName() + " is processing your command.", 0);
+    const ctrl = new AbortController();
+    const abortTimer = setTimeout(() => { try { ctrl.abort(); } catch {} }, 120000);
     try {
-      await ensureLocation();
+      await Promise.race([
+        ensureLocation().catch(() => false),
+        new Promise((resolve) => setTimeout(resolve, 4000)),
+      ]);
       const brain = arBrainPayload();
       pushArHistory("user", clean);
       const res = await fetch("/api/ar/command", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: ctrl.signal,
         body: JSON.stringify({
           text: clean,
           lat: validCoords(AR.loc.lat, AR.loc.lng) ? AR.loc.lat : null,
@@ -2209,10 +2215,14 @@
       await handleCommandResult(data);
       recordAssistantReply(data);
     } catch (err) {
-      const message = "Command failed: " + ((err && err.message) || "network error");
+      const isAbort = err && err.name === "AbortError";
+      const message = isAbort
+        ? "That request timed out. Please try again."
+        : ("Command failed: " + ((err && err.message) || "network error"));
       showReply("PIXI", message, 8000);
       pushArHistory("assistant", message);
     } finally {
+      clearTimeout(abortTimer);
       AR.busy = false;
       if (send) send.disabled = false;
     }
@@ -2989,7 +2999,7 @@
   }
   const DESKTOP_APP_ENTRY = {
     id: '__desktop__',
-    name: 'Desktop (Whole Screen)',
+    name: 'Second Desktop (NOCA)',
     appId: '__desktop__',
     launch: 'desktop',
     kind: 'desktop',

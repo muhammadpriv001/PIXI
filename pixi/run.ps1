@@ -86,7 +86,12 @@ function Stop-PreviousPixi {
       if ($name -ieq "node.exe" -and $cmd -like "*whatsapp_bridge.js*") {
         $match = $true
       }
-      if (($name -ieq "python.exe" -or $name -ieq "pythonw.exe") -and $cmd -like "*app.main:app*") {
+      if (($name -ieq "python.exe" -or $name -ieq "pythonw.exe") -and (
+            $cmd -like "*app.main:app*" -or
+            $cmd -like "*computer_controller.run_server*" -or
+            $cmd -like "*terminal_controller*run_server.py*" -or
+            $cmd -like "*browser_controller*launcher.py*"
+          )) {
         $match = $true
       }
       if ($name -ieq "electron.exe") {
@@ -183,6 +188,46 @@ if (-not (Test-Path $ElectronExe) -and -not (Test-Path $ElectronCmd)) {
     Write-Host "  Install Node.js from https://nodejs.org/ then run this again." -ForegroundColor Red
     Read-Host "  Press Enter to close"
     exit 1
+  }
+}
+
+# Ensure an invisible second monitor (Virtual Display Driver) is installed and
+# extended so NOCA automates Monitor 2 while PIXI stays untouched on Monitor 1.
+if ($env:PIXI_SKIP_VDD_INSTALL -ne "1") {
+  try {
+    Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+    $screenCount = [System.Windows.Forms.Screen]::AllScreens.Count
+    $vddInstaller = Join-Path $PSScriptRoot "scripts\install_virtual_display.ps1"
+    if (($screenCount -lt 2) -and (Test-Path -LiteralPath $vddInstaller)) {
+      Write-Host ""
+      Write-Host "  Only 1 display detected - installing virtual second monitor for NOCA ..." -ForegroundColor Cyan
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $vddInstaller
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "  Virtual second monitor setup did not finish (exit $LASTEXITCODE); continuing with current display." -ForegroundColor Yellow
+      }
+    }
+  } catch {
+    Write-Host "  Virtual second monitor check skipped: $($_.Exception.Message)" -ForegroundColor Yellow
+  }
+}
+
+# Ensure NVIDIA NOCA runtime (agent + Windows controllers + localhost TLS) is
+# installed automatically on first run so the user never has to run setup manually.
+if ($env:PIXI_SKIP_NOCA_INSTALL -ne "1") {
+  $nocaAgentBin = Join-Path $PSScriptRoot "noca_runtime\agent_venv\Scripts\noca-agent.exe"
+  $nocaCtrlPy   = Join-Path $PSScriptRoot "noca_runtime\controllers_venv\Scripts\python.exe"
+  $nocaSetup    = Join-Path $PSScriptRoot "scripts\setup_noca.ps1"
+  if ((-not (Test-Path -LiteralPath $nocaAgentBin) -or -not (Test-Path -LiteralPath $nocaCtrlPy)) -and (Test-Path -LiteralPath $nocaSetup)) {
+    Write-Host ""
+    Write-Host "  Installing NVIDIA NOCA automation runtime (first run only, a few minutes) ..." -ForegroundColor Cyan
+    try {
+      & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $nocaSetup
+      if ($LASTEXITCODE -ne 0) {
+        Write-Host "  NVIDIA NOCA setup did not finish (exit $LASTEXITCODE); PIXI will still start." -ForegroundColor Yellow
+      }
+    } catch {
+      Write-Host "  NVIDIA NOCA setup failed: $($_.Exception.Message); PIXI will still start." -ForegroundColor Yellow
+    }
   }
 }
 

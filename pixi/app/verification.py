@@ -850,7 +850,7 @@ def verify_open_app(args: dict[str, Any], result: dict[str, Any]) -> dict[str, A
         if alive is None:
             return _uncertain("Process verification is unavailable.", method="pid_probe")
 
-    if result.get("engine") in ("freefall", "agent_s3"):
+    if result.get("engine") in ("noca", "freefall", "agent_s3"):
         return verify_desktop_result(result)
 
     if re.match(r"^https?://", target, re.I):
@@ -894,14 +894,14 @@ def verify_open_app(args: dict[str, Any], result: dict[str, Any]) -> dict[str, A
 
 
 def verify_desktop_result(result: dict[str, Any]) -> dict[str, Any]:
-    """Verify Freefall / Agent S3 desktop control from structured evidence."""
+    """Verify NOCA (or legacy Freefall / Agent S3) desktop control from structured evidence."""
     if not isinstance(result, dict):
         return _verification(FAILED, method="desktop_engine", detail="Invalid desktop-control result.")
     if not result.get("ok"):
         return _verification(FAILED, method="desktop_engine",
                              detail=str(result.get("error") or "Desktop engine reported failure."))
     engine = str(result.get("engine") or "")
-    if engine not in ("freefall", "agent_s3"):
+    if engine not in ("noca", "freefall", "agent_s3"):
         return _uncertain("Desktop action did not report a known desktop-control engine.",
                           method="desktop_engine")
     if result.get("verified") is False:
@@ -1015,6 +1015,12 @@ def _verify_tool_result(tool: str, args: dict[str, Any], result: Any) -> dict[st
         return _combine([_check("overlay_shown", bool(result.get("shown")))], method="structured_result")
     if tool == "ink_clear":
         return _combine([_check("overlay_cleared", bool(result.get("cleared")))], method="structured_result")
+    if tool == "desktop_view":
+        return _combine([_check("desktop_view_updated", bool(result.get("ok")), str(result.get("action") or ""))],
+                        method="structured_result")
+    if tool == "close_app":
+        return _combine([_check("app_closed", bool(result.get("ok")), str(result.get("closed") or result.get("target") or ""))],
+                        method="process_probe")
     if tool in ("skill_list", "skill_read", "mcp_servers", "mcp_list_tools"):
         return _combine([_check("read_result", True)], method="structured_result")
     if tool == "mcp_call":

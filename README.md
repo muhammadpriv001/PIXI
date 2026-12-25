@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-8.1.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-8.2.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -55,7 +55,7 @@ Since PIXI Version 5.1.0, PIXI incorporates several design ideas from [Jarvis](h
 4. [How a message flows end-to-end](#how-a-message-flows-end-to-end)
 5. [Features](#features)
 6. [AR / VR HUD mode](#ar--vr-hud-mode)
-7. [Desktop automation with Freefall](#desktop-automation-with-freefall)
+7. [Desktop automation with NVIDIA NOCA (Monitor 2)](#desktop-automation-with-nvidia-noca-monitor-2)
 8. [Install & run on Windows](#install--run-on-windows)
 9. [Configuration](#configuration)
 10. [First run](#first-run)
@@ -88,11 +88,16 @@ routing brain, a manager, and isolated worker brains.
   itself or hand an action task to the best available character worker. Every worker's
   task output is shown to you and saved into the manager's shared context as a teammate
   result, so follow-ups like "summarize what Atlas found" work naturally.
-- **Real desktop presence.** The Electron shell opens inside a native Windows window,
-  embeds launched apps inside the "Your World" panel, and drives the PC with
-  [Freefall](https://github.com/walidboulanouar/freefall) (MIT) — desktop automation
-  created by the Freefall authors and contributors. Agent S3 remains as a legacy
-  fallback when Freefall is unavailable.
+- **Real desktop presence & isolated Monitor 2 automation.** The Electron shell stays
+  pinned to Monitor 1 (untouched), mirrors a local virtual second monitor edge-to-edge
+  inside PIXI's unified application view box via hardware-accelerated `desktopCapturer`,
+  and drives Windows apps full-window maximized on Monitor 2 with
+  [NVIDIA NOCA](https://github.com/NVIDIA/NOCA). Freefall and Agent S3 remain as optional
+  legacy fallbacks (`PIXI_LEGACY_AUTOMATION_FALLBACK=0` by default).
+- **Free live web search & multi-provider model chaining.** Built-in DuckDuckGo / Wikipedia
+  live search grounds any LLM in real web results with zero search API keys, and both OpenCode
+  and NOCA support automatic fallback chaining across Gemini, Kilo, OpenRouter, Groq, OpenCode,
+  and NVIDIA NIM.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` all feed the same brain.
 
@@ -543,48 +548,37 @@ the AR exit action, calls `POST /api/ar/deactivate` (`deactivate_ar_mode()` in
 
 ---
 
-## Desktop automation with Freefall
+## Desktop automation with NVIDIA NOCA (Monitor 2)
 
-PIXI's PC-control tasks are powered by **[Freefall](https://github.com/walidboulanouar/freefall)**,
-an open-source, model-agnostic computer-use agent released under the **MIT License**.
-PIXI credits and thanks the **original Freefall creators and contributors** for their
-work; Freefall is an upstream project, not a PIXI component.
+PIXI's PC-control tasks are powered by **[NVIDIA NOCA](https://github.com/NVIDIA/NOCA)**
+running on an isolated **virtual second monitor** (Monitor 2), while PIXI's Electron
+window stays pinned and untouched on Monitor 1.
 
-How PIXI uses Freefall:
+How PIXI uses NOCA:
 
-1. **Pick and open the app from the ribbon first.** The task text is matched against the
-   application ribbon catalogue (stored from the UI in `pixi/data/app_catalog.json`;
-   a small LLM fallback helps with ambiguous names). PIXI then asks the Electron UI to
-   open that app via the `automation.app.open` WebSocket event and waits for
-   `/api/automation/app-ready`.
-2. **Embed in the app box when possible.** Embeddable apps open inside the active
-   mode's application render area: the "Your World" panel in New mode, the rendered
-   office floor in Character Workspace, and the map card in AR mode, using the
-   same native `SetParent` + window-region clipping helper. Apps that
-   cannot be embedded (for example UWP/MSIX apps) fall back to a standalone window;
-   PIXI still learns that window's bounds, HWND and PID from `embed_app.ps1`.
-3. **Run Freefall in its own virtualenv.** The runner
-   (`pixi/app/freefall_runner.py`) executes inside `pixi/freefall_runtime/.venv`
-   against PIXI's loopback OpenAI-compatible planner bridge (`/v1/chat/completions`,
-   model `pixi-planner`). Screenshots are capped at 1280 px on the longest edge at
-   3 FPS, and Freefall maps screenshot coordinates back to physical pixels.
-4. **Constrain input to the rendered app area.** Once the app has opened successfully,
-   the UI reports the viewport rectangle converted to screen-physical pixels (using the
-   Electron `pixi:content-origin` IPC plus `devicePixelRatio`). Every mouse move, click
-   and drag is clamped to that area (or the standalone window bounds) intersected with
-   the desktop work area, so automation stays inside the area where the app is actually
-   rendered in all three modes and never touches the taskbar or other applications. An
-   escaped cursor is pulled back inside the bounds. The opened app is brought to the
-   foreground for the task so keyboard input reaches it.
-5. **Report the result and share it.** Progress and the final result are streamed to the
-   PIXI task panel. Only a Freefall result with status `done` counts as success;
-   `max_turns`, `stopped`, `asked` or timeout are reported as failures. Completed or
-   failed worker outputs are stored as `team` turns in the manager's context so you can
-   ask follow-up questions about them.
-
-If the Freefall runtime is missing or unavailable, PIXI falls back to the legacy
-Agent S3 runtime (if installed); otherwise it reports that desktop automation is not
-available. The Freefall runtime directory `pixi/freefall_runtime/.venv` is git-ignored.
+1. **Zero-touch setup via `run.ps1`.** On first run, `pixi/run.ps1` automatically
+   installs the signed Virtual Display Driver (`pixi/scripts/install_virtual_display.ps1`),
+   extends Windows onto Monitor 2, and installs the NOCA agent + Windows controllers
+   (`pixi/scripts/setup_noca.ps1`) inside the git-ignored `pixi/noca_runtime/` folder.
+2. **Separate maximized windows on Monitor 2.** Launching an app from the ribbon or via
+   NOCA opens it full-window maximized on Monitor 2 (passing `--new-window` for browsers
+   and VS Code so existing Monitor 1 windows are never stolen). PIXI's unified application
+   view box displays a smooth, view-only, edge-to-edge live mirror of Monitor 2 using
+   Electron's hardware-accelerated `desktopCapturer` (`<video>`), with no automation
+   cursor or border overlays.
+3. **Free multi-provider model chaining (`/api/noca/v1`).** `pixi/app/noca_provider.py`
+   exposes a loopback OpenAI-compatible proxy that walks `NOCA_MODEL` → `NOCA_MODELS`
+   across Google AI Studio (`GEMINI_API_KEY`), Kilo Code (`KILO_API_KEY`), OpenRouter
+   (`OPENROUTER_API_KEY`), OpenCode (`OPENCODE_API_KEY`), Groq (`GROQ_API_KEY`), NVIDIA
+   NIM (`NVIDIA_API_KEY`), or custom endpoints, with automatic cooldowns, vision/text
+   routing, JPEG screenshot compression, and Gemini schema/thought-signature adaptation.
+4. **PIXI UI & 3-mode control.** Requests to switch PIXI's 3 built-in UI modes (**Main**,
+   **Character Workspace**, **AR mode**), open/close PIXI's embedded application view,
+   minimize/maximize PIXI, or close opened Monitor 2 apps are handled directly via
+   `desktop_view` and `close_app` (both in main chat and in AR mode).
+5. **Legacy fallbacks.** [Freefall](https://github.com/walidboulanouar/freefall) (MIT)
+   and Agent S3 remain in the codebase as disabled fallbacks by default
+   (`PIXI_LEGACY_AUTOMATION_FALLBACK=0`).
 
 ---
 
@@ -1069,7 +1063,7 @@ PIXI/
 
 ## Version
 
-**Current PIXI version: 8.1.0** (released 2026-12-25)
+**Current PIXI version: 8.2.0** (released 2026-12-26)
 
 - Local-first desktop AI companion for Windows
 - License: MIT (see `LICENSE`)

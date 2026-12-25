@@ -1,4 +1,4 @@
-﻿/* PIXI - holographic desktop companion front end */
+/* PIXI - holographic desktop companion front end */
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -4605,6 +4605,14 @@ function connectWs() {
       handleCharacterTask(data);
     } else if (data.type === "automation.app.open") {
       handleAutomationAppOpen(data);
+    } else if (data.type === "automation.app.close") {
+      closeWorldApp();
+    } else if (data.type === "pixi.window.minimize") {
+      try { window.pixiDesktop?.minimize?.(); } catch (_) {}
+    } else if (data.type === "pixi.window.maximize") {
+      try { window.pixiDesktop?.toggleMaximize?.(); } catch (_) {}
+    } else if (data.type === "pixi.mode.switch") {
+      try { setMode(String(data.mode || "new")); } catch (_) {}
     } else if (data.type === "automation.preempted") {
       try { toast("Automation stopped for your new input.", "ok"); } catch {}
       try { setTicker(""); } catch {}
@@ -7700,7 +7708,66 @@ function setWorldAppLoading(show, text) {
   }
 }
 
+let _secondDesktopStream = null;
+
+async function startSecondDesktopStream() {
+  const video = $("#world-desktop-video");
+  if (!video) return false;
+  if (_secondDesktopStream) {
+    const alive = _secondDesktopStream.getVideoTracks().some((t) => t.readyState === "live");
+    if (alive) {
+      if (video.srcObject !== _secondDesktopStream) video.srcObject = _secondDesktopStream;
+      video.classList.remove("hidden");
+      try { await video.play(); } catch (_) {}
+      return true;
+    }
+    stopSecondDesktopStream();
+  }
+  if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== "function") {
+    return false;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 24, max: 30 } },
+      audio: false,
+    });
+    _secondDesktopStream = stream;
+    video.srcObject = stream;
+    video.classList.remove("hidden");
+    try { await video.play(); } catch (_) {}
+    stream.getVideoTracks().forEach((track) => {
+      track.addEventListener("ended", () => {
+        if (_secondDesktopStream === stream) {
+          _secondDesktopStream = null;
+          video.srcObject = null;
+          video.classList.add("hidden");
+        }
+      });
+    });
+    return true;
+  } catch (err) {
+    console.warn("second-desktop stream failed:", err);
+    return false;
+  }
+}
+
+function stopSecondDesktopStream() {
+  const video = $("#world-desktop-video");
+  if (_secondDesktopStream) {
+    try {
+      _secondDesktopStream.getTracks().forEach((t) => t.stop());
+    } catch (_) {}
+    _secondDesktopStream = null;
+  }
+  if (video) {
+    try { video.pause(); } catch (_) {}
+    video.srcObject = null;
+    video.classList.add("hidden");
+  }
+}
+
 function clearWorldAppUi() {
+  stopSecondDesktopStream();
   if (WORLD_APP.observer) {
     WORLD_APP.observer.disconnect();
     WORLD_APP.observer = null;
@@ -7771,35 +7838,42 @@ async function openAppInWorldPanel(app) {
   }
 
   if (WORLD_APP.opening) return;
-  if (WORLD_APP.app) await closeWorldApp();
 
   const host = $("#world-app-host");
   if (!host) return;
 
+  const alreadyOpen = !!WORLD_APP.app;
   WORLD_APP.opening = true;
   const isDesktopApp = !!(app && (app.launch === "desktop" || app.id === "__desktop__"));
-  // Morph the world panel to half-screen width (orb + media hide, Visual Hub shrinks).
+  // The embedded application box and Second Desktop view are the same live
+  // Monitor 2 mirror; clicking an app in the ribbon is just a fast launcher
+  // that opens that app maximized on Monitor 2 without closing prior apps.
   document.body.classList.add("app-opened");
   setWorldAppBar(app);
-  host.classList.toggle("desktop-mode", isDesktopApp);
-  reportDesktopMode(isDesktopApp);
-  setWorldAppLoading(true, isDesktopApp
-    ? "Connecting desktop..."
-    : "Opening " + (app.name || "application") + "...");
+  host.classList.add("desktop-mode");
+  reportDesktopMode(true);
+  if (!alreadyOpen) {
+    setWorldAppLoading(true, isDesktopApp
+      ? "Connecting second desktop..."
+      : "Opening " + (app.name || "application") + " maximized on second desktop...");
+  }
   setWorldAppButtonsDisabled(true);
   host.classList.remove("hidden");
   mountWorldAppHostForMode();
   bindWorldAppWatchers();
 
-  // Wait for the morph transition to settle so the embedded app is sized to
-  // the final box and matches its width and height exactly.
-  await waitForWorldMorph();
-  await new Promise((resolve) => {
-    requestAnimationFrame(() => requestAnimationFrame(resolve));
-  });
+  if (!alreadyOpen) {
+    await waitForWorldMorph();
+    await new Promise((resolve) => {
+      requestAnimationFrame(() => requestAnimationFrame(resolve));
+    });
+  }
 
   const rect = measureWorldAppViewport();
   try {
+    // Start hardware-accelerated Monitor 2 live feed inside <video> right away
+    // (no cross-process Win32 popup window, so Electron/PowerShell never hang).
+    const streamPromise = startSecondDesktopStream();
     const res = await desktop.openEmbeddedApp({
       app: {
         appId: app.appId || "",
@@ -7813,13 +7887,10 @@ async function openAppInWorldPanel(app) {
         visible: rect.visible !== false,
         alpha: (typeof rect.alpha === "number") ? rect.alpha : 255,
       },
-      // Every mode (New, Character Workspace, AR) uses the same native
-      // SetParent embedding clipped to the rendered application viewport.
-      // The old AR DWM-thumbnail path created a second popup/source window and
-      // broke input, so AR now clips the real window inside the map card.
       thumbnail: false,
       scale: 1,
     });
+    await streamPromise;
     if (res && res.ok) {
       WORLD_APP.app = app;
       WORLD_APP.lastApp = app;
@@ -7827,12 +7898,6 @@ async function openAppInWorldPanel(app) {
       setWorldAppLoading(false);
       setWorldAppButtonsDisabled(false);
       mountWorldAppHostForMode();
-      attachWorldAppObserver();
-      scheduleWorldAppLayout();
-      // Detect an embedded window that closed or crashed on its own.
-      if (!WORLD_APP.watchTimer) {
-        WORLD_APP.watchTimer = setInterval(scheduleWorldAppLayout, 1500);
-      }
       const screenBounds = await measureWorldAppScreenBounds(rect);
       return {
         ok: true, embedded: true, fallback: false,
@@ -7863,18 +7928,10 @@ async function openAppInWorldPanel(app) {
 }
 
 async function closeWorldApp() {
-  const desktop = window.pixiDesktop;
+  // Closing the embedded view box simply closes PIXI's Monitor 2 preview
+  // (stopping the live video stream and un-morphing PIXI) without killing
+  // applications running on Monitor 2.
   clearWorldAppUi();
-  if (desktop && typeof desktop.closeEmbeddedApp === "function") {
-    try {
-      const res = await desktop.closeEmbeddedApp();
-      if (res && res.ok === false) {
-        if (typeof toast === "function") toast(res.error || "Could not close application", "bad");
-      }
-    } catch (err) {
-      if (typeof toast === "function") toast("Could not close application: " + (err && err.message ? err.message : err), "bad");
-    }
-  }
 }
 
 /* Re-show/re-clip the last application opened in the world/AR box. */
@@ -7918,7 +7975,7 @@ function bindWorldAppToolbar() {
 
 const DESKTOP_APP_ENTRY = Object.freeze({
   id: '__desktop__',
-  name: 'Desktop (Whole Screen)',
+  name: 'Second Desktop (NOCA)',
   appId: '__desktop__',
   launch: 'desktop',
   kind: 'desktop',

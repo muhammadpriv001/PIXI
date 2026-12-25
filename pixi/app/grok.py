@@ -34,7 +34,7 @@ _AUTH_JSON_PATHS = (
     Path.home() / ".local" / "share" / "opencode" / "auth.json",
     Path.home() / ".config" / "opencode" / "auth.json",
 )
-_PROVIDER_PREFIXES = {"groq", "openrouter", "deepseek", "xai", "kilo", "opencode"}
+_PROVIDER_PREFIXES = {"groq", "google", "gemini", "openrouter", "deepseek", "xai", "kilo", "opencode"}
 
 
 def credentials() -> tuple[str, str, str]:
@@ -134,6 +134,18 @@ def _provider_credentials(provider: str) -> tuple[str, str]:
             or _auth_api_key("kilo")
         )
         base = (os.environ.get("KILO_BASE_URL", "").strip() or "").rstrip("/")
+        return key, base
+    if prov in ("google", "gemini"):
+        key = (
+            os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("GOOGLE_GENERATIVE_AI_API_KEY", "").strip()
+            or _auth_api_key("google")
+            or _auth_api_key("gemini")
+        )
+        base = (
+            os.environ.get("GEMINI_BASE_URL", "").strip()
+            or "https://generativelanguage.googleapis.com/v1beta/openai"
+        ).rstrip("/")
         return key, base
     if prov == "opencode":
         key = (

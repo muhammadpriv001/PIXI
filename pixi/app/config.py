@@ -84,6 +84,13 @@ OPENCODE_MODELS = [
             "groq/openai/gpt-oss-20b",
             "groq/openai/gpt-oss-120b",
             "groq/qwen/qwen3.8-27b",
+            # Google Gemini (connected via opencode auth / GEMINI_API_KEY; verified live)
+            "google/gemini-3.5-flash-lite",
+            "google/gemini-3-flash-preview",
+            "google/gemini-3.1-flash-lite",
+            "google/gemini-helium",
+            "google/gemini-flash-lite-latest",
+            "google/gemma-4-26b-a4b-it",
             # DeepSeek models from opencode namespace itself
             "opencode/deepseek-v4.1-flash-free",
             # Existing chain
@@ -468,3 +475,94 @@ SERPAPI_KEY = (
     or os.environ.get("SERPAPI_KEY")
     or ""
 ).strip()
+
+# --------------------------------------------------------------------------- #
+# NVIDIA NOCA desktop automation (second/virtual monitor)
+# --------------------------------------------------------------------------- #
+NOCA_ENABLED = (
+    os.environ.get("NOCA_ENABLED", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+NOCA_RUNTIME_DIR = Path(
+    os.environ.get("NOCA_RUNTIME_DIR", str(ROOT / "noca_runtime"))
+).expanduser()
+NOCA_STATE_DIR = Path(
+    os.environ.get("NOCA_STATE_DIR", str(DATA / "noca_state"))
+).expanduser()
+NOCA_TLS_DIR = Path(
+    os.environ.get("NOCA_TLS_DIR", str(DATA / "noca_tls"))
+).expanduser()
+NOCA_API_BASE_URL = (os.environ.get("NOCA_API_BASE_URL") or "").strip().rstrip("/")
+NOCA_API_KEY = (os.environ.get("NOCA_API_KEY") or "").strip()
+OPENCODE_API_KEY = (os.environ.get("OPENCODE_API_KEY") or "").strip()
+OPENCODE_BASE_URL = (os.environ.get("OPENCODE_BASE_URL") or "https://opencode.ai/zen/v1").strip().rstrip("/")
+KILO_API_KEY = (os.environ.get("KILO_API_KEY") or "").strip()
+KILO_BASE_URL = (os.environ.get("KILO_BASE_URL") or "https://api.kilo.ai/api/gateway").strip().rstrip("/")
+OPENROUTER_API_KEY = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
+NVIDIA_API_KEY = (os.environ.get("NVIDIA_API_KEY") or "").strip()
+GEMINI_API_KEY = (os.environ.get("GEMINI_API_KEY") or "").strip()
+NOCA_MODEL = (os.environ.get("NOCA_MODEL") or "gemini/gemini-3.5-flash-lite").strip()
+NOCA_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "NOCA_MODELS",
+        ",".join([
+            # Fast verified Google AI Studio vision + tool-calling models (1.3s-4.4s)
+            "gemini/gemini-3.5-flash-lite",
+            "gemini/gemini-3-flash-preview",
+            "gemini/gemini-3.1-flash-lite",
+            "gemini/gemini-3.1-flash-lite-preview",
+            "gemini/gemini-helium",
+            "gemini/gemini-flash-lite-latest",
+            "gemini/gemma-4-26b-a4b-it",
+            # Free gateway vision + tool-calling fallbacks
+            "kilo/particle-ai/particle-1:free",
+            "openrouter/openrouter/free",
+            "openrouter/particle-ai/particle-1:free",
+            "kilo/openrouter/free",
+            "openrouter/google/gemma-4-31b-it:free",
+            "openrouter/google/gemma-4-26b-a4b-it:free",
+            "kilo/nvidia/nemotron-3.5-super-vl:free",
+            "openrouter/nvidia/nemotron-3.5-super-vl:free",
+            "opencode/nemotron-3.5-super-vl-free",
+            # NVIDIA NIM free-tier vision models (optional)
+            "nvidia/nvidia/nemotron-3.5-super-vl",
+            # Fast text-only models (prioritized on non-image turns)
+            "groq/openai/gpt-oss-120b",
+            "groq/qwen/qwen3.8-27b",
+            "kilo/kilo-auto/free",
+            "opencode/deepseek-v4.1-flash-free",
+            "opencode/iceman-free",
+        ]),
+    ).split(",")
+    if m.strip()
+]
+NOCA_MODEL_COOLDOWN = max(60, _env_int("NOCA_MODEL_COOLDOWN", 1800))
+NOCA_PLANNER_MODEL = (os.environ.get("NOCA_PLANNER_MODEL") or NOCA_MODEL).strip()
+NOCA_EXECUTOR_MODEL = (os.environ.get("NOCA_EXECUTOR_MODEL") or NOCA_MODEL).strip()
+NOCA_API_MODE = (os.environ.get("NOCA_API_MODE", "chat") or "chat").strip().lower()
+if NOCA_API_MODE not in ("chat", "responses"):
+    NOCA_API_MODE = "chat"
+NOCA_COMPUTER_PORT = _env_int("NOCA_COMPUTER_PORT", 8000)
+NOCA_BROWSER_PORT = _env_int("NOCA_BROWSER_PORT", 8001)
+NOCA_TERMINAL_PORT = _env_int("NOCA_TERMINAL_PORT", 8002)
+NOCA_ENABLE_TERMINAL = (
+    os.environ.get("NOCA_ENABLE_TERMINAL", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+NOCA_ENABLE_BROWSER = (
+    os.environ.get("NOCA_ENABLE_BROWSER", "0").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+NOCA_APPROVE_TOOLS = (
+    os.environ.get("NOCA_APPROVE_TOOLS", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+NOCA_MAX_STEPS = max(1, _env_int("NOCA_MAX_STEPS", 30))
+NOCA_TIMEOUT = max(30, _env_int("NOCA_TIMEOUT", 360))
+# Keep Freefall and Agent S3 in the codebase as disabled fallbacks by default.
+LEGACY_AUTOMATION_FALLBACK = (
+    os.environ.get("PIXI_LEGACY_AUTOMATION_FALLBACK", "0").strip().lower()
+    in ("1", "true", "yes", "on")
+)
+

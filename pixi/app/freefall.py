@@ -48,7 +48,9 @@ def runtime_python() -> Path:
 
 
 def available() -> bool:
-    """True when the Freefall venv, runner script and vision bridge exist."""
+    """True when legacy Freefall fallback is explicitly enabled and its runtime exists."""
+    if not getattr(config, "LEGACY_AUTOMATION_FALLBACK", False):
+        return False
     if not runtime_python().exists() or not RUNNER_SCRIPT.exists():
         return False
     return bool(agent_provider.available())
