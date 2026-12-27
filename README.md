@@ -56,13 +56,14 @@ Since PIXI Version 5.1.0, PIXI incorporates several design ideas from [Jarvis](h
 5. [Features](#features)
 6. [AR / VR HUD mode](#ar--vr-hud-mode)
 7. [Desktop automation with NVIDIA NOCA (Monitor 2)](#desktop-automation-with-nvidia-noca-monitor-2)
-8. [Install & run on Windows](#install--run-on-windows)
-9. [Configuration](#configuration)
-10. [First run](#first-run)
-11. [Useful commands](#useful-commands)
-12. [Troubleshooting](#troubleshooting)
-13. [Project layout](#project-layout)
-14. [Version & changelog](#version)
+8. [NVIDIA PersonaPlex — Personas, Voices & Google Colab GPU Setup](#nvidia-personaplex--personas-voices--google-colab-gpu-setup)
+9. [Install & run on Windows](#install--run-on-windows)
+10. [Configuration](#configuration)
+11. [First run](#first-run)
+12. [Useful commands](#useful-commands)
+13. [Troubleshooting](#troubleshooting)
+14. [Project layout](#project-layout)
+15. [Version & changelog](#version)
 
 > **Release history:** full version notes from Version 1.0.0 to the current release are maintained in [CHANGELOG.md](CHANGELOG.md). This README documents the current product only.
 
@@ -593,6 +594,148 @@ How PIXI uses NOCA:
 
 ---
 
+## NVIDIA PersonaPlex — Personas, Voices & Google Colab GPU Setup
+
+PIXI uses **[NVIDIA PersonaPlex](https://github.com/NVIDIA/personaplex)** (`nvidia/personaplex-7b-v1`)
+for character personalities, tone controls, and optional real-time full-duplex speech-to-speech audio.
+
+### Operating modes
+
+| Mode | Hardware needed | What it does |
+|---|---|---|
+| **Lightweight CPU mode** (`PERSONAPLEX_MODE=auto`, default when no server URL is set) | Any CPU-only Windows PC (0 GB VRAM, no 15 GB download) | Runs fast persona/tone-conditioned replies through PIXI's active LLM chain + voice playback, keeping all per-user character profiles strictly local. |
+| **Full-duplex GPU mode** (`PERSONAPLEX_URL` set or local `:8998` server running) | **Google Colab Pro L4 GPU** (recommended) or local NVIDIA GPU (16–24 GB+ VRAM) | Streams real-time speech-to-speech through NVIDIA PersonaPlex-7B (`moshi.server`) using any of the 18 built-in PersonaPlex voices (`NATF0–3`, `NATM0–3`, `VARF0–4`, `VARM0–4`). |
+
+All per-user persona customizations (voice, tone, speaking style, custom prompt overrides) are
+stored **strictly locally** in `pixi/data/personaplex_profiles/<user_scope>/` (git-ignored) and
+are never committed or shared across users.
+
+---
+
+### Step 1 — Accept the Hugging Face license & create a Read token (`HF_TOKEN`)
+
+`nvidia/personaplex-7b-v1` is a gated Hugging Face repository. Before running the 7B weights
+(on Colab or locally):
+
+1. Sign in to Hugging Face and open:
+   **<https://huggingface.co/nvidia/personaplex-7b-v1>**
+2. Review the NVIDIA Open Model License and click **Agree and access repository**.
+3. Open **<https://huggingface.co/settings/tokens>** → **Create new token**.
+4. Choose **Token type: Read** (no write permissions needed), name it e.g. `pixi-personaplex`,
+   and copy the generated `hf_...` token.
+5. Keep this token private — store it in **Google Colab Secrets** (for Colab) and/or `pixi/.env`
+   (which is git-ignored). Never commit `HF_TOKEN` to the repository.
+
+---
+
+### Step 2 — Run PersonaPlex-7B on Google Colab Pro (recommended, no local GPU needed)
+
+PIXI includes a ready-to-run notebook at
+**[`pixi/scripts/personaplex_colab.ipynb`](pixi/scripts/personaplex_colab.ipynb)** that runs
+`moshi.server` on a Colab GPU and exposes a temporary HTTPS/WSS tunnel back to PIXI.
+
+1. Open **<https://colab.research.google.com>** and upload/open
+   `pixi/scripts/personaplex_colab.ipynb`.
+2. Select the GPU runtime:
+   **Runtime → Change runtime type → L4 GPU** (24 GB VRAM + ~53 GB system RAM).
+   > **Why L4?** PersonaPlex-7B (~15 GB weights) fits completely in L4 VRAM with
+   > `USE_CPU_OFFLOAD = False` for true real-time speech while burning far fewer Colab Pro
+   > compute units than an A100. A free/standard T4 runtime (15 GB VRAM / ~12.7 GB system RAM)
+   > typically runs out of system RAM while loading the weights.
+3. Add your Hugging Face token as a Colab Secret:
+   - Click the **Key icon (Secrets)** in Colab's left sidebar.
+   - Add a secret named **`HF_TOKEN`** with your `hf_...` Read token.
+   - Toggle **Notebook access → ON** for this notebook.
+   *(If you skip Secrets, Cell 2 will prompt securely via `getpass`.)*
+4. Run the cells in order:
+   - **Cell 1 (Install):** Installs `libopus-dev`, clones `https://github.com/NVIDIA/personaplex.git`,
+     installs runtime dependencies (`sphn`, `einops`, `sentencepiece`, `aiohttp`, `safetensors`,
+     `huggingface-hub`, `accelerate`), installs `/content/personaplex/moshi` with **`--no-deps`**
+     (preserving Colab's preinstalled CUDA PyTorch instead of downgrading to `torch<2.5`), and
+     downloads `cloudflared`. Confirm it prints `Setup complete! CUDA: True`.
+   - **Cell 2 (Auth):** Loads `HF_TOKEN` from Colab Secrets into `os.environ['HF_TOKEN']`.
+   - **Cell 3 (Start server + tunnel):** Launches `python -m moshi.server --ssl <tmp> --port 8998`,
+     waits until port `8998` is listening (first run downloads ~15 GB of weights to Colab's temp
+     disk; takes ~2–4 minutes), opens a Cloudflare quick tunnel, and prints:
+     ```text
+     ================================================================
+     PASTE THIS INTO pixi/.env:
+     PERSONAPLEX_URL=https://<random-subdomain>.trycloudflare.com
+     ================================================================
+     ```
+     - **Idle Auto-Saver:** `MAX_IDLE_MINUTES = 30` automatically stops the server after 30 minutes
+       of **inactivity** (activity resets the timer). Set `MAX_IDLE_MINUTES = 0` to keep it running
+       without an idle cutoff.
+     - **CPU Offload:** Leave `USE_CPU_OFFLOAD = False` on L4 (24 GB VRAM).
+   - **Cell 4 (Stop & release GPU):** Run whenever you finish using PIXI to call
+     `google.colab.runtime.unassign()` so zero Colab Pro compute units are burned in the background.
+
+---
+
+### Step 3 — Wire `PERSONAPLEX_URL` into `pixi/.env` and restart PIXI
+
+1. Open `pixi/.env` and set:
+   ```env
+   PERSONAPLEX_ENABLED=1
+   PERSONAPLEX_MODE=auto
+   PERSONAPLEX_VOICE=NATF2.pt
+   PERSONAPLEX_URL=https://<random-subdomain>.trycloudflare.com
+   ```
+   > **Note:** Cloudflare quick-tunnel URLs are ephemeral and change every time Cell 3 is
+   > restarted. Whenever you start a new Colab session, paste the new `PERSONAPLEX_URL` into
+   > `pixi/.env` and restart PIXI (`run.ps1`).
+2. Restart PIXI via `pixi/run.cmd` or `pixi/run.ps1`.
+   *(PIXI's WebSocket proxy in `pixi/app/main.py` automatically uses IPv4 `AF_INET` when
+   connecting to Cloudflare tunnels to avoid Windows IPv6 handshake stalls.)*
+
+---
+
+### Step 4 — Optional: Local NVIDIA GPU setup (instead of Colab)
+
+If your Windows PC has a dedicated NVIDIA CUDA GPU (16–24 GB+ VRAM):
+
+1. Set `HF_TOKEN=hf_...` in `pixi/.env` (after accepting the license in Step 1).
+2. Run the automated setup script:
+   ```powershell
+   cd pixi
+   powershell -ExecutionPolicy Bypass -File scripts\setup_personaplex.ps1
+   ```
+3. Leave `PERSONAPLEX_URL` empty (or set `PERSONAPLEX_URL=https://127.0.0.1:8998`) and
+   `PERSONAPLEX_PORT=8998`.
+
+---
+
+### Step 5 — Verification & API endpoints (human & AI-agent checklist)
+
+Once PIXI is running, verify the setup with these endpoints:
+
+- **Status check:** `GET http://127.0.0.1:8765/api/personaplex/status`
+  - Confirms `enabled: true`, active `mode` (`"full_duplex"` when Colab/local GPU server is
+    reachable, or `"lightweight"` in CPU mode), `remote_url`, and `server_reachable: true`.
+- **Available voices (18 total):** `GET http://127.0.0.1:8765/api/personaplex/voices`
+  - Natural female: `NATF0.pt` – `NATF3.pt`
+  - Natural male: `NATM0.pt` – `NATM3.pt`
+  - Expressive/varied female: `VARF0.pt` – `VARF4.pt`
+  - Expressive/varied male: `VARM0.pt` – `VARM4.pt`
+- **Customize a character's voice, tone, or speaking style:**
+  `POST http://127.0.0.1:8765/api/personas/{persona_id}/personaplex`
+  ```json
+  {
+    "voice": "NATF2.pt",
+    "tone": "warm, expressive, witty",
+    "speaking_style": "natural conversational pacing with brief pauses"
+  }
+  ```
+- **Live speech-to-speech WebSocket proxy:** `WS ws://127.0.0.1:8765/api/personaplex/ws/{persona_id}`
+  - A healthy upstream connection immediately completes the Moshi `0x00` handshake byte.
+- **Unit tests:**
+  ```powershell
+  cd pixi
+  .\.venv\Scripts\python.exe -m unittest tests.test_personaplex
+  ```
+
+---
+
 ## Install & run on Windows
 
 ### 1) What you need
@@ -844,6 +987,31 @@ OPENCODE_MODEL_COOLDOWN=1800
 > PIXI does not ping or pre-warm models in the background. The active model rolls to
 > the next model in the chain only when a real request fails. If every free model is
 > rate-limited, wait for the quota reset or connect another provider in OpenCode.
+
+### NVIDIA PersonaPlex (personas, voices & optional GPU speech-to-speech)
+
+```env
+# Enable PersonaPlex persona/voice engine (1 = on, 0 = off)
+PERSONAPLEX_ENABLED=1
+
+# auto = lightweight CPU mode by default, auto-upgrades to full-duplex GPU
+# speech-to-speech whenever PERSONAPLEX_URL or local :8998 is reachable
+PERSONAPLEX_MODE=auto
+
+# Default voice prompt (NATF0-3, NATM0-3, VARF0-4, VARM0-4)
+PERSONAPLEX_VOICE=NATF2.pt
+
+# Optional: remote Colab tunnel or local moshi.server URL
+# PERSONAPLEX_URL=https://<your-tunnel>.trycloudflare.com
+# PERSONAPLEX_PORT=8998
+
+# Optional: Hugging Face Read token (only needed when running 7B weights locally;
+# for Colab, store HF_TOKEN in Colab Secrets instead)
+# HF_TOKEN=
+```
+
+See [NVIDIA PersonaPlex — Personas, Voices & Google Colab GPU Setup](#nvidia-personaplex--personas-voices--google-colab-gpu-setup)
+for the complete step-by-step Hugging Face token and Google Colab L4 notebook walkthrough.
 
 ### Whole-PC control (Freefall)
 
