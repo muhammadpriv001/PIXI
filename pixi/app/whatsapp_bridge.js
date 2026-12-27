@@ -51,6 +51,7 @@ let ws = null;
 let client = null;
 let clientReady = false;
 let currentQr = null;
+let consecutiveInitFailures = 0;
 // Texts PIXI sent itself, so our own replies are never treated as user input.
 const sentTexts = new Map();
 // Voice-note ids already forwarded, preventing duplicate processing.
@@ -101,9 +102,12 @@ function connectWS() {
       } else if (msg.type === 'set_group_icon') {
         setGroupIcon(msg.to, msg.path, msg.request_id || '');
       } else if (msg.type === 'get_qr') {
-        // Resend current QR if available
-        if (currentQr) {
+        if (clientReady) {
+          wsSend({ type: 'ready' });
+        } else if (currentQr) {
           wsSend({ type: 'qr', qr: currentQr });
+        } else {
+          wsSend({ type: 'status', message: 'Initializing WhatsApp Web… (this takes ~15–30 seconds)' });
         }
       }
     } catch (e) {
@@ -355,10 +359,27 @@ async function destroyClient() {
   }
 }
 
-// WhatsApp Web's bleeding-edge live build can break whatsapp-web.js's internal
-// module injection (WAWebSocketModel unresolved dependencies). Pin a matching
-// cached build from the wppconnect wa-version archive instead.
-const WEB_VERSION = process.env.WA_WEB_VERSION || '2.3000.1054241206-alpha';
+// Only pin a WhatsApp Web build when WA_WEB_VERSION is explicitly set.
+// Stale pinned builds expire on WhatsApp's servers and stall Client.inject().
+const WEB_VERSION = (process.env.WA_WEB_VERSION || '').trim();
+
+function findBrowserExecutable() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    process.env.PUPPETEER_EXECUTABLE_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    path.join(process.env.LOCALAPPDATA || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+  ].filter(Boolean);
+  for (const p of candidates) {
+    try {
+      if (fs.existsSync(p)) return p;
+    } catch {}
+  }
+  return undefined;
+}
 
 async function handleVoiceMessage(msg, chat, groupName) {
   const msgId = msg && msg.id && msg.id._serialized ? msg.id._serialized : '';
@@ -442,36 +463,45 @@ async function handleVoiceMessage(msg, chat, groupName) {
 }
 
 function initClient() {
-  client = new Client({
+  const browserPath = findBrowserExecutable();
+  const clientOpts = {
     authStrategy: new LocalAuth(),
     // Use the real installed Chrome user-agent (whatsapp-web.js's bundled
     // default is an old Chrome 101 UA that can stall web.whatsapp.com login).
     userAgent: false,
     // Allow slower networks more time for WhatsApp Web to become ready.
     authTimeoutMs: 60000,
-    webVersion: WEB_VERSION,
-    webVersionCache: {
+    puppeteer: {
+      headless: true,
+      ...(browserPath ? { executablePath: browserPath } : {}),
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu'],
+    },
+  };
+  if (WEB_VERSION) {
+    clientOpts.webVersion = WEB_VERSION;
+    clientOpts.webVersionCache = {
       type: 'local',
       path: path.join(__dirname, '..', '.wwebjs_cache'),
       strict: true,
-    },
-    puppeteer: {
-      headless: true,
-      executablePath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu'],
-    },
-  });
+    };
+  }
+  client = new Client(clientOpts);
+  wsSend({ type: 'status', message: 'Launching headless browser for WhatsApp Web…' });
 
   client.on('qr', (qr) => {
+    consecutiveInitFailures = 0;
     console.log('[bridge] WhatsApp QR code received');
     sendQrToFrontend(qr);
   });
 
   client.on('loading_screen', (percent, message) => {
-    console.log(`[bridge] Loading WhatsApp Web: ${percent}% ${message || ''}`.trim());
+    const label = `Loading WhatsApp Web: ${percent}% ${message || ''}`.trim();
+    console.log(`[bridge] ${label}`);
+    wsSend({ type: 'status', message: label });
   });
 
   client.on('ready', () => {
+    consecutiveInitFailures = 0;
     console.log('[bridge] WhatsApp client is ready!');
     currentQr = null;
     clientReady = true;
@@ -565,9 +595,20 @@ function initClient() {
   });
 
   client.initialize().catch(async (e) => {
+    consecutiveInitFailures += 1;
     console.error('[bridge] Failed to initialize WhatsApp client:', (e && (e.stack || e.message)) || e);
     await destroyClient();
-    setTimeout(initClient, 10000);
+    // If initialization keeps timing out, the cached LocalAuth session or
+    // .wwebjs_cache may be stale/corrupted — reset it once to force a fresh QR.
+    if (consecutiveInitFailures >= 2) {
+      consecutiveInitFailures = 0;
+      console.log('[bridge] Resetting stale .wwebjs_auth/.wwebjs_cache after repeated init failures...');
+      wsSend({ type: 'status', message: 'Resetting stale WhatsApp session — generating fresh QR…' });
+      for (const dir of [path.join(__dirname, '..', '.wwebjs_auth'), path.join(__dirname, '..', '.wwebjs_cache')]) {
+        try { fs.rmSync(dir, { recursive: true, force: true }); } catch {}
+      }
+    }
+    setTimeout(initClient, 5000);
   });
 }
 
@@ -575,5 +616,6 @@ connectWS();
 initClient();
 
 console.log('[bridge] WhatsApp WebSocket bridge started.');
+console.log('[bridge] Web version mode:', WEB_VERSION ? `pinned (${WEB_VERSION})` : 'live (default)');
 console.log('[bridge] WS URL:', WS_URL);
 console.log('[bridge] Target group:', GROUP_NAME);

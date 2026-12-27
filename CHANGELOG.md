@@ -7,6 +7,68 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [8.3.0] - 2026-12-26
+
+NVIDIA PersonaPlex conversational voice & personality engine, fast sub-2s Main & AR
+chat routing, multi-character `team_round` handoffs, autonomous Character Workspace life,
+live Google Calendar & Gmail API access for all characters, and WhatsApp QR bridge fixes.
+
+### Added
+- **NVIDIA PersonaPlex integration (`pixi/app/personaplex.py`, `pixi/app/main.py`, `pixi/scripts/setup_personaplex.ps1`, `pixi/scripts/personaplex_colab.ipynb`, `pixi/tests/test_personaplex.py`):**
+  integrated [NVIDIA PersonaPlex](https://github.com/NVIDIA/personaplex) (`nvidia/personaplex-7b-v1`)
+  for realistic character conversations with 18 voices (`NATF0–3`, `NATM0–3`, `VARF0–4`,
+  `VARM0–4`), customizable per-character voice/tone/speaking-style profiles
+  (`GET /api/personaplex/status`, `GET /api/personaplex/voices`,
+  `POST /api/personas/{id}/personaplex`, `WS /api/personaplex/ws/{persona_id}`), and strict
+  local per-user isolation under `pixi/data/personaplex_profiles/<user_scope>/` (git-ignored).
+  Supports lightweight local CPU mode and remote GPU speech-to-speech via a ready-to-run
+  Google Colab Pro L4 notebook (`personaplex_colab.ipynb`) with Cloudflare tunnel and
+  configurable idle auto-shutdown.
+- **Sequential multi-character `team_round` handoffs (`pixi/app/agent.py`, `pixi/app/ar.py`, `pixi/static/app.js`, `pixi/static/ar.js`):**
+  added LLM-decided `team_round` orchestration (zero hardcoded keywords) so prompts like
+  asking the crew to introduce themselves execute each character sequentially and play
+  each response in that character's own voice via `speakSequence` in both Main and AR modes.
+- **Autonomous Character Workspace life (`pixi/app/main.py`, `pixi/static/app.js`, `pixi/static/style.css`):**
+  added `POST /api/workspace/life` so idle crew characters roam the workspace and share
+  personality-aligned thought/chat cloud bubbles (`.ws-float-bubble.cloud`) with readable
+  high-contrast text and full multi-line wrapping.
+- **First-class Google Calendar & Gmail API routing (`pixi/app/agent.py`, `pixi/app/ar.py`):**
+  added `action="google_api"` in `_director_decide()` for fast direct API answers and
+  async TTL-cached `_google_context()` in `_maybe_context()`, providing live Calendar and
+  Gmail data directly to the manager, all assigned crew characters, and AR mode without
+  running heavy scripts.
+
+### Changed
+- **Fast Main & AR chat pipeline (`pixi/app/agent.py`, `pixi/app/ar.py`, `pixi/app/grok.py`):**
+  switched `_director_decide()` and AR intent classification to fast direct HTTP
+  `grok.json_task` calls with 20-second transient failure cooldowns (cutting typical chat
+  turn latency from ~30–90s to ~1.3–1.7s) while keeping full contextual LLM routing with
+  zero hardcoded keywords or hotwords.
+- **Crew-aware routing & clean manager chat (`pixi/app/agent.py`, `pixi/app/orchestrator.py`, `pixi/static/app.js`):**
+  injected the live crew roster into `_director_decide()` so addressing a single teammate
+  routes only to that character (not the whole crew), added dynamic SQLite persona lookup
+  (`_addresses_team_character()`) so `"ask mira..."` is not hijacked by WhatsApp, and
+  filtered internal `role="team"` history entries out of user chat bubbles while keeping
+  them in manager context.
+- **Composer pill alignment (`pixi/static/style.css`):**
+  aligned `.composer` as a clean pill-shaped input bar across both Main and Character
+  Workspace modes.
+- **Launcher robustness (`pixi/run.ps1`):**
+  `Stop-PreviousPixi` now also terminates the PID stored in `data/whatsapp_bridge.lock`,
+  and startup checks `node_modules/whatsapp-web.js` alongside Electron.
+
+### Fixed
+- **Google Calendar & Gmail unavailable for worker characters (`pixi/app/agent.py`):**
+  replaced nonexistent `google.list_events()` and `google.list_messages()` calls in
+  `_local_context()` with async `google.list_upcoming_events()` and
+  `google.list_recent_emails()` via `_google_context()`.
+- **WhatsApp QR code not appearing (`pixi/app/whatsapp_bridge.js`, `pixi/app/whatsapp_bridge.py`, `pixi/app/whatsapp_ws_server.py`, `pixi/static/app.js`):**
+  removed the expired pinned WhatsApp Web build (`2.3000.1054241206-alpha` with
+  `strict: true`) that caused 60-second `Client.inject()` timeouts, added Chrome/Edge
+  auto-detection, automatic stale `.wwebjs_auth`/`.wwebjs_cache` recovery after repeated
+  init failures, `LAST_QR` caching in the WebSocket relay, and live `status` updates in
+  the Connect Mobile Device modal.
+
 ## [8.2.0] - 2026-12-26
 
 NVIDIA NOCA desktop automation on an isolated virtual second monitor, free multi-provider

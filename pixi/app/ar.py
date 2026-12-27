@@ -738,7 +738,7 @@ Full PIXI Application & Automation Brief:
   3. **AR mode** (`ar`) — this full-screen AR/VR HUD.
 - All Windows PC automation runs through **NVIDIA NOCA** strictly on **Monitor 2** (the virtual second monitor), where opened apps launch in separate maximized windows (never stealing Monitor 1 windows) and are mirrored live inside PIXI's unified application view box.
 - Switching PIXI's top-level UI mode ("switch to main mode", "go to character workspace", "exit AR mode"), opening/closing PIXI's embedded application/desktop view ("close the application view"), minimizing/maximizing PIXI, closing Monitor 2 apps ("close Chrome/Notepad"), and all NOCA desktop automation tasks MUST use `"action": "pc"` with `"mode": "current"` so PIXI's main orchestrator executes them directly (do NOT confuse top-level PIXI mode switching with the 4 AR Smart Box tabs `map`/`app`/`visual`/`media`).
-- General web lookups and factual research questions ("search X", "what is the latest news on Y") use `"action": "chat"` (PIXI has built-in free live web search).
+- General web lookups, factual research questions, and personal schedule/calendar/email questions ("am I free tomorrow?", "check my emails", "search X") use `"action": "chat"` (PIXI has built-in free live web search and direct Google Calendar / Gmail API access — never route calendar/email checks to `"pc"`).
 
 Live AR state (JSON):
 {context_json}
@@ -1236,6 +1236,26 @@ async def _classify_with_opencode(
     engine = "unavailable"
     error = ""
     raw_output = ""
+    # Fast direct HTTP JSON classification first (~0.5-1s), matching the upgraded
+    # main pipeline so AR mode never stalls on opencode CLI rollovers.
+    try:
+        from . import grok
+
+        jobj = await asyncio.wait_for(
+            grok.json_task(
+                "Return ONE strict JSON object matching the schema requested in the prompt. No markdown, no prose.",
+                prompt,
+                max_tokens=360,
+                profile="fast",
+            ),
+            timeout=10.0,
+        )
+        parsed = _normalize_intent(jobj if isinstance(jobj, dict) else _extract_json_object(str(jobj or "")), text)
+        if parsed:
+            return parsed, "grok:fast", ""
+    except Exception as exc:
+        log.debug("AR fast json_task failed; falling back to opencode prompt: %s", exc)
+
     try:
         from . import agent
 
@@ -1262,23 +1282,6 @@ async def _classify_with_opencode(
     parsed = _normalize_intent(_extract_json_object(raw_output), text)
     if parsed:
         return parsed, engine, error
-    # Retry with grok.json_task (strict JSON extraction across the direct LLM chain)
-    try:
-        from . import grok
-
-        jobj = await asyncio.wait_for(
-            grok.json_task(
-                "Return ONE strict JSON object matching the schema requested in the prompt. No markdown, no prose.",
-                prompt,
-                max_tokens=450,
-            ),
-            timeout=15.0,
-        )
-        parsed = _normalize_intent(jobj if isinstance(jobj, dict) else _extract_json_object(str(jobj or "")), text)
-        if parsed:
-            return parsed, "grok:json_task", ""
-    except Exception as exc:
-        log.debug("AR json_task fallback failed: %s", exc)
     # Graceful fallback: never fail a user request just because a free model
     # replied in prose instead of strict JSON — hand off cleanly to PIXI chat.
     if raw_output:
@@ -1797,6 +1800,7 @@ async def execute_command(
                     "task_id": agent_result.get("task_id") or "",
                     "task_status": agent_result.get("task_status") or "",
                     "assigned_to": agent_result.get("assigned_to") or "",
+                    "team_turns": agent_result.get("team_turns") or [],
                     "error": agent_result.get("error") or "",
                 }
     _remember_turn(

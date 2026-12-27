@@ -1115,12 +1115,24 @@ function speak(text, personaOverride = null, opts = {}) {
   const rawText = raw.slice(0, 4000);
   const persona = personaOverride || (S.personas || []).find(x => x.id === S.personaId) || S.personas[0] || { voice_id: "pixi" };
   const profile = voiceProfileFor(persona);
-  // A new response always replaces any in-flight speech so two responses can
-  // never talk over each other and old audio never leaks into a new turn.
-  stopSpeech();
+  // A new response normally replaces any in-flight speech unless opts.queue is true
+  // (used for sequential multi-character team rounds where each character speaks in turn).
+  if (!opts.queue) stopSpeech();
   const token = S.ttsToken;
   S.speechQueue.push({ token, rawText, spoken: cleaned, persona, profile });
   _drainSpeechQueue();
+}
+
+function speakSequence(turns, opts = {}) {
+  if (!Array.isArray(turns) || !turns.length) return;
+  if (!S.tts && !opts.force) return;
+  stopSpeech();
+  for (const t of turns) {
+    const line = String((t && t.reply) || "").trim();
+    if (!line) continue;
+    const p = (t.persona_id && (S.personas || []).find(x => x.id === t.persona_id)) || t.persona || null;
+    speak(line, p, { ...opts, queue: true });
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -1922,12 +1934,113 @@ function wsArrive(a) {
   } else if (dest === "lounge" || dest === "coffee" || dest === "cooler") {
     a.state = "BREAK";
     a.breakUntil = wsNow() + wsRand(WS_CFG.breakMin, WS_CFG.breakMax);
-    a.pose = wsPick(["happy", "idle", "sleep"]);
-    wsSetBubble(a, wsPick(["☕ break", "recharging", "coffee time", "stretching"]), 2200);
+    a.pose = wsPick(["happy", "idle", "side"]);
+    if (a._afterArrive) {
+      const fn = a._afterArrive;
+      a._afterArrive = null;
+      try { fn(); } catch (e) {}
+    }
     a.nextAmbient = wsNow() + wsRand(WS_CFG.ambientMin, WS_CFG.ambientMax);
   } else {
     a.state = "IDLE_DESK";
+    if (a._afterArrive) {
+      const fn = a._afterArrive;
+      a._afterArrive = null;
+      try { fn(); } catch (e) {}
+    }
   }
+}
+
+const WS_LIFE = { timer: null, inFlight: false, recent: [] };
+
+async function wsTriggerAutonomousLife() {
+  if (WS_LIFE.inFlight) return;
+  if (!document.body.classList.contains("classic")) return;
+  if (document.hidden) return;
+  const ws = wsInit();
+  const idle = (S.personas || []).filter((p) => {
+    const a = ws.agents[p.id];
+    if (!a || wsHasWork(p.id)) return false;
+    if (a.state === "WALKING" || a.state === "SOCIAL") return false;
+    if (a.bubble && wsNow() < a.bubbleUntil) return false;
+    return true;
+  });
+  if (!idle.length) return;
+  WS_LIFE.inFlight = true;
+  try {
+    const res = await api("/api/workspace/life", {
+      method: "POST",
+      body: JSON.stringify({
+        idle_ids: idle.map((p) => p.id),
+        recent: WS_LIFE.recent.slice(-6),
+      }),
+    });
+    if (!res || !res.ok || !res.line_a) return;
+    const a = ws.agents[res.actor_a];
+    if (!a || wsHasWork(a.id)) return;
+    WS_LIFE.recent.push(res.line_a);
+    if (res.line_b) WS_LIFE.recent.push(res.line_b);
+    if (WS_LIFE.recent.length > 10) WS_LIFE.recent = WS_LIFE.recent.slice(-10);
+
+    const place = res.place || "lounge";
+    if (res.kind === "banter" && res.actor_b && res.line_b) {
+      const b = ws.agents[res.actor_b];
+      if (b && !wsHasWork(b.id)) {
+        const startBanter = () => {
+          a.state = "SOCIAL";
+          b.state = "SOCIAL";
+          a.socialUntil = wsNow() + 9000;
+          b.socialUntil = wsNow() + 9000;
+          a.pose = res.pose_a || "happy";
+          a.bubbleKind = "cloud";
+          wsSetBubble(a, res.line_a, 4600);
+          setTimeout(() => {
+            if (!wsHasWork(b.id) && document.body.classList.contains("classic")) {
+              b.pose = res.pose_b || "happy";
+              b.bubbleKind = "cloud";
+              wsSetBubble(b, res.line_b, 4800);
+            }
+          }, 2200);
+        };
+        if (place !== "desk") {
+          a._afterArrive = startBanter;
+          wsGoTo(a, place, "life");
+          wsGoTo(b, place === "coffee" ? "lounge" : place, "life");
+        } else {
+          startBanter();
+        }
+        return;
+      }
+    }
+
+    const doSolo = () => {
+      a.pose = res.pose_a || "idle";
+      a.bubbleKind = "cloud";
+      wsSetBubble(a, res.line_a, 4800);
+    };
+    if (place !== "desk") {
+      a._afterArrive = doSolo;
+      wsGoTo(a, place, "life");
+    } else {
+      doSolo();
+    }
+  } catch { /* ignore transient offline/rate-limit */ }
+  finally {
+    WS_LIFE.inFlight = false;
+  }
+}
+
+function wsStartAutonomousLifeLoop() {
+  if (WS_LIFE.timer) return;
+  const schedule = () => {
+    const delay = 14000 + Math.floor(Math.random() * 9000);
+    WS_LIFE.timer = setTimeout(async () => {
+      WS_LIFE.timer = null;
+      await wsTriggerAutonomousLife();
+      schedule();
+    }, delay);
+  };
+  schedule();
 }
 
 function wsStartWalkTick() {
@@ -1942,6 +2055,7 @@ function wsStartWalkTick() {
     wsTick(ts);
   };
   ws.raf = requestAnimationFrame(loop);
+  wsStartAutonomousLifeLoop();
 }
 function wsWalkTick() { /* compat: rAF handles this now */ }
 function wsRoamStep() { /* compat: rAF handles this now */ }
@@ -2530,7 +2644,8 @@ function wsRenderDynamic() {
     const bubbleSlot = host.querySelector(`.ws-bubble-slot[data-bubble="${CSS.escape(p.id)}"]`);
     if (bubbleSlot) {
       let bText = a.bubble && now <= a.bubbleUntil ? a.bubble : "";
-      let bKind = "say";
+      let bKind = a.bubbleKind || "say";
+      if (!bText) a.bubbleKind = "";
       if (hasWork && !bText) { /* show task bubble as normal thought */ }
       if (a.phase === "DONE_CELEBRATE") bKind = "done";
       if (a.phase === "REPORTING") bKind = "report";
@@ -2950,9 +3065,10 @@ async function sendText(text, voiceMood = null) {
     if (S.personaId === resPid) {
       if (res.tools?.length) {
         for (const t of res.tools.slice(-3)) {
-          const ok = t.result?.ok !== false;
-          setTicker(`${t.tool}  /  ${ok ? "done" : "failed"}`);
-          logEvent(`${t.tool} ${ok ? "done" : "failed"}`);
+          const tName = typeof t === "string" ? t : (t?.tool || t?.name || "task");
+          const ok = typeof t === "string" ? !res.error : (t?.result?.ok !== false);
+          setTicker(`${tName}  /  ${ok ? "done" : "failed"}`);
+          logEvent(`${tName} ${ok ? "done" : "failed"}`);
         }
       }
       const assigned = res.assigned_to
@@ -2961,7 +3077,15 @@ async function sendText(text, voiceMood = null) {
       const metaParts = [res.model || "offline"];
       if (assigned) metaParts.push(`assigned / ${assigned}${res.task_status === "queued" ? " queued" : ""}`);
       metaParts.push(new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
-      addMessage("assistant", res.reply || "(no reply)", metaParts.join(" / "), resPersona);
+      if (Array.isArray(res.team_turns) && res.team_turns.length > 1) {
+        const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        for (const t of res.team_turns) {
+          const tp = S.personas.find(x => x.id === t.persona_id) || t.persona || resPersona;
+          addMessage("assistant", t.reply || "(no reply)", `${t.name || tp?.name || "Teammate"} / ${t.model || res.model || "personaplex"} / ${ts}`, tp);
+        }
+      } else {
+        addMessage("assistant", res.reply || "(no reply)", metaParts.join(" / "), resPersona);
+      }
       if (res.error) toast(`OpenCode: ${res.error}`, "bad");
       if (res.mood) setMood(res.mood);
       const moodPose = {
@@ -2978,7 +3102,11 @@ async function sendText(text, voiceMood = null) {
       // Notify without disturbing the current chat, and speak in this character's voice when their turn comes.
       toast(`${resPersona?.name || "Character"}: ${(res.reply || "").slice(0, 140)}`, "ok");
     }
-    if (res.reply) speak(res.reply, resPersona);
+    if (Array.isArray(res.team_turns) && res.team_turns.length > 1) {
+      speakSequence(res.team_turns);
+    } else if (res.reply) {
+      speak(res.reply, resPersona);
+    }
     loadMemory();
     loadNotes();
     loadWorld();
@@ -3103,11 +3231,12 @@ async function loadHistory() {
     const box = $("#messages");
     box.innerHTML = "";
     S.typingNodes[pid] = [];
-    if (!msgs.length) {
+    const visibleMsgs = msgs.filter(m => m && (m.role === "user" || m.role === "assistant"));
+    if (!visibleMsgs.length) {
       box.innerHTML = `<div class="welcome"><div class="hello">Hey.</div><p class="muted">I'm here. Ask me anything, or just say "open Chrome".</p></div>`;
     } else {
       const p = S.personas.find(x => x.id === pid) || null;
-      for (const m of msgs) addMessage(m.role === "assistant" ? "assistant" : "user", m.text, "", p);
+      for (const m of visibleMsgs) addMessage(m.role === "assistant" ? "assistant" : "user", m.text, "", p);
     }
     renderPendingTyping();
   } catch { /* ignore */ }
@@ -4871,6 +5000,13 @@ function connectWsWhatsApp() {
       showWaSection("qr");
       const img = $wa("whatsapp-qr-img");
       if (img && data.qr) { img.src = data.qr; img.style.display = "block"; }
+    } else if (data.type === "status") {
+      if (waState !== "qr-ready" && waState !== "done" && !waConnected) {
+        const msg = String(data.message || "Initializing WhatsApp Web…");
+        setWaStatus(msg, true);
+        const ph = $wa("whatsapp-qr-placeholder");
+        if (ph && !waQr) { ph.style.display = "block"; ph.textContent = msg; }
+      }
     } else if (data.type === "ready") {
       // WhatsApp client is linked and ready
       waConnected = true;
@@ -4974,12 +5110,12 @@ function requestWhatsAppQr() {
     try { wsWhatsApp.send(JSON.stringify({ type: "get_qr" })); } catch {}
     if (ph && !waQr) {
       ph.style.display = "block";
-      ph.textContent = "Requesting QR code…";
+      ph.textContent = "Requesting QR code… (initializing WhatsApp Web)";
       setTimeout(() => {
-        if (!waQr && ph.textContent === "Requesting QR code…") {
-          ph.textContent = "No QR received yet — start the WhatsApp bridge, then click Refresh QR.";
+        if (!waQr && !waConnected && ph && ph.style.display !== "none" && waState !== "qr-ready") {
+          ph.textContent = "Still waiting for QR code — click Refresh QR to retry.";
         }
-      }, 5000);
+      }, 35000);
     }
   } else if (ph && !waQr) {
     ph.style.display = "block";
@@ -8101,6 +8237,7 @@ async function boot() {
 }
 
 window.pixiSpeakText = (text, opts) => { try { speak(text, null, opts || {}); } catch (e) { console.warn("TTS failed", e); } };
+window.pixiSpeakSequence = (turns, opts) => { try { speakSequence(turns, opts || {}); } catch (e) { console.warn("TTS sequence failed", e); } };
 window.pixiStopSpeech = () => { try { stopSpeech(); } catch (e) { /* noop */ } };
 
 window.addEventListener("load", boot);

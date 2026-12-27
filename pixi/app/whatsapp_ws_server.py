@@ -34,6 +34,7 @@ WS_PORT = int(os.environ.get("WHATSAPP_WS_PORT") or "8766")
 SERVER: "websockets.WebSocketServer | None" = None
 BRIDGE_WS = None
 BRIDGE_READY = False
+LAST_QR: str | None = None
 UI_CLIENTS: set = set()
 CLIENT_LOCK = asyncio.Lock()
 # request_id -> future waiting for a bridge reply (send_result / contacts_result)
@@ -102,6 +103,8 @@ async def _handle_ui(websocket) -> None:
     UI_CLIENTS.add(websocket)
     log.info("PIXI UI connected for WhatsApp (%d client/s)", len(UI_CLIENTS))
     try:
+        if BRIDGE_READY:
+            await websocket.send(json.dumps({"type": "ready"}))
         async for message in websocket:
             try:
                 data = json.loads(message)
@@ -109,6 +112,15 @@ async def _handle_ui(websocket) -> None:
                 continue
             kind = data.get("type")
             if kind == "get_qr":
+                if BRIDGE_READY:
+                    await websocket.send(json.dumps({"type": "ready"}))
+                elif LAST_QR:
+                    await websocket.send(json.dumps({"type": "qr", "qr": LAST_QR}))
+                elif BRIDGE_WS is None:
+                    await websocket.send(json.dumps({
+                        "type": "status",
+                        "message": "Starting WhatsApp bridge… (takes ~15–30 seconds)",
+                    }))
                 await _forward_to_bridge({"type": "get_qr"})
             elif kind == "send_message":
                 await _forward_to_bridge(data)
@@ -415,12 +427,13 @@ async def _process_incoming_voice(data: dict[str, Any]) -> None:
 
 async def _handle_bridge(websocket) -> None:
     """Node.js bridge connection: QR/ready events and incoming messages."""
-    global BRIDGE_WS, BRIDGE_READY
+    global BRIDGE_WS, BRIDGE_READY, LAST_QR
 
     async with CLIENT_LOCK:
         old = BRIDGE_WS
         BRIDGE_WS = websocket
         BRIDGE_READY = False
+        LAST_QR = None
     if old is not None and old is not websocket:
         try:
             await old.close()
@@ -447,6 +460,7 @@ async def _handle_bridge(websocket) -> None:
 
             if kind == "ready":
                 BRIDGE_READY = True
+                LAST_QR = None
                 await _broadcast_ui(data)
                 continue
 
@@ -456,6 +470,7 @@ async def _handle_bridge(websocket) -> None:
 
             # QR events are pure UI notifications.
             if kind == "qr":
+                LAST_QR = str(data.get("qr") or "") or None
                 await _broadcast_ui(data)
                 continue
 
@@ -478,6 +493,7 @@ async def _handle_bridge(websocket) -> None:
             if BRIDGE_WS is websocket:
                 BRIDGE_WS = None
                 BRIDGE_READY = False
+                LAST_QR = None
         # Fail any in-flight RPCs so callers don't hang until timeout.
         for rid, fut in list(PENDING.items()):
             if not fut.done():

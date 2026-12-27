@@ -493,6 +493,176 @@ def noca_status() -> dict[str, Any]:
     return {"ok": True, **noca.status_summary()}
 
 
+@app.get("/api/personaplex/status")
+async def personaplex_status() -> dict[str, Any]:
+    """Readiness diagnostics for NVIDIA PersonaPlex (light local vs full-duplex server)."""
+    from . import personaplex
+    return {"ok": True, **(await personaplex.status_summary())}
+
+
+@app.get("/api/personaplex/voices")
+def personaplex_voices() -> dict[str, Any]:
+    """List the 18 official NVIDIA PersonaPlex voice prompts (NATF/NATM/VARF/VARM)."""
+    from . import personaplex
+    return {"ok": True, "voices": personaplex.VOICES, "default": config.PERSONAPLEX_VOICE}
+
+
+class WorkspaceLifeIn(BaseModel):
+    idle_ids: list[str] = []
+    recent: list[str] = []
+
+
+@app.post("/api/workspace/life")
+async def workspace_life(body: WorkspaceLifeIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Generate a spontaneous, personality-aligned idle action or 2-character
+    peer banter for free characters in Character Workspace (zero hardcoded lines)."""
+    gated(token)
+    ids = [str(x).strip() for x in (body.idle_ids or []) if str(x).strip()][:8]
+    if not ids:
+        return {"ok": False, "error": "No idle characters."}
+    with db.connect() as conn:
+        rows = conn.execute("select id, name, role, tagline, system_prompt, voice_tone from personas").fetchall()
+    by_id = {str(r["id"]): dict(r) for r in rows}
+    roster = [by_id[i] for i in ids if i in by_id]
+    if not roster:
+        return {"ok": False, "error": "No matching personas."}
+
+    roster_desc = "\n".join(
+        f"- id={p['id']} | name={p['name']} | role={p.get('role') or 'companion'} | tone={p.get('voice_tone') or 'natural'} | personality={str(p.get('tagline') or p.get('system_prompt') or '')[:160]}"
+        for p in roster
+    )
+    recent_txt = ("\nAvoid repeating these recent bubbles:\n- " + "\n- ".join(str(x)[:80] for x in (body.recent or [])[-6:])) if body.recent else ""
+    can_banter = len(roster) >= 2
+    sys_prompt = (
+        "You direct autonomous ambient life in a cozy 2D AI character office (zones: 'desk', 'lounge', 'coffee', 'cooler').\n"
+        "Pick either ONE idle character doing a spontaneous personality-aligned moment (kind='solo') "
+        + ("OR TWO idle characters having a brief, natural, witty 2-line peer chat in cloud bubbles (kind='banter', prefer banter ~60% of the time).\n" if can_banter else "(kind='solo').\n")
+        + "Every thought/line MUST reflect that character's specific role, personality, and tone — never generic filler like 'coffee time' or 'recharging'.\n"
+        "Keep each bubble super short and punchy (max 9 words, natural spoken style, no quotes).\n"
+        "Return ONLY JSON: "
+        "{\"kind\":\"solo\"|\"banter\",\"actor_a\":\"<id>\",\"actor_b\":\"<id or empty>\",\"place\":\"desk\"|\"lounge\"|\"coffee\"|\"cooler\","
+        "\"line_a\":\"<short bubble for actor_a>\",\"line_b\":\"<short reply for actor_b or empty>\","
+        "\"pose_a\":\"idle\"|\"happy\"|\"surprised\"|\"side\",\"pose_b\":\"idle\"|\"happy\"|\"surprised\"|\"side\"}"
+    )
+    user_prompt = f"Currently free characters:\n{roster_desc}{recent_txt}\nGenerate one fresh office moment:"
+    try:
+        data = await asyncio.wait_for(
+            grok.json_task(sys_prompt, user_prompt, max_tokens=220, profile="fast"),
+            timeout=8.0,
+        )
+        if not isinstance(data, dict):
+            return {"ok": False, "error": "No moment generated."}
+        a_id = str(data.get("actor_a") or "").strip()
+        if a_id not in by_id:
+            a_id = roster[0]["id"]
+        b_id = str(data.get("actor_b") or "").strip()
+        if b_id == a_id or b_id not in by_id:
+            b_id = ""
+        kind = "banter" if (data.get("kind") == "banter" and b_id and str(data.get("line_b") or "").strip()) else "solo"
+        place = str(data.get("place") or "lounge").strip().lower()
+        if place not in ("desk", "lounge", "coffee", "cooler"):
+            place = "lounge"
+        valid_poses = ("idle", "happy", "surprised", "side")
+        pose_a = str(data.get("pose_a") or "idle").strip().lower()
+        pose_b = str(data.get("pose_b") or "happy").strip().lower()
+        return {
+            "ok": True,
+            "kind": kind,
+            "actor_a": a_id,
+            "actor_b": b_id if kind == "banter" else "",
+            "place": place,
+            "line_a": str(data.get("line_a") or "").strip()[:90],
+            "line_b": str(data.get("line_b") or "").strip()[:90] if kind == "banter" else "",
+            "pose_a": pose_a if pose_a in valid_poses else "idle",
+            "pose_b": pose_b if pose_b in valid_poses else "happy",
+        }
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)[:180]}
+
+
+@app.post("/api/personaplex/chat")
+async def personaplex_chat(body: ChatIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Direct PersonaPlex conversational turn using the local per-user persona profile."""
+    gated(token)
+    from . import personaplex
+    if not body.text.strip():
+        raise HTTPException(400, "Empty message.")
+    pid = (body.persona_id or "").strip()
+    with db.connect() as conn:
+        row = (
+            conn.execute("select * from personas where id=?", (pid,)).fetchone()
+            if pid else conn.execute("select * from personas where is_active=1").fetchone()
+        )
+    if not row:
+        raise HTTPException(404, "No active persona found.")
+    return await personaplex.converse(dict(row), body.text.strip(), lang=body.lang or "auto")
+
+
+@app.websocket("/ws/personaplex/{persona_id}")
+async def personaplex_ws_proxy(ws: WebSocket, persona_id: str) -> None:
+    """Full-duplex WebSocket proxy to a running NVIDIA PersonaPlex moshi.server.
+    Uses the character's local per-user voice_prompt + text_prompt."""
+    from . import personaplex
+    await ws.accept()
+    with db.connect() as conn:
+        row = conn.execute("select * from personas where id=?", (persona_id,)).fetchone()
+    if not row:
+        await ws.send_json({"ok": False, "error": "Persona not found."})
+        await ws.close()
+        return
+    profile = personaplex.load_persona_profile(dict(row))
+    if not await personaplex.probe_server():
+        await ws.send_json({
+            "ok": False,
+            "mode": "light",
+            "error": "No live PersonaPlex GPU server reachable; using lightweight local PersonaPlex mode via /api/chat.",
+            "voice_prompt": profile["voice_prompt"],
+            "persona_id": profile["persona_id"],
+        })
+        await ws.close()
+        return
+    try:
+        import socket
+        import ssl
+        import websockets  # type: ignore
+
+        target_url = personaplex.server_ws_url(profile["voice_prompt"], profile["text_prompt"])
+        ssl_ctx = ssl._create_unverified_context() if target_url.startswith("wss://") else None
+        async with websockets.connect(target_url, ssl=ssl_ctx, family=socket.AF_INET) as upstream:
+            async def _client_to_upstream() -> None:
+                while True:
+                    msg = await ws.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        break
+                    if msg.get("bytes") is not None:
+                        await upstream.send(msg["bytes"])
+                    elif msg.get("text") is not None:
+                        await upstream.send(msg["text"])
+
+            async def _upstream_to_client() -> None:
+                async for data in upstream:
+                    if isinstance(data, (bytes, bytearray)):
+                        await ws.send_bytes(bytes(data))
+                    else:
+                        await ws.send_text(str(data))
+
+            t1 = asyncio.create_task(_client_to_upstream())
+            t2 = asyncio.create_task(_upstream_to_client())
+            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+            for p in pending:
+                p.cancel()
+    except Exception as exc:
+        try:
+            await ws.send_json({"ok": False, "error": str(exc)[:240]})
+        except Exception:
+            pass
+    finally:
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
 @app.post("/api/apps/catalog")
 async def apps_catalog(request: Request) -> dict[str, Any]:
     """Electron posts the applicationRibbon catalogue so automation can open
@@ -2025,7 +2195,13 @@ def create_persona(body: PersonaIn, token: str = Header("", alias="X-Pixi-Token"
              body.avatar_img, body.color, body.skillset, monitor_enabled, monitor_interval, monitor_prompt, 0, 0, ts, ts),
         )
     agent.sync_persona_session_files(pid, clear_session=False, stop_running=False)
-    return get_persona(pid)
+    created = get_persona(pid)
+    try:
+        from . import personaplex
+        personaplex.sync_persona(created)
+    except Exception:
+        pass
+    return created
 
 
 @app.put("/api/personas/{persona_id}")
@@ -2056,7 +2232,13 @@ def update_persona(persona_id: str, body: PersonaIn, token: str = Header("", ali
         )
     # Update rules/context files and reset stored session IDs so next run uses fresh session + new rules.
     agent.sync_persona_session_files(persona_id, clear_session=True, stop_running=False)
-    return get_persona(persona_id)
+    updated = get_persona(persona_id)
+    try:
+        from . import personaplex
+        personaplex.sync_persona(updated)
+    except Exception:
+        pass
+    return updated
 
 
 @app.delete("/api/personas/{persona_id}")
@@ -2068,6 +2250,11 @@ def delete_persona(persona_id: str, token: str = Header("", alias="X-Pixi-Token"
         if (db.get_setting("manager_persona_id", "") or "") == persona_id:
             db.set_setting(conn, "manager_persona_id", "")
         conn.commit()
+    try:
+        from . import personaplex
+        personaplex.delete_persona_profile(persona_id)
+    except Exception:
+        pass
     return {"ok": True, "runtime": runtime}
 
 

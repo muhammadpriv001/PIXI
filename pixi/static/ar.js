@@ -2170,6 +2170,22 @@
         }, 1200);
       }
     }
+    if (Array.isArray(data.team_turns) && data.team_turns.length > 1) {
+      for (const t of data.team_turns) {
+        if (t && t.reply) {
+          pushArHistory("assistant", `${t.name || "PIXI"}: ${t.reply}`);
+        }
+      }
+      const last = data.team_turns[data.team_turns.length - 1];
+      showReply(
+        (last && last.name ? String(last.name).toUpperCase() : badge),
+        data.team_turns.map(t => `${t.name || "PIXI"}: ${t.reply}`).join("\n"),
+        18000,
+        { speak: false },
+      );
+      try { window.pixiSpeakSequence?.(data.team_turns); } catch (e) { console.warn("AR team speech failed:", e); }
+      return;
+    }
     let text = reply || "Done.";
     if (data.task_id && data.task_status) {
       text += `\n(${data.task_status}${data.assigned_to ? " · " + data.assigned_to : ""})`;

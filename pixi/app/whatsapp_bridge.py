@@ -20,9 +20,10 @@ from . import config, whatsapp_ws_server
 
 log = logging.getLogger("pixi.whatsapp_bridge")
 
-# Pin a WhatsApp Web build that still matches whatsapp-web.js's internal
-# module injection; the live build can leave WAWebSocketModel unresolved.
-DEFAULT_WEB_VERSION = "2.3000.1054241206-alpha"
+# Only pin a WhatsApp Web build when explicitly requested via WA_WEB_VERSION.
+# Pinned builds expire quickly on WhatsApp's servers and cause Client.inject()
+# timeouts, whereas live WhatsApp Web works cleanly with whatsapp-web.js 1.34+.
+DEFAULT_WEB_VERSION = ""
 WEB_VERSION_URL = (
     "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/{version}.html"
 )
@@ -191,12 +192,16 @@ def _spawn() -> bool:
         return False
     try:
         version = (os.environ.get("WA_WEB_VERSION") or DEFAULT_WEB_VERSION).strip()
-        _ensure_web_cache(version)
+        if version:
+            _ensure_web_cache(version)
         config.DATA.mkdir(parents=True, exist_ok=True)
         log_path = config.DATA / "whatsapp_bridge.log"
         log_file = open(log_path, "ab", buffering=0)
         env = os.environ.copy()
-        env.setdefault("WA_WEB_VERSION", version)
+        if version:
+            env.setdefault("WA_WEB_VERSION", version)
+        else:
+            env.pop("WA_WEB_VERSION", None)
         ws_host = os.environ.get("WHATSAPP_WS_HOST", "127.0.0.1")
         if ws_host in ("0.0.0.0", "::", ""):
             ws_host = "127.0.0.1"

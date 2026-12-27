@@ -260,8 +260,15 @@ def _cooldown_seconds() -> int:
     return max(60, int(getattr(config, "OPENCODE_MODEL_COOLDOWN", 1800) or 1800))
 
 
-def _mark_model_failed(spec: str) -> None:
-    if spec:
+def _mark_model_failed(spec: str, err: str = "") -> None:
+    if not spec:
+        return
+    low = str(err or "").lower()
+    # Transient rate-limit / upstream gateway errors recover in 20s so fast
+    # Groq/Gemini models aren't locked out for 30 minutes on a brief 429 blip.
+    if any(tok in low for tok in (" 429", "429:", "rate limit", " 500", " 502", " 503", " 504", "timeout")):
+        _MODEL_COOLDOWN[spec] = time.time() + 20.0
+    else:
         _MODEL_COOLDOWN[spec] = time.time() + _cooldown_seconds()
 
 
@@ -446,7 +453,7 @@ async def complete_chain(
             return out
         except Exception as exc:
             errors.append(f"{cand['spec']}: {str(exc)[:180]}")
-            _mark_model_failed(cand["spec"])
+            _mark_model_failed(cand["spec"], str(exc))
             log.warning("LLM model %s failed (%s); trying next in chain",
                         cand["spec"], str(exc)[:180])
     detail = "; ".join(errors[-4:]) or "unknown error"
@@ -561,7 +568,7 @@ async def json_task(system: str, user: str, max_tokens: int = 1200,
                     errors.append(f"{cand['spec']}: {str(exc)[:120]}")
         except Exception as exc:
             errors.append(f"{cand['spec']}: {str(exc)[:180]}")
-            _mark_model_failed(cand["spec"])
+            _mark_model_failed(cand["spec"], str(exc))
             log.warning("LLM JSON model %s failed (%s); trying next in chain",
                         cand["spec"], str(exc)[:180])
             continue

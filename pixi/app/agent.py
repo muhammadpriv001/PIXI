@@ -35,40 +35,72 @@ def persona(persona_id: str | None = None) -> dict[str, Any]:
             "system_prompt": "You are a helpful personal AI assistant."}
 
 
+_GOOGLE_CTX_CACHE: tuple[float, str] = (0.0, "")
+_GOOGLE_CTX_TTL = 45.0
+
+
+async def _google_context(max_items: int = 8) -> str:
+    """Fetch live Google Calendar & Gmail context asynchronously with a short TTL cache."""
+    global _GOOGLE_CTX_CACHE
+    if not google.connected():
+        _GOOGLE_CTX_CACHE = (0.0, "")
+        return ""
+    now_ts = time.monotonic()
+    cached_ts, cached_val = _GOOGLE_CTX_CACHE
+    if cached_val and (now_ts - cached_ts) < _GOOGLE_CTX_TTL:
+        return cached_val
+
+    parts: list[str] = []
+    try:
+        cal_res, gm_res = await asyncio.wait_for(
+            asyncio.gather(
+                google.list_upcoming_events(max_items=max_items),
+                google.list_recent_emails(max_items=max_items),
+                return_exceptions=True,
+            ),
+            timeout=12.0,
+        )
+    except Exception as exc:
+        return f"Google context timed out: {exc}"
+
+    if isinstance(cal_res, Exception):
+        parts.append(f"Calendar unavailable: {cal_res}")
+    elif cal_res:
+        evs = []
+        for e in cal_res[:max_items]:
+            loc = f" | {e.get('location')}" if e.get("location") else ""
+            evs.append(f"- {e.get('summary', '(no title)')} | {e.get('start', '')}{loc}")
+        parts.append("Upcoming calendar:\n" + "\n".join(evs))
+    else:
+        parts.append("Upcoming calendar: none found.")
+
+    if isinstance(gm_res, Exception):
+        parts.append(f"Gmail unavailable: {gm_res}")
+    elif gm_res:
+        msgs = []
+        for m in gm_res[:max_items]:
+            frm = (m.get("from") or "").lower()
+            subj = (m.get("subject") or "").lower()
+            flags = []
+            if "no-reply" not in frm and "noreply" not in frm:
+                flags.append("personal")
+            if any(k in subj for k in ["urgent", "action", "verify", "security", "invoice", "deadline", "failed", "due"]):
+                flags.append("important-keyword")
+            suffix = f" [{', '.join(flags)}]" if flags else ""
+            msgs.append(f"- From: {m.get('from', '')} | Subject: {m.get('subject', '')} | Date: {m.get('date', '')}{suffix}")
+        parts.append("Recent emails:\n" + "\n".join(msgs))
+    else:
+        parts.append("Recent emails: none found.")
+
+    out = "\n\n".join(parts)
+    _GOOGLE_CTX_CACHE = (time.monotonic(), out)
+    return out
+
+
 def _local_context() -> str:
     parts = []
     now = time.strftime("%Y-%m-%d %H:%M:%S %Z").strip()
     parts.append(f"Current time: {now}")
-    try:
-        cal = google.list_events(days=7, max_items=8)
-        if cal.get("ok") and cal.get("events"):
-            evs = []
-            for e in cal["events"][:8]:
-                evs.append(f"- {e.get('summary','(no title)')} | {e.get('start','')} | {e.get('location','')}")
-            parts.append("Upcoming calendar:\n" + "\n".join(evs))
-        elif cal.get("connected"):
-            parts.append("Upcoming calendar: none found (next 7 days).")
-    except Exception as e:
-        parts.append(f"Calendar unavailable: {e}")
-    try:
-        gm = google.list_messages(max_items=8, query="newer_than:7d")
-        if gm.get("ok") and gm.get("messages"):
-            msgs = []
-            for m in gm["messages"][:8]:
-                frm = (m.get("from") or "").lower()
-                subj = (m.get("subject") or "").lower()
-                flags = []
-                if "no-reply" not in frm and "noreply" not in frm:
-                    flags.append("personal")
-                if any(k in subj for k in ["urgent", "action", "verify", "security", "invoice", "deadline", "failed", "due"]):
-                    flags.append("important-keyword")
-                suffix = f" [{' ,'.join(flags)}]" if flags else ""
-                msgs.append(f"- From: {m.get('from','')} | Subject: {m.get('subject','')} | Date: {m.get('date','')}{suffix}")
-            parts.append("Recent emails:\n" + "\n".join(msgs))
-        elif gm.get("connected"):
-            parts.append("Recent emails: none found.")
-    except Exception as e:
-        parts.append(f"Gmail unavailable: {e}")
     try:
         from . import secondbrain
         sb = secondbrain.context_prompt(2500)
@@ -1661,7 +1693,7 @@ async def ensure_decider_session() -> str:
 
 
 async def _maybe_context(text: str = "", persona_id: str = "") -> str:
-    # Live local context + a compact, relevance-ranked memory package.
+    # Live local context + live Google Calendar/Gmail context + relevance-ranked memory package.
     def _build() -> str:
         parts: list[str] = []
         try:
@@ -1685,7 +1717,19 @@ async def _maybe_context(text: str = "", persona_id: str = "") -> str:
         return "\n\n".join(parts)
 
     try:
-        return await asyncio.to_thread(_build)
+        local_res, google_res = await asyncio.gather(
+            asyncio.to_thread(_build),
+            _google_context(max_items=8),
+            return_exceptions=True,
+        )
+        chunks: list[str] = []
+        if isinstance(local_res, str) and local_res.strip():
+            chunks.append(local_res.strip())
+        else:
+            chunks.append(f"Current time: {time.strftime('%Y-%m-%d %H:%M:%S %Z').strip()}")
+        if isinstance(google_res, str) and google_res.strip():
+            chunks.append(google_res.strip())
+        return "\n\n".join(chunks)
     except Exception:
         return f"Current time: {time.strftime('%Y-%m-%d %H:%M:%S %Z').strip()}"
 
@@ -2946,6 +2990,23 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
     dir_bundle = load_session_bundle(f"director:{main.get('id') or 'pixi'}")
     team_txt = _manager_team_context()
     dir_ctx = await _maybe_context(text, str(main.get("id") or "pixi"))
+    # Include the last 4 chat turns so follow-ups like "Mira is our character"
+    # immediately know the previous request ("ask mira for this week's schedule").
+    recent_chat = ""
+    try:
+        hist = memory.history(str(main.get("id") or "pixi"), limit=6)
+        lines = []
+        for t in hist:
+            r_role = str(t.get("role") or "")
+            if r_role not in ("user", "assistant"):
+                continue
+            r_txt = " ".join(str(t.get("text") or "").split())[:220]
+            if r_txt and r_txt.lower() != text.strip().lower():
+                lines.append(f"{'User' if r_role == 'user' else main.get('name', 'Pixi')}: {r_txt}")
+        if lines:
+            recent_chat = "Recent conversation:\n" + "\n".join(lines[-4:]) + "\n\n"
+    except Exception:
+        recent_chat = ""
     prompt = (
         (f"Session rules/context (from saved session files):\n{dir_bundle}\n\n" if dir_bundle else "")
         + f"You are {main.get('name','Pixi')}, the manager character in PIXI. "
@@ -2954,11 +3015,15 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
         "If the user is just chatting/asking a normal question, reply yourself briefly. "
         "If the user refers back to a teammate's earlier task output, use the shared teammate task outputs below as context. "
         "If the user requests an action/task, assign it to the best character based on skillset and availability. "
-        "If a specific character is explicitly requested by name, assign to that character. "
+        "If a specific character is explicitly requested by name (or clarified from the previous turn, e.g. 'Mira is our character' after 'ask Mira for this week's schedule'), assign THAT task to that ONE character using action='assign'. "
         "WhatsApp (including implicit messages like 'tell Ali I'll be late'), Spotify playback, "
         "and PC desktop control are handled by PIXI's own connections; never route WhatsApp to a browser or screen control. "
-        "Return ONLY JSON with keys: action ('reply' or 'assign'), target (character id or empty), task (short task text), reply (short user-facing message). "
+        "Return ONLY JSON with keys: action ('reply', 'assign', 'team_round', 'camera', or 'google_api'), target (character id or empty), targets (array of character ids for team_round, or empty for everyone), camera_tool ('vision_capture', 'vision_record', 'vision_status', or empty), google_service ('calendar', 'gmail', 'both', or empty), task (short task text), reply (short user-facing message). "
+        "Use action='team_round' ONLY when the user explicitly asks MULTIPLE teammates or the WHOLE team to speak/introduce themselves one by one. NEVER use team_round when talking about ONE character (use 'assign' with target=<id> or 'reply'). "
+        "Use action='camera' ONLY when the user explicitly asks to take a photo (vision_capture), start/stop video recording (vision_record), or check camera status (vision_status) right now. "
+        "Use action='google_api' whenever the user asks YOU directly about their schedule, meetings, upcoming events, free time, deadlines, inbox, or emails (set google_service to 'calendar', 'gmail', or 'both') — PIXI fetches live data directly from Google Calendar / Gmail APIs with zero scripts. "
         "For assign, reply must clearly say which character is doing the task. Keep reply concise.\n\n"
+        f"{recent_chat}"
         f"{team_txt}"
         f"{_PIXI_CONNECTIONS}\n\n"
         f"Team (available workers, not you):\n{roster_txt}\n\n"
@@ -2968,7 +3033,23 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
         + (f"\n\n{extra_note}" if extra_note else "")
         + "\nJSON:"
     )
-    # director uses its own stable session
+    # Fast direct HTTP JSON decision first (~0.5s) — avoids spawning slow opencode CLI
+    # and rolling through dead/rate-limited OpenRouter free models.
+    try:
+        jobj = await asyncio.wait_for(
+            grok.json_task(
+                "Return ONE strict JSON object with keys: action ('reply', 'assign', 'team_round', 'camera', or 'google_api'), target (character id or empty), targets (list of character ids or empty), camera_tool ('vision_capture', 'vision_record', 'vision_status', or empty), google_service ('calendar', 'gmail', 'both', or empty), task (short task text), reply (short user-facing message). No markdown, no prose.",
+                prompt,
+                max_tokens=320,
+                profile="fast",
+            ),
+            timeout=10.0,
+        )
+        if isinstance(jobj, dict) and jobj.get("action") in ("reply", "assign", "team_round", "camera", "google_api"):
+            return jobj
+    except Exception:
+        pass
+    # Fallback to opencode session only if direct HTTP chain failed
     sid = (db.get_setting(dir_key, "") or "").strip()
     if not _is_real_session(sid):
         sid = ""
@@ -3140,11 +3221,35 @@ async def _activate_live_camera(source_env: str = "main") -> dict[str, Any]:
 
 
 async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: bool = False,
-                           route: str = "", profile: str = "") -> dict[str, Any]:
+                           route: str = "", profile: str = "", lang: str = "auto") -> dict[str, Any]:
     """A single character (manager small-talk or a directly-addressed teammate) replies."""
     pid = str(main.get("id") or "pixi")
     name = str(main.get("name") or pid)
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
+    use_pc_control = str(route or "").strip().lower() == "pc_control" and (
+        noca.available() or freefall.available() or agent_s.available()
+    )
+    is_plain_chat = (not use_pc_control) and str(route or "").strip().lower() in ("", "chat", "conversation")
+
+    # Fast-path: PersonaPlex conversation & local per-user character personality engine.
+    # Runs directly without blocking on Gmail/Calendar/embeddings or duplicate camera checks.
+    from . import personaplex
+    if is_plain_chat and personaplex.enabled():
+        pp_res = await personaplex.converse(main, text, lang=lang)
+        if pp_res.get("ok") and pp_res.get("reply"):
+            reply = str(pp_res.get("reply") or "").strip()
+            await _add("assistant", reply, pid)
+            return {
+                "reply": reply,
+                "persona": main,
+                "persona_id": pid,
+                "tools": [],
+                "model": str(pp_res.get("model") or "personaplex"),
+                "error": "",
+                "engine": "personaplex",
+                "voice_prompt": str(pp_res.get("voice_prompt") or ""),
+            }
+
     ctx = await _maybe_context(text, pid)
     vision_look_re = _VISION_LOOK_RE
     try:
@@ -3217,14 +3322,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
     rec_id = str(rec.get("id") or "")
     try:
         fast = None
-        if not use_pc_control:
-            fast = await _maybe_fast_camera_tool(text, main, source="chat")
-        if fast:
-            reply = str(fast.get("reply") or "").strip()
-            model_used = str(fast.get("model") or model_used)
-            error = str(fast.get("error") or "")
-            result = dict(fast)
-        elif use_pc_control:
+        if use_pc_control:
             res = await _run_pc_control(rec, text, name)
             reply = res.get("reply") or ""
             model_used = res.get("model") or model_used
@@ -3232,7 +3330,7 @@ async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: boo
             preempted = bool(rec_id and rec_id in _PREEMPTED_TASKS)
         else:
             prompt = build_prompt(ctx)
-            result: dict[str, Any] = {}
+            result = {}
             reply = ""
             for attempt in range(2):
                 result = await _run_opencode_prompt(
@@ -3560,14 +3658,6 @@ async def respond(text: str, persona_id: str | None = None,
         }
         return await _finalize_external(result, "spotify", "media")
 
-    # Fast semantic camera-action dispatch (capture/record/status). This avoids
-    # slow OpenCode/LOOK round trips for actionable camera commands while still
-    # using LLM tool selection (no keyword routing).
-    if route_hint not in ("whatsapp", "spotify") and not (decision or {}).get("needs_clarification"):
-        fast_cam = await _maybe_fast_camera_tool(text, main, source="respond")
-        if fast_cam:
-            return await _finalize_external(fast_cam, str((fast_cam.get("tools") or ["vision_capture"])[0]), "vision")
-
     # Categories the orchestrator coordinates directly (memory, environment,
     # research, AR, desktop control, and composite multi-step plans).
     if decision and orchestrator.should_execute_directly(decision):
@@ -3610,7 +3700,7 @@ async def respond(text: str, persona_id: str | None = None,
     if not is_manager(main):
         result = await _character_reply(
             main, text, manager_chat=False, route=route_hint,
-            profile=str(decision.get("model_profile") or ""),
+            profile=str(decision.get("model_profile") or ""), lang=lang,
         )
         return await _finalize_external(result, "conversation", "conversation")
 
@@ -3619,7 +3709,7 @@ async def respond(text: str, persona_id: str | None = None,
     if not workers:
         result = await _character_reply(
             main, text, manager_chat=True, route=route_hint,
-            profile=str(decision.get("model_profile") or ""),
+            profile=str(decision.get("model_profile") or ""), lang=lang,
         )
         return await _finalize_external(result, "conversation", "conversation")
 
@@ -3629,6 +3719,8 @@ async def respond(text: str, persona_id: str | None = None,
     if mentioned and str(mentioned.get("id")) == persona_id:
         mentioned = None
 
+    # Always let the fast direct-HTTP LLM director decide contextually
+    # (reply vs assign vs team_round vs camera) — zero hardcoded keywords.
     try:
         director_decision = await _director_decide(main, text, workers)
     except Exception:
@@ -3665,10 +3757,161 @@ async def respond(text: str, persona_id: str | None = None,
     task = str(director_decision.get("task") or text).strip() or text
     reply = str(director_decision.get("reply") or "").strip()
 
-    # explicit mention overrides
+    # Explicit single-character mention overrides: if the user named ONE specific
+    # teammate (e.g. "ask Mira for this week's schedule" or "Mira is our character"),
+    # never fan out to the whole team — assign directly to that teammate.
     if mentioned:
-        action = "assign"
-        target_id = str(mentioned.get("id") or target_id)
+        req_targets = director_decision.get("targets")
+        if action != "team_round" or not (isinstance(req_targets, list) and len(req_targets) >= 2):
+            action = "assign"
+            target_id = str(mentioned.get("id") or target_id)
+
+    if action == "google_api":
+        from . import google as gapi, personaplex
+
+        svc = str(director_decision.get("google_service") or "both").strip().lower()
+        if not gapi.connected():
+            g_reply = "Google Calendar & Gmail aren't connected yet — connect your Google account in Settings and I'll read them directly."
+            await _add("assistant", g_reply, persona_id)
+            return await _finalize_external({
+                "reply": g_reply, "persona": main, "persona_id": persona_id,
+                "tools": ["google_api"], "model": model_used, "error": "",
+            }, "google_api", "environment")
+
+        sections: list[str] = []
+        used_tools: list[str] = []
+        if svc in ("calendar", "both"):
+            used_tools.append("google_calendar")
+            try:
+                evs = await gapi.list_upcoming_events(max_items=8)
+                if evs:
+                    ev_lines = [f"- {e.get('summary') or '(no title)'} | {e.get('start') or ''}" + (f" @ {e.get('location')}" if e.get('location') else "") for e in evs]
+                    sections.append("Upcoming Calendar Events:\n" + "\n".join(ev_lines))
+                else:
+                    sections.append("Upcoming Calendar Events: None scheduled.")
+            except Exception as exc:
+                sections.append(f"Calendar API error: {str(exc)[:140]}")
+        if svc in ("gmail", "both"):
+            used_tools.append("gmail")
+            try:
+                ems = await gapi.list_recent_emails(max_items=8)
+                if ems:
+                    em_lines = [f"- {m.get('subject') or '(no subject)'} | from {m.get('from') or 'unknown'} | {m.get('date') or ''}" for m in ems]
+                    sections.append("Recent Gmail Messages:\n" + "\n".join(em_lines))
+                else:
+                    sections.append("Recent Gmail Messages: Inbox is empty.")
+            except Exception as exc:
+                sections.append(f"Gmail API error: {str(exc)[:140]}")
+
+        live_data = "\n\n".join(sections)
+        ans_prompt = (
+            f"The user asked: \"{text}\"\n\n"
+            f"Live data fetched directly from Google APIs right now:\n{live_data}\n\n"
+            "Answer the user's question concisely and naturally using ONLY the live data above."
+        )
+        pp = await personaplex.converse(main, ans_prompt, lang=lang)
+        g_reply = str(pp.get("reply") or "").strip() or live_data
+        await _add("assistant", g_reply, persona_id)
+        return await _finalize_external({
+            "reply": g_reply,
+            "persona": main,
+            "persona_id": persona_id,
+            "tools": used_tools or ["google_api"],
+            "model": str(pp.get("model") or model_used),
+            "error": "",
+            "engine": "personaplex",
+        }, used_tools[0] if used_tools else "google_api", "environment")
+
+    if action == "camera":
+        cam_tool = str(director_decision.get("camera_tool") or "").strip()
+        if cam_tool in _FAST_CAMERA_TOOL_NAMES:
+            try:
+                cam_res = await asyncio.wait_for(
+                    tools.execute(cam_tool, {}, persona_id=persona_id, auto_approve=True),
+                    timeout=20,
+                )
+            except Exception as exc:
+                cam_res = {"ok": False, "error": str(exc)[:300]}
+            cam_reply = _fast_camera_result_message(cam_tool, {}, cam_res if isinstance(cam_res, dict) else {}) or "Done."
+            await _add("assistant", cam_reply, persona_id)
+            result = {
+                "reply": cam_reply,
+                "persona": main,
+                "persona_id": persona_id,
+                "tools": [cam_tool],
+                "model": model_used,
+                "error": "" if (isinstance(cam_res, dict) and cam_res.get("ok")) else str((cam_res or {}).get("error") or ""),
+                "result": cam_res,
+            }
+            return await _finalize_external(result, cam_tool, "vision")
+
+    if action == "team_round":
+        from . import personaplex
+
+        req_targets = director_decision.get("targets")
+        ordered: list[dict[str, Any]] = [main]
+        if isinstance(req_targets, list) and req_targets:
+            seen_ids = {str(main.get("id"))}
+            for tid in req_targets:
+                p = _persona_by_name_or_id(str(tid))
+                if p and str(p.get("id")) not in seen_ids:
+                    ordered.append(p)
+                    seen_ids.add(str(p.get("id")))
+        if len(ordered) <= 1:
+            ordered.extend(workers)
+
+        team_turns: list[dict[str, Any]] = []
+        transcript_so_far: list[str] = []
+        for idx, member in enumerate(ordered):
+            m_id = str(member.get("id") or "")
+            m_name = str(member.get("name") or m_id)
+            next_member = ordered[idx + 1] if idx + 1 < len(ordered) else None
+            next_hint = (
+                f" At the end of your short response, naturally hand off to {next_member.get('name')} ({next_member.get('role') or 'teammate'}) so they go next."
+                if next_member else
+                " You are the last teammate in this round, so wrap it up warmly."
+            )
+            prev_ctx = (
+                "Previous teammates just said:\n" + "\n".join(transcript_so_far[-3:]) + "\n\n"
+                if transcript_so_far else ""
+            )
+            turn_prompt = (
+                f"{prev_ctx}The user asked: \"{text}\"\n"
+                f"Respond briefly (1-2 natural spoken sentences) as {m_name} in your own personality and tone.{next_hint}"
+            )
+            pp = await personaplex.converse(member, turn_prompt, lang=lang)
+            m_reply = str(pp.get("reply") or "").strip()
+            if not m_reply:
+                m_reply = f"Hey, I'm {m_name}, {member.get('role') or 'part of the team'}." + (
+                    f" Over to you, {next_member.get('name')}!" if next_member else ""
+                )
+            transcript_so_far.append(f"{m_name}: {m_reply}")
+            team_turns.append({
+                "persona_id": m_id,
+                "name": m_name,
+                "role": str(member.get("role") or ""),
+                "reply": m_reply,
+                "persona": member,
+                "voice_prompt": str(pp.get("voice_prompt") or ""),
+                "model": str(pp.get("model") or "personaplex"),
+            })
+            if m_id == persona_id:
+                await _add("assistant", m_reply, persona_id)
+            else:
+                await _add("team", f"Teammate {m_name} ({member.get('role') or 'teammate'}) said: {m_reply}", persona_id)
+
+        combined_reply = "\n\n".join(f"**{t['name']}:** {t['reply']}" for t in team_turns)
+        result = {
+            "reply": combined_reply,
+            "persona": main,
+            "persona_id": persona_id,
+            "tools": ["team_round"],
+            "model": team_turns[0]["model"] if team_turns else model_used,
+            "error": "",
+            "engine": "personaplex",
+            "team_turns": team_turns,
+        }
+        return await _finalize_external(result, "team_round", "conversation")
 
     if action == "assign":
         target = _persona_by_name_or_id(target_id) or mentioned

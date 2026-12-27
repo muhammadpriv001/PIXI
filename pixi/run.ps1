@@ -115,6 +115,16 @@ function Stop-PreviousPixi {
     } catch {}
   }
 
+  # Also kill the PID recorded in whatsapp_bridge.lock (covers cases where
+  # Get-CimInstance is restricted or misses the Node bridge process).
+  $waLockPath = Join-Path $DataDir "whatsapp_bridge.lock"
+  if (Test-Path -LiteralPath $waLockPath) {
+    try {
+      $lockPid = [int]((Get-Content -LiteralPath $waLockPath -Raw -ErrorAction SilentlyContinue).Trim())
+      if ($lockPid -gt 4 -and $lockPid -ne $PID) { [void]$targets.Add($lockPid) }
+    } catch {}
+  }
+
   if ($targets.Count -eq 0) { return }
 
   Write-Host "  Stopping previous PIXI server/bridge/app instance ..." -ForegroundColor Yellow
@@ -170,8 +180,9 @@ if (-not (Test-Path $Py)) {
   }
 }
 
-# The desktop frontend (Electron) is what the user sees; make sure it exists.
-if (-not (Test-Path $ElectronExe) -and -not (Test-Path $ElectronCmd)) {
+# The desktop frontend (Electron) and WhatsApp bridge deps are required; make sure they exist.
+$WaDepDir = Join-Path $PSScriptRoot "node_modules\whatsapp-web.js"
+if ((-not (Test-Path $ElectronExe) -and -not (Test-Path $ElectronCmd)) -or (-not (Test-Path $WaDepDir))) {
   if (Get-Command npm -ErrorAction SilentlyContinue) {
     Write-Host ""
     Write-Host "  Installing desktop dependencies (Electron, first run only) ..." -ForegroundColor Cyan

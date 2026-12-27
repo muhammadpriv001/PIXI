@@ -104,22 +104,15 @@ OPENCODE_MODELS = [
             "opencode/nemotron-3.5-lightning-free",
             "opencode/tidepool-alpha-free",
             # OpenRouter free models (added for fallback when primary models hit limits)
+            "openrouter/openrouter/free",
             "openrouter/google/gemma-4-26b-a4b-it:free",
             "openrouter/google/gemma-4-31b-it:free",
-            "openrouter/liquid/lfm-3-1.7b:free",
-            "openrouter/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
             "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free",
-            "openrouter/scaledown/toolcall-fast:free",
-            "openrouter/scaledown/toolcall:free",
-            "openrouter/z-ai/glm-5.3:free",
-            "openrouter/recursive/flint-v1.1:free",
-            "openrouter/z-ai/glm-latest:free",
-            "openrouter/openrouter/free",
             # KILO gateway free models
-            "kilo/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+            "kilo/kilo-auto/free",
+            "kilo/particle-ai/particle-1:free",
             "kilo/nvidia/nemotron-3-ultra-550b-a55b:free",
             "kilo/nvidia/nemotron-3-super-120b-a12b",
-            "kilo/nvidia/nemotron-3-nano-30b-a3b",
         ]),
     ).split(",")
     if m.strip()
@@ -565,4 +558,27 @@ LEGACY_AUTOMATION_FALLBACK = (
     os.environ.get("PIXI_LEGACY_AUTOMATION_FALLBACK", "0").strip().lower()
     in ("1", "true", "yes", "on")
 )
+
+# --------------------------------------------------------------------------- #
+# NVIDIA PersonaPlex conversation & per-user local character engine
+# --------------------------------------------------------------------------- #
+PERSONAPLEX_ENABLED = (
+    os.environ.get("PERSONAPLEX_ENABLED", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+# "auto" uses a live PersonaPlex moshi.server if reachable, otherwise stays in
+# ultra-light local mode (zero 15GB weights, zero GPU required).
+PERSONAPLEX_MODE = (os.environ.get("PERSONAPLEX_MODE", "auto") or "auto").strip().lower()
+if PERSONAPLEX_MODE not in ("auto", "light", "server"):
+    PERSONAPLEX_MODE = "auto"
+PERSONAPLEX_URL = (os.environ.get("PERSONAPLEX_URL") or "").strip().rstrip("/")
+PERSONAPLEX_PORT = _env_int("PERSONAPLEX_PORT", 8998)
+PERSONAPLEX_VOICE = (os.environ.get("PERSONAPLEX_VOICE") or "NATF2.pt").strip()
+PERSONAPLEX_RUNTIME_DIR = Path(
+    os.environ.get("PERSONAPLEX_RUNTIME_DIR", str(ROOT / "personaplex_runtime"))
+).expanduser()
+PERSONAPLEX_PROFILES_DIR = Path(
+    os.environ.get("PERSONAPLEX_PROFILES_DIR", str(DATA / "personaplex_profiles"))
+).expanduser()
+HF_TOKEN = (os.environ.get("HF_TOKEN") or "").strip()
 

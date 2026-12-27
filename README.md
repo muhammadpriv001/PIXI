@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-8.2.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-8.3.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -98,8 +98,19 @@ routing brain, a manager, and isolated worker brains.
   live search grounds any LLM in real web results with zero search API keys, and both OpenCode
   and NOCA support automatic fallback chaining across Gemini, Kilo, OpenRouter, Groq, OpenCode,
   and NVIDIA NIM.
+- **NVIDIA PersonaPlex conversational personas & voices.** Powered by
+  [NVIDIA PersonaPlex](https://github.com/NVIDIA/personaplex) (`pixi/app/personaplex.py`)
+  with 18 built-in voices, customizable tone and speaking-style profiles per character,
+  strict local per-user storage (`pixi/data/personaplex_profiles/`), fast CPU mode, and
+  optional remote GPU audio via the included Google Colab L4 notebook
+  (`pixi/scripts/personaplex_colab.ipynb`).
+- **Fast sub-2s chat, multi-character handoffs & living workspace.** Direct HTTP intent
+  routing keeps Main and AR responses fast without hardcoded keywords, supports sequential
+  multi-character `team_round` handoffs with per-character voice playback, injects live
+  Google Calendar & Gmail context into every character, and brings idle Character
+  Workspace crew members to life with LLM-driven movement and thought bubbles.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
-  `PIXI` all feed the same brain.
+  `PIXI` (with live QR pairing and built-in scheduled messages) all feed the same brain.
 
 ---
 
@@ -1013,6 +1024,9 @@ PIXI/
    │  ├─ memory.py                 ← transcript sessions, categories/provenance, hybrid recall, contradictions, intentions, compact context, automatic extraction, calendar import, growth/maturity, reflection
    │  ├─ embeddings.py             ← optional local Sentence Transformers + built-in offline hashing embedding fallback
    │  ├─ characters.py             ← character generation (art, poses, persona)
+   │  ├─ personaplex.py            ← NVIDIA PersonaPlex persona/voice engine, per-user profiles, Colab WS proxy
+   │  ├─ noca.py / noca_provider.py ← NVIDIA NOCA Monitor 2 automation supervisor + multi-provider model-chain proxy
+   │  ├─ web_search.py             ← free zero-API-key DuckDuckGo + Wikipedia live web search
    │  ├─ whatsapp.py               ← WhatsApp actions, directory merge, schedules
    │  ├─ whatsapp_ws_server.py     ← WebSocket relay between UI, bridge and agent
    │  ├─ whatsapp_bridge.js        ← Node bridge (whatsapp-web.js + WebSocket)
@@ -1063,7 +1077,7 @@ PIXI/
 
 ## Version
 
-**Current PIXI version: 8.2.0** (released 2026-12-26)
+**Current PIXI version: 8.3.0** (released 2026-12-26)
 
 - Local-first desktop AI companion for Windows
 - License: MIT (see `LICENSE`)

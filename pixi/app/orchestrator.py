@@ -403,6 +403,26 @@ def _looks_like_multi_step(text: str) -> bool:
     return False
 
 
+def _addresses_team_character(msg: str) -> bool:
+    """Return True when the message explicitly addresses one of PIXI's local
+    AI team characters (e.g. 'ask Mira for ...', 'tell Atlas to ...') without
+    explicitly asking for WhatsApp — so teammate delegation is never hijacked
+    by the WhatsApp contact matcher."""
+    low = (msg or "").lower()
+    if "whatsapp" in low:
+        return False
+    try:
+        with db.connect() as conn:
+            rows = conn.execute("select id, name from personas").fetchall()
+        for r in rows:
+            for tok in (str(r["name"] or "").strip().lower(), str(r["id"] or "").strip().lower()):
+                if tok and len(tok) >= 2 and re.search(rf"\b{re.escape(tok)}\b", low):
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def classify_request(text: str, *, route_hint: str = "",
                      context: dict[str, Any] | None = None) -> dict[str, Any]:
     """Return a structured decision for a request (no side effects, no probing)."""
@@ -449,8 +469,15 @@ def classify_request(text: str, *, route_hint: str = "",
     if hint == "spotify":
         return _finish_decision(decision, "media", 0.9, reason="route hint: spotify")
 
-    if _looks_like_messaging(msg):
+    if _looks_like_messaging(msg) and not _addresses_team_character(msg):
         return _finish_decision(decision, "messaging", 0.85, reason="messaging phrasing")
+
+    # Whenever the user references one of PIXI's own local characters (read dynamically
+    # from SQLite personas, no fixed keywords), let the Manager LLM director decide contextually.
+    if _addresses_team_character(msg):
+        decision.update(category="conversation", route="chat", specialist="conversation",
+                        confidence=0.85, orchestrated=False)
+        return decision
 
     # Calendar / email before generic task detection.
     if _has_any(low, r"\b(?:calendar|agenda|appointment|appointments)\b") or (
