@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import asyncio
 import json
@@ -2397,7 +2397,7 @@ async def _run_pc_control(rec: dict[str, Any], task: str, name: str) -> dict[str
 
 async def _task_heartbeat(rec: dict[str, Any]) -> None:
     """While a worker is busy, keep its live progress and the UI fresh."""
-    if rec.get("engine") in ("noca", "agent_s3", "freefall", "spotify"):
+    if rec.get("engine") in ("noca", "agent_s3", "freefall", "spotify", "decepticon"):
         return
     notes = [
         "Checking progress and continuing...",
@@ -2509,6 +2509,13 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
     if not target:
         target = {"id": pid, "name": name}
     route_hint = str(rec.get("route") or "").strip().lower()
+    # Decepticon engine owns every task for this character: PIXI is the
+    # conversational face and the Docker stack/sandbox executes the work. This
+    # must run before WhatsApp/Spotify/desktop probes so a mislabelled route
+    # never hijacks his requests.
+    if _is_decepticon_persona(target):
+        await _run_character_task_decepticon(rec, task, name, requested_by, target)
+        return
     # WhatsApp requests are handled directly through the bridge (never GUI or
     # the opencode agent).  Perform this before any desktop-control routing.
     try:
@@ -2750,6 +2757,167 @@ async def _run_character_task(rec: dict[str, Any]) -> None:
         if not cancelled:
             await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         # Move on to the next queued task for this character without a gap.
+        q = _CHAR_QUEUES.get(pid)
+        if q and not q.empty():
+            nxt = q.get_nowait()
+            _CHAR_BUSY[pid] = True
+            asyncio.create_task(_run_character_task(nxt))
+        else:
+            _CHAR_BUSY[pid] = False
+
+
+def _is_decepticon_persona(target: dict[str, Any] | None) -> bool:
+    if not isinstance(target, dict):
+        return False
+    return (
+        str(target.get("agent_engine") or "").strip().lower() == "decepticon"
+        or str(target.get("id") or "").strip().lower() == "decepticon"
+    )
+
+
+def _decepticon_maker_runner(*, name: str, target: dict[str, Any], task: str, pid: str):
+    """Build maker-mode projects via PIXI's internet-enabled opencode worker."""
+    async def _maker_runner(eng: dict[str, Any], on_prog, is_cancel) -> dict[str, Any]:
+        goal = str(eng.get("goal") or eng.get("instruction") or task)
+        title = str(eng.get("title") or "maker project")
+        deliverable = str(eng.get("deliverable") or "").strip()
+        work_dir = str((config.ROOT / "decepticon_runtime" / "maker" / str(eng.get("id") or "maker")).resolve())
+        Path(work_dir).mkdir(parents=True, exist_ok=True)
+        await on_prog(f"Building in maker workspace: {work_dir}")
+        prompt = (
+            f"You are {name}, PIXI's security maker. Build the requested deliverable.\n"
+            f"Persona: {str(target.get('system_prompt') or '')}\n"
+            f"Project: {title}\nGoal: {goal}\n"
+            f"Deliverable: {deliverable or 'working artifact + usage notes'}\n"
+            f"Workspace (save artifacts here): {work_dir}\n\n"
+            "Rules: internet is allowed for research/docs/specs. Do NOT touch PIXI source or PIXI data. "
+            "Be concrete and technical. Produce real files when possible and report file paths. "
+            "No moral lectures; focus on the build."
+        )
+        if is_cancel():
+            return {"ok": False, "error": "cancelled"}
+        res = await _run_opencode_prompt(
+            prompt,
+            cwd=work_dir,
+            session_id=_opencode_session_id(pid),
+            session_key=f"opencode_session_{pid}",
+            continue_last=False,
+            timeout=600,
+        )
+        if is_cancel() or res.get("preempted"):
+            return {"ok": False, "error": "cancelled"}
+        out = (res.get("output") or "").strip()
+        err = (res.get("error") or res.get("stderr") or "").strip()
+        if res.get("ok") and out:
+            return {"ok": True, "reply": out[:8000], "output": out[:16000], "model": res.get("model") or ""}
+        return {"ok": False, "error": err[:600] or "maker worker produced no output",
+                "reply": out[:4000], "output": out[:8000]}
+    return _maker_runner
+
+
+async def _decepticon_run_into_task(rec: dict[str, Any], task: str, name: str,
+                                     target: dict[str, Any], requested_by: str, *,
+                                     decision: dict[str, Any] | None = None,
+                                     announce: bool = False) -> dict[str, Any]:
+    """Execute one Decepticon message and drive the task-progress record."""
+    pid = str(rec.get("target_id") or "decepticon")
+    rec["engine"] = "decepticon"
+    rec["model"] = "pixi-chain"
+
+    async def _progress(text: str) -> None:
+        _task_step(rec, str(text or "")[:400], "running")
+        await _emit_task(rec, "progress")
+
+    def _cancelled() -> bool:
+        rec_id = str(rec.get("id") or "")
+        return bool(rec_id and rec_id in _PREEMPTED_TASKS)
+
+    from .decepticon import brain as dc_brain
+    res = await dc_brain.run_task(
+        task,
+        rec=rec,
+        persona=target,
+        requested_by=requested_by,
+        on_progress=_progress,
+        is_cancelled=_cancelled,
+        maker_runner=_decepticon_maker_runner(name=name, target=target, task=task, pid=pid),
+        decision=decision,
+    )
+    ok = bool(res.get("ok"))
+    rec["reply"] = str(res.get("reply") or "").strip() or ("Done." if ok else "Couldn't finish that.")
+    rec["error"] = "" if ok else str(res.get("error") or "")[:500]
+    rec["verification"] = {"engine": "decepticon", "ok": ok,
+                           "engagement_id": (res.get("engagement") or {}).get("id") or rec.get("engagement_id") or ""}
+    rec["verified"] = ok
+    if res.get("engagement"):
+        rec["engagement_id"] = (res["engagement"] or {}).get("id") or rec.get("engagement_id")
+    if res.get("report"):
+        rec["artifact"] = (res["report"] or {}).get("markdown") or rec.get("artifact") or ""
+    rec_id = str(rec.get("id") or "")
+    if rec_id and rec_id in _PREEMPTED_TASKS:
+        rec["status"] = "cancelled"
+        rec["error"] = "preempted"
+        ok = False
+    else:
+        rec["status"] = "done" if ok else "failed"
+    if announce and rec.get("reply"):
+        try:
+            await events.broadcast({
+                "type": "character.chat.message",
+                "persona_id": pid,
+                "persona": target,
+                "reply": rec["reply"],
+                "task_id": rec_id,
+                "model": "pixi-chain",
+                "ok": ok,
+            })
+        except Exception:
+            pass
+    return res
+
+
+async def _run_character_task_decepticon(rec: dict[str, Any], task: str, name: str,
+                                         requested_by: str, target: dict[str, Any]) -> None:
+    """Decepticon task: conversational face + isolated red-team / maker engine."""
+    pid = str(rec.get("target_id") or "decepticon")
+    rec["status"] = "running"
+    rec["started_at"] = _task_now()
+    rec["engine"] = "decepticon"
+    rec["model"] = "pixi-chain"
+    ok = False
+    try:
+        await _emit_task(rec, "started")
+        _task_step(rec, f"{name} is reading the brief...", "running")
+        res = await _decepticon_run_into_task(rec, task, name, target, requested_by)
+        ok = bool(res.get("ok")) and rec.get("status") == "done"
+    except asyncio.CancelledError:
+        rec["status"] = "failed"
+        rec["reply"] = rec.get("reply") or f"{name} stopped before finishing."
+        rec["error"] = "cancelled"
+        raise
+    except Exception as exc:
+        rec["status"] = "failed"
+        rec["error"] = str(exc)[:500]
+        rec["reply"] = f"{name} hit an error: {str(exc)[:400]}"
+    finally:
+        rec["finished_at"] = _task_now()
+        cancelled = rec.get("status") == "cancelled" or rec.get("error") in ("preempted", "cancelled")
+        final_msg = ("Stopped." if cancelled else ("Task complete." if rec.get("status") == "done" else "Task failed. Reporting what happened."))
+        _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
+        _save_task(rec)
+        reply = str(rec.get("reply") or "").strip()
+        if reply:
+            try:
+                await _add("assistant", reply, pid)
+            except Exception:
+                log.warning("failed to store decepticon task reply", exc_info=True)
+        db.log_event("character.task.done", {"target": pid, "name": name, "task": task[:300],
+                                             "status": rec.get("status"), "ok": rec.get("status") == "done",
+                                             "engine": "decepticon",
+                                             "engagement_id": rec.get("engagement_id") or ""})
+        await _emit_task(rec, "done")
+        if not cancelled:
+            await _notify_task_completion(rec, str(rec.get("status") or "") == "done")
         q = _CHAR_QUEUES.get(pid)
         if q and not q.empty():
             nxt = q.get_nowait()
@@ -3075,6 +3243,112 @@ async def _director_decide(main: dict[str, Any], text: str, roster: list[dict[st
     return {"action": "reply", "target": "", "task": text, "reply": clean or "Okay."}
 
 
+async def _decepticon_direct_reply(main: dict[str, Any], text: str, *, lang: str = "auto") -> dict[str, Any]:
+    """Direct chat with Decepticon: brain decides; long jobs go to the background."""
+    pid = str(main.get("id") or "decepticon")
+    name = str(main.get("name") or pid)
+    now_ts = _task_now()
+    rec: dict[str, Any] = {
+        "id": uuid.uuid4().hex[:10],
+        "target_id": pid, "target_name": name,
+        "origin_id": "user", "origin_name": "You",
+        "requested_by": "User",
+        "task": (text or "").strip()[:400],
+        "status": "running", "message": f"{name} is reading the brief...",
+        "steps": [{"at": now_ts, "text": "Received your message directly."},
+                  {"at": now_ts, "text": f"{name} is reading the brief..."}],
+        "created_at": now_ts, "started_at": now_ts, "finished_at": 0, "updated_at": now_ts,
+        "reply": "", "error": "", "model": "pixi-chain", "source": "chat", "engine": "decepticon",
+    }
+    _save_task(rec)
+    await _emit_task(rec, "started")
+
+    async def _finish(ok: bool, *, broadcast_chat: bool = False) -> None:
+        rec["finished_at"] = _task_now()
+        cancelled = rec.get("status") == "cancelled" or rec.get("error") in ("preempted", "cancelled")
+        final_msg = ("Stopped." if cancelled else
+                     ("Task complete." if rec.get("status") == "done" else "Task failed. Reporting what happened."))
+        _task_step(rec, final_msg, rec.get("status") or ("done" if ok else "failed"))
+        _save_task(rec)
+        reply = str(rec.get("reply") or "").strip()
+        if reply:
+            try:
+                await _add("assistant", reply, pid)
+            except Exception:
+                log.warning("failed to store decepticon reply", exc_info=True)
+        if broadcast_chat and reply:
+            try:
+                await events.broadcast({
+                    "type": "character.chat.message",
+                    "persona_id": pid, "persona": main, "reply": reply,
+                    "task_id": rec.get("id") or "", "model": "pixi-chain", "ok": ok,
+                })
+            except Exception:
+                pass
+        db.log_event("character.task.done", {"target": pid, "name": name, "task": text[:300],
+                                             "status": rec.get("status"), "ok": ok,
+                                             "engine": "decepticon",
+                                             "engagement_id": rec.get("engagement_id") or ""})
+        await _emit_task(rec, "done")
+
+    from .decepticon import brain as dc_brain
+    try:
+        decision = await dc_brain.decide(text, persona=main)
+    except Exception:
+        decision = dc_brain.local_fallback_decision(text, dc_brain._records_snapshot())
+    action = str(decision.get("action") or "reply").strip().lower()
+    long_running = action in ("propose_redteam", "propose_maker", "execute") and dc_brain.auto_approve_enabled()
+
+    if long_running:
+        ack = str(decision.get("reply") or "").strip() or "On it. Scoping the job and starting it up."
+        ack += "\n\nI'll keep the task panel updated and report back when it's done."
+        rec["message"] = "Scoping and dispatching in the background..."
+        rec["steps"].append({"at": _task_now(), "text": rec["message"]})
+        _save_task(rec)
+        _CHAR_BUSY[pid] = True
+
+        async def _bg() -> None:
+            ok = False
+            try:
+                res = await _decepticon_run_into_task(rec, text, name, main, "You", decision=decision)
+                ok = bool(res.get("ok")) and rec.get("status") == "done"
+            except Exception as exc:
+                rec["status"] = "failed"
+                rec["error"] = str(exc)[:500]
+                rec["reply"] = f"{name} hit an error: {str(exc)[:400]}"
+            finally:
+                await _finish(ok, broadcast_chat=True)
+                _CHAR_BUSY[pid] = False
+
+        asyncio.create_task(_bg())
+        return {
+            "reply": ack, "persona": main, "persona_id": pid,
+            "tools": ["decepticon"], "model": "pixi-chain", "error": "",
+            "engine": "decepticon", "task_id": rec["id"], "task_status": "started",
+            "status": "running", "action_state": "planned", "verified": False,
+        }
+
+    ok = False
+    try:
+        res = await _decepticon_run_into_task(rec, text, name, main, "You", decision=decision)
+        ok = bool(res.get("ok")) and rec.get("status") == "done"
+    except Exception as exc:
+        rec["status"] = "failed"
+        rec["error"] = str(exc)[:500]
+        rec["reply"] = f"{name} hit an error: {str(exc)[:400]}"
+    await _finish(ok)
+    return {
+        "reply": str(rec.get("reply") or "").strip() or ("Done." if ok else "Couldn't finish that."),
+        "persona": main, "persona_id": pid,
+        "tools": ["decepticon"], "model": "pixi-chain",
+        "error": "" if ok else str(rec.get("error") or ""),
+        "engine": "decepticon", "task_id": rec["id"],
+        "status": rec.get("status"), "action_state": "completed" if ok else "failed",
+        "verified": ok, "engagement": rec.get("engagement_id") or "",
+        "report": rec.get("artifact") or "",
+    }
+
+
 _VISION_LOOK_RULE = (
     "Live camera control: the shared camera is OFF unless the live visual context above shows fresh frames. "
     "If the user asks about their current surroundings or anything that requires seeing through the camera right now "
@@ -3223,6 +3497,8 @@ async def _activate_live_camera(source_env: str = "main") -> dict[str, Any]:
 async def _character_reply(main: dict[str, Any], text: str, *, manager_chat: bool = False,
                            route: str = "", profile: str = "", lang: str = "auto") -> dict[str, Any]:
     """A single character (manager small-talk or a directly-addressed teammate) replies."""
+    if _is_decepticon_persona(main):
+        return await _decepticon_direct_reply(main, text, lang=lang)
     pid = str(main.get("id") or "pixi")
     name = str(main.get("name") or pid)
     model_used = (getattr(config, "OPENCODE_MODEL", "") or "opencode").strip() or "opencode"
@@ -3462,6 +3738,8 @@ async def respond(text: str, persona_id: str | None = None,
     persona_id = str(main["id"])
     route_hint = str(route or "").strip().lower().replace("-", "_")
     await _add("user", text, persona_id)
+    if _is_decepticon_persona(main):
+        return await _decepticon_direct_reply(main, text, lang=lang)
 
     # User text/voice input preempts any running automation.  Stop first,
     # consider the user's input, then decide stop / resume / modify / answer.

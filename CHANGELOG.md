@@ -7,6 +7,58 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [9.0.0] - 2026-12-27
+
+Decepticon character and isolated red-team / security-maker runtime, Character Workspace
+bubbles that follow moving characters, repository cleanup, and agent-ready setup docs.
+
+### Added
+- **Decepticon character & runtime (`pixi/app/decepticon/`, `pixi/scripts/create_decepticon.py`, `pixi/avatars/decepticon/`, `pixi/run.ps1`, `pixi/tests/test_decepticon.py`):**
+  added the built-in red-hooded Decepticon operator (male voice, red/charcoal palette) with
+  PIXI-side conversational routing (`brain.py`), an OpenAI-compatible token-gated proxy
+  (`/api/decepticon/v1`) that reuses PIXI's existing provider chain, an engagement store
+  with a hard scope-fingerprint approval gate, findings/report artifact readers, and runtime
+  lifecycle endpoints (`GET /api/decepticon/status`,
+  `POST /api/decepticon/runtime/{up,down,update}`). The Docker stack
+  (`pixi/decepticon_runtime/`) tracks upstream `BitterSecurity/Decepticon` `main` with
+  one-step rollback, keeps only postgres, neo4j, sandbox, the OpenShell gateway, langgraph,
+  and a socat bridge named `litellm`, and mounts only the dedicated `workspace/` folder into
+  the sandbox and langgraph containers. Red-team engagements run target-blind and isolated;
+  maker mode runs with internet access.
+- **Public-web sandbox image (`pixi/app/decepticon/runtime.py`):**
+  added `_ensure_public_web_image()` to build `decepticon-public-web:local` once from
+  upstream `containers/public-web.Dockerfile` so `web_search`/`web_fetch` work inside the
+  sandbox; the build is non-fatal and reported as `public_web_image` in runtime status.
+- **First-run Decepticon bootstrap (`pixi/run.ps1`):**
+  the launcher now installs/starts Docker Desktop when available, prepares the Decepticon
+  runtime, prints progress phases, and starts the isolated stack automatically
+  (`PIXI_DECEPTICON_AUTOSTART=0` disables it).
+- **Grounded findings follow-ups (`pixi/app/decepticon/brain.py`):**
+  `decide()` now receives recent persona chat history; follow-up questions resolve the
+  engagement by explicit id, ids mentioned in recent history, records with
+  findings/reports, then newest; the `findings` action reads the actual finding/report files
+  and produces a grounded explanation via the LLM with a deterministic fallback.
+- **Agent-ready setup runbook (`README.md`):**
+  added a copy-paste AI-agent setup section for non-technical Windows users covering
+  prerequisites (`winget` commands plus OpenCode CLI), `.env` preparation without
+  overwriting secrets, one-click launch, verification checks, and Decepticon recovery steps.
+
+### Changed
+- **Character Workspace bubbles track characters (`pixi/static/app.js`, `pixi/static/style.css`):**
+  moved chat/thought bubbles into a floor-level `.ws-bubble-layer` overlay and positioned
+  each bubble per tick above its character's head from the agent's live bounds, so bubbles
+  follow both seated characters and characters walking around the office (including the
+  manager) and stay clamped inside the floor.
+- **Version bumped to `9.0.0` (`README.md`, `CHANGELOG.md`, `pixi/app/config.py`, `pixi/app/main.py`, `pixi/app/mcp.py`, `pixi/package.json`):**
+  reconciled stale `5.2.4`/`7.0.0` constants and docs with the unified `9.0.0` release.
+
+### Removed
+- **Repository cleanup:**
+  removed the stale `pixi/venv` virtualenv, unused root `src/` skeleton files
+  (`src/main.rs`, `src/components/`), test engagement records/workspaces/reports, old
+  `data/logs` captures, test screenshots, and `__pycache__` folders. Private/runtime data
+  (`pixi/.env`, `pixi/data/`, avatars, `decepticon_runtime` secrets/images) was preserved.
+
 ## [8.3.0] - 2026-12-26
 
 NVIDIA PersonaPlex conversational voice & personality engine, fast sub-2s Main & AR

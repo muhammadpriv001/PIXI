@@ -303,6 +303,15 @@ VOICE_PROFILES: dict[str, dict[str, Any]] = {
             "ur": "ur-PK-UzmaNeural", "roman": "en-IN-NeerjaNeural",
         },
     },
+    "decepticon": {
+        "label": "Decepticon - low and dry", "rate": "-4%", "pitch": "-10Hz", "tone": "warm",
+        "default_language": "en", "style": "direct",
+        "browser_rate": 0.95, "browser_pitch": 0.76,
+        "voices": {
+            "en": "en-US-ChristopherNeural", "hi": "hi-IN-MadhurNeural",
+            "ur": "ur-PK-AsadNeural", "roman": "en-IN-PrabhatNeural",
+        },
+    },
     "ember": {
         "label": "Ember - bold", "rate": "+4%", "pitch": "+9Hz", "tone": "bright",
         "default_language": "en", "style": "bold",

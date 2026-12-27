@@ -64,6 +64,7 @@ _DEFAULT_VOICE_BY_NAME: dict[str, str] = {
     "vega": "VARF2.pt",
     "atlas": "NATM1.pt",
     "kai": "NATM2.pt",
+    "decepticon": "NATM1.pt",
 }
 
 _SLIDING_WINDOW_TURNS = 16

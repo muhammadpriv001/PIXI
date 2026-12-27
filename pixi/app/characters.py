@@ -6,6 +6,7 @@ to enrich persona/voice/greetings from a small brief.
 """
 from __future__ import annotations
 
+import colorsys
 import json
 import random
 import re
@@ -26,6 +27,7 @@ PALETTES = {
     "pink":   {"accent":"#f4a8c8","hair":"#c9879a","dark":"#7a4560","soft":"#ffd9ea"},
     "violet": {"accent":"#a78bfa","hair":"#7f6aa8","dark":"#4e3f7a","soft":"#ddd3ff"},
     "coral":  {"accent":"#fb7185","hair":"#e86b63","dark":"#8a3f4a","soft":"#ffd0d8"},
+    "red":    {"accent":"#dc2626","hair":"#2b1a14","dark":"#5c1414","soft":"#ffd1d1"},
     "blue":   {"accent":"#7dd3fc","hair":"#5b7fd6","dark":"#35507a","soft":"#d7efff"},
 }
 
@@ -41,18 +43,54 @@ def char_dir(char_id: str) -> Path:
     return p
 
 
+def _palette_from_hex(raw_hex: str) -> dict[str, str] | None:
+    h = (raw_hex or "").strip().lstrip("#").lower()
+    if len(h) == 3:
+        h = "".join(ch * 2 for ch in h)
+    if len(h) != 6 or any(ch not in "0123456789abcdef" for ch in h):
+        return None
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    hue, sat, val = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+    if sat < 0.18 or val < 0.12:
+        return None
+    deg = hue * 360.0
+    if deg < 15 or deg >= 345: return PALETTES["red"]
+    if deg < 70: return PALETTES["amber"]
+    if deg < 165: return PALETTES["green"]
+    if deg < 200: return PALETTES["teal"]
+    if deg < 255: return PALETTES["blue"]
+    if deg < 300: return PALETTES["violet"]
+    return PALETTES["pink"]
+
+
 def _pick_palette(color: str, name: str) -> dict[str, str]:
-    c = (color or "").lower()
+    c = (color or "").strip().lower()
+    if c.startswith("#"):
+        picked = _palette_from_hex(c)
+        if picked is not None:
+            return picked
     if "green" in c: return PALETTES["green"]
     if "amber" in c or "yellow" in c or "orange" in c: return PALETTES["amber"]
     if "pink" in c: return PALETTES["pink"]
     if "violet" in c or "purple" in c: return PALETTES["violet"]
-    if "coral" in c or "red" in c: return PALETTES["coral"]
+    if "coral" in c: return PALETTES["coral"]
+    if "red" in c or "crimson" in c or "scarlet" in c: return PALETTES["red"]
     if "blue" in c: return PALETTES["blue"]
     if "teal" in c or "cyan" in c: return PALETTES["teal"]
     # stable pick by name
     keys = list(PALETTES.keys())
     return PALETTES[keys[sum(ord(x) for x in name) % len(keys)]]
+
+
+def _palette_for_brief(brief: dict[str, Any], color: str, name: str) -> dict[str, str]:
+    base = dict(_pick_palette(color, name))
+    custom = brief.get("palette")
+    if isinstance(custom, dict):
+        for key in ("accent", "hair", "dark", "soft"):
+            val = str(custom.get(key) or "").strip()
+            if val:
+                base[key] = val
+    return base
 
 
 def _infer_gender(brief: dict[str, Any]) -> str:
@@ -88,7 +126,7 @@ def _fallback_spec(brief: dict[str, Any]) -> dict[str, Any]:
         voice, brief.get("voice_tone"), brief.get("voice_pitch")
     )
     color = brief.get("color") or "#7dd3fc"
-    palette = _pick_palette(color, name)
+    palette = _palette_for_brief(brief, color, name)
     gender = _infer_gender(brief)
     hair = brief.get("hair_style") or ("short" if gender=="male" else random.choice(["bob","long","spiky"]))
     outfit = brief.get("outfit") or ("suit" if gender=="male" else random.choice(["hoodie","jacket","dress","robe"]))
@@ -346,12 +384,16 @@ async def enrich_spec(brief: dict[str, Any]) -> dict[str, Any]:
                     if k in ("hair_style","outfit","accessory","gender","color","voice_id") and str(brief.get(k) or "").strip():
                         continue
                     spec[k] = out[k]
-            spec["palette"] = _pick_palette(spec.get("color",""), spec["name"])
+            spec["palette"] = _palette_for_brief(brief, spec.get("color",""), spec["name"])
     except Exception:
         pass
-    # Preserve explicit appearance text
+    # Preserve explicit appearance text / palette overrides
     if str(brief.get("looks") or "").strip():
         spec["looks"] = str(brief.get("looks")).strip()
+    if str(brief.get("skin") or "").strip():
+        spec["skin"] = str(brief.get("skin")).strip()
+    if isinstance(brief.get("palette"), dict):
+        spec["palette"] = _palette_for_brief(brief, spec.get("color",""), spec["name"])
     return spec
 
 
@@ -686,10 +728,16 @@ async def create_from_brief(brief: dict[str, Any]) -> dict[str, Any]:
             spec = await enrich_spec(brief)
         for key in ("name", "role", "tagline", "persona", "looks", "type", "color", "voice_id",
                     "gender", "hair_style", "outfit", "accessory", "voice_tone",
+                    "skin", "hair_color", "bottom_color", "boot_color", "skirt",
+                    "greetings", "thoughts", "mood_lines", "palette",
                     "monitor_enabled", "monitor_interval_min", "monitor_prompt"):
-            value = (brief.get(key) or "").strip() if isinstance(brief.get(key), str) else brief.get(key)
+            value = brief.get(key)
+            if isinstance(value, str):
+                value = value.strip()
             if value:
                 spec[key] = value
+        if isinstance(brief.get("palette"), dict):
+            spec["palette"] = _palette_for_brief(brief, spec.get("color", ""), spec.get("name", ""))
         if "voice_pitch" in brief and brief.get("voice_pitch") is not None and str(brief.get("voice_pitch")).strip() != "":
             parsed_pitch = _pitch_or_none(brief.get("voice_pitch"))
             if parsed_pitch is not None:

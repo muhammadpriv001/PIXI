@@ -2443,7 +2443,6 @@ function renderWorkspace() {
           <span class="ws-task-mini" data-taskmini="${escapeHtml(pid)}"></span>
         </div>
       </div>
-      <div class="ws-bubble-slot" data-bubble="${escapeHtml(pid)}"></div>
     </div>`;
   }).join("");
 
@@ -2503,7 +2502,6 @@ function renderWorkspace() {
               <span class="ws-task-mini" data-taskmini="${escapeHtml(managerId)}"></span>
             </div>
           </div>
-          <div class="ws-bubble-slot mgr" data-bubble="${escapeHtml(managerId)}"></div>
         </div>
         <div class="ws-plant-big" aria-hidden="true"><i></i><i></i><i></i><b></b></div>
       </div>
@@ -2530,6 +2528,9 @@ function renderWorkspace() {
             <span class="ws-call-icon" data-call="${escapeHtml(p.id)}"></span>
           </button>`;
         }).join("")}
+      </div>
+      <div class="ws-bubble-layer" id="ws-bubble-layer">
+        ${visiblePeople.map(p => `<div class="ws-bubble-slot" data-bubble="${escapeHtml(p.id)}"></div>`).join("")}
       </div>
     </div>`;
 
@@ -2640,7 +2641,7 @@ function wsRenderDynamic() {
     const tag = el.querySelector(".ws-agent-tag");
     if (tag) { tag.textContent = (p.name || p.id) + (hasWork ? " · working" : ""); }
 
-    // bubble
+    // bubble / thought ? pinned above the character's head and follows movement
     const bubbleSlot = host.querySelector(`.ws-bubble-slot[data-bubble="${CSS.escape(p.id)}"]`);
     if (bubbleSlot) {
       let bText = a.bubble && now <= a.bubbleUntil ? a.bubble : "";
@@ -2664,7 +2665,26 @@ function wsRenderDynamic() {
           bubbleSlot.innerHTML = ""; bubbleSlot.classList.remove("show");
         }
       }
-      // bubble is anchored to the workstation (seat/desk) by CSS; do not apply floor-% offsets.
+      if (bubbleSlot.classList.contains("show")) {
+        const floorEl = host.querySelector("#ws-floor");
+        if (floorEl) {
+          const fr = floorEl.getBoundingClientRect();
+          const ar = el.getBoundingClientRect();
+          if (fr.width > 0 && fr.height > 0 && ar.width > 0) {
+            const bw = bubbleSlot.offsetWidth || 180;
+            const bh = bubbleSlot.offsetHeight || 40;
+            const cx = ar.left + ar.width / 2 - fr.left;
+            // Sprite is bottom-aligned in .ws-agent; top of the head is the sprite top + a few px.
+            const spriteTop = ar.top + Math.max(0, ar.height - ar.width);
+            const headTop = spriteTop - fr.top + 4;
+            const left = Math.min(Math.max(cx, bw / 2 + 6), Math.max(bw / 2 + 6, fr.width - bw / 2 - 6));
+            // CSS uses translate(-50%,-100%), so `top` is the bubble's bottom edge.
+            const bottom = Math.max(bh + 6, headTop - 2);
+            bubbleSlot.style.left = `${left}px`;
+            bubbleSlot.style.top = `${bottom}px`;
+          }
+        }
+      }
     }
 
     // desk status
@@ -4732,6 +4752,16 @@ function connectWs() {
     try { window.ARView?.handleWsEvent?.(data); } catch (err) { console.warn("AR event hook failed:", err); }
     if (data.type === "character.task") {
       handleCharacterTask(data);
+    } else if (data.type === "character.chat.message") {
+      const p = (S.personas || []).find(x => x.id === data.persona_id) || data.persona || { id: data.persona_id, name: data.persona_id };
+      const msg = String(data.reply || "").trim();
+      if (msg) {
+        const t = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        const meta = `${p.name || "Character"} / ${data.model || "decepticon"} / ${t}`;
+        if (S.personaId !== data.persona_id) toast(`${p.name || "Character"}: ${msg.slice(0, 140)}`, "ok");
+        addMessage("assistant", msg, meta, p, "task-notify");
+        try { speak(msg, p); } catch (_) {}
+      }
     } else if (data.type === "automation.app.open") {
       handleAutomationAppOpen(data);
     } else if (data.type === "automation.app.close") {

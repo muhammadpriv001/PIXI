@@ -7,6 +7,7 @@ pixi/media/
 pixi/agent_s_runtime/.venv/
 pixi/freefall_runtime/.venv/
 pixi/noca_runtime/
+pixi/decepticon_runtime/
 pixi/personaplex_runtime/
 pixi/data/agent_s_runs/
 pixi/data/

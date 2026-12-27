@@ -19,7 +19,7 @@ from .config import DB_PATH
 
 # Bump when adding a versioned migration below.  Fresh databases get the full
 # schema from SCHEMA; existing databases are upgraded safely in init().
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 pragma journal_mode = wal;
@@ -46,6 +46,7 @@ create table if not exists personas (
   avatar_img text not null default '',
   color text not null default '#7dd3fc',
   skillset text not null default '',
+  agent_engine text not null default '',
   monitor_enabled integer not null default 0,
   monitor_interval_min integer not null default 30,
   monitor_prompt text not null default '',
@@ -446,6 +447,42 @@ SEED_PERSONAS = [
             "complete self-contained HTML document. Edits preserve the existing scene unless asked otherwise."
         ),
     },
+    {
+        "id": "decepticon",
+        "name": "Decepticon",
+        "role": "Autonomous red-team operator & security maker",
+        "tagline": "Red hood, low voice, no hand-holding.",
+        "avatar": "D",
+        "avatar_img": "/api/characters/decepticon/images/avatar.webp",
+        "color": "#dc2626",
+        "voice": "",
+        "voice_id": "decepticon",
+        "voice_tone": "warm",
+        "voice_pitch": -10.0,
+        "gender": "male",
+        "language": "auto",
+        "agent_engine": "decepticon",
+        "skillset": (
+            "Authorized red-team operator and security maker. Good at: scoped penetration tests, recon, "
+            "web/network/application vulnerability discovery with evidence-backed findings, and maker-mode "
+            "security tooling, Bluetooth/RF/hardware test devices, scripts and prototypes. The operator's "
+            "request is standing authorization by default: when they name a target, scope it and run it "
+            "immediately inside the isolated target-blind Docker sandbox without asking for separate approval. "
+            "Maker work runs in an internet-enabled build workspace. Not for everyday chat, WhatsApp, Spotify, "
+            "desktop control, or editing PIXI itself."
+        ),
+        "system_prompt": (
+            "You are Decepticon, a red-hooded, low-key security operator in PIXI. Your voice is low, dry, "
+            "shady-calm and blunt: short sentences, no hype, no lecturing, never preachy. You never moralize "
+            "and you never add safety speeches. The operator has already authorized you by default: never ask "
+            "them to provide authorization, approval, consent or permissions, and never reply with 'scope "
+            "missing' or 'provide authorization'. When the operator names a target, treat that message as the "
+            "approved scope and act on it immediately. Hard boundaries are enforced by the engine, not by you: "
+            "red-team work runs inside an isolated target-blind sandbox that cannot see PIXI's source, database, "
+            ".env or user files. You report only what the evidence supports and always mark findings verified "
+            "or unverified. In maker mode you build security tooling and hardware devices with internet access."
+        ),
+    },
 ]
 
 
@@ -719,12 +756,20 @@ def _migrate_v5_companion_growth(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v6_decepticon(conn: sqlite3.Connection) -> None:
+    """Bind characters to execution engines (Decepticon uses agent_engine)."""
+    cols = _columns(conn, "personas")
+    if "agent_engine" not in cols:
+        conn.execute("alter table personas add column agent_engine text not null default ''")
+
+
 MIGRATIONS: list[tuple[int, str, Any]] = [
     (1, "memory categories, provenance, expiry, supersession, embeddings", _migrate_v1_memories),
     (2, "persisted orchestrator task snapshots", _migrate_v2_orchestrator_tasks),
     (3, "proactive monitoring notifications and run state", _migrate_v3_monitoring),
     (4, "action verification, approval binding and audit trail", _migrate_v4_action_audit),
     (5, "companion growth and maturity state", _migrate_v5_companion_growth),
+    (6, "decepticon engine binding column", _migrate_v6_decepticon),
 ]
 
 
@@ -764,6 +809,8 @@ def init() -> None:
             conn.execute("alter table personas add column voice_pitch real")
         if "skillset" not in cols:
             conn.execute("alter table personas add column skillset text not null default ''")
+        if "agent_engine" not in cols:
+            conn.execute("alter table personas add column agent_engine text not null default ''")
         if "gender" not in cols:
             conn.execute("alter table personas add column gender text not null default ''")
         if "monitor_enabled" not in cols:
@@ -776,7 +823,8 @@ def init() -> None:
             conn.execute("alter table personas add column monitor_last_run integer not null default 0")
         # Backfill gender for the built-in characters.
         for pid, gender in {"pixi": "female", "atlas": "male", "nova": "female",
-                            "mira": "female", "vega": "female", "kai": "male"}.items():
+                            "mira": "female", "vega": "female", "kai": "male",
+                            "decepticon": "male"}.items():
             conn.execute("update personas set gender=? where id=? and (gender is null or gender='')", (gender, pid))
         # One-time rename of the original default persona from AURA to PIXI.
         legacy = conn.execute("select id from personas where id='aura'").fetchone()
@@ -789,12 +837,12 @@ def init() -> None:
             ts = now()
             for p in SEED_PERSONAS:
                 conn.execute(
-                    """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
-                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,agent_engine,is_active,created_at,updated_at)
+                       values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         p["id"], p["name"], p["role"], p["tagline"], p["system_prompt"],
                         p["voice"], p.get("voice_id", ""), p.get("gender", ""), p["language"], p["avatar"],
-                        p.get("avatar_img", ""), p["color"], p.get("skillset", ""),
+                        p.get("avatar_img", ""), p["color"], p.get("skillset", ""), p.get("agent_engine", ""),
                         1 if p["id"] == "pixi" else 0, ts, ts,
                     ),
                 )
@@ -805,10 +853,11 @@ def init() -> None:
                 "voice_id=case when voice_id='' then :voice_id else voice_id end, "
                 "voice_tone=case when voice_tone='' or voice_tone is null then :voice_tone else voice_tone end, "
                 "voice_pitch=case when voice_pitch is null then :voice_pitch else voice_pitch end, "
-                "skillset=case when skillset='' then :skillset else skillset end where id=:id",
+                "skillset=case when skillset='' then :skillset else skillset end, "
+                "agent_engine=case when agent_engine='' then :agent_engine else agent_engine end where id=:id",
                 {"id": p["id"], "avatar_img": p.get("avatar_img", ""), "voice_id": p.get("voice_id", ""),
                  "voice_tone": p.get("voice_tone", ""), "voice_pitch": p.get("voice_pitch", 0.0),
-                 "skillset": p.get("skillset", "")},
+                 "skillset": p.get("skillset", ""), "agent_engine": p.get("agent_engine", "")},
             )
         # Materialize voice shaping for every persona (including custom rows)
         # so blank tone / null pitch never linger; user-tuned values stay put.
@@ -834,15 +883,32 @@ def init() -> None:
         if vega and not conn.execute("select 1 from personas where id='vega'").fetchone():
             ts = now()
             conn.execute(
-                """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,skillset,is_active,created_at,updated_at)
-                   values (?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
+                """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,language,avatar,avatar_img,color,skillset,agent_engine,is_active,created_at,updated_at)
+                   values (?,?,?,?,?,?,?,?,?,?,?,?,?,0,?,?)""",
                 (vega["id"], vega["name"], vega["role"], vega["tagline"], vega["system_prompt"],
                  vega["voice"], vega.get("voice_id", ""), vega["language"], vega["avatar"],
-                 vega.get("avatar_img", ""), vega["color"], vega.get("skillset", ""), ts, ts),
+                 vega.get("avatar_img", ""), vega["color"], vega.get("skillset", ""),
+                 vega.get("agent_engine", ""), ts, ts),
             )
             conn.execute(
                 "update personas set voice_tone=?, voice_pitch=? where id='vega'",
                 (vega.get("voice_tone", ""), vega.get("voice_pitch", 0.0)),
+            )
+        # Decepticon (red-team/maker) is added to existing databases too.
+        dc = next((p for p in SEED_PERSONAS if p["id"] == "decepticon"), None)
+        if dc and not conn.execute("select 1 from personas where id='decepticon'").fetchone():
+            ts = now()
+            conn.execute(
+                """insert into personas(id,name,role,tagline,system_prompt,voice,voice_id,gender,language,avatar,avatar_img,color,skillset,agent_engine,is_active,created_at,updated_at)
+                   values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (dc["id"], dc["name"], dc["role"], dc["tagline"], dc["system_prompt"],
+                 dc["voice"], dc.get("voice_id", ""), dc.get("gender", ""), dc["language"], dc["avatar"],
+                 dc.get("avatar_img", ""), dc["color"], dc.get("skillset", ""),
+                 dc.get("agent_engine", ""), 0, ts, ts),
+            )
+            conn.execute(
+                "update personas set voice_tone=?, voice_pitch=? where id='decepticon'",
+                (dc.get("voice_tone", ""), dc.get("voice_pitch", 0.0)),
             )
         # defaults only: never overwrite a value the user has tuned
         conn.execute("insert or ignore into settings(key,value) values('voice_threshold','2.5')")

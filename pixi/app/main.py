@@ -35,6 +35,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import db, voice, face, memory, agent, tools, events, grok, config, characters, mood, google, agent_s, freefall, noca, noca_provider, automation, agent_provider, whatsapp_ws_server, whatsapp_bridge, whatsapp, media, spotify, startup_brief, ar, stt, orchestrator, monitor, verification, vision, visual_intelligence
+from .decepticon import brain as dc_brain, client as dc_client, engagements as dc_engagements, findings as dc_findings, proxy as dc_proxy, runtime as dc_runtime, store as dc_store
 from . import audio as audio_mod
 from . import speech
 
@@ -46,7 +47,7 @@ STATIC = Path(__file__).resolve().parent.parent / "static"
 mimetypes.add_type("text/javascript", ".mjs")
 mimetypes.add_type("application/wasm", ".wasm")
 
-app = FastAPI(title="PIXI", version="5.2.4")
+app = FastAPI(title="PIXI", version="9.0.0")
 
 
 # --------------------------------------------------------------------------- #
@@ -772,14 +773,181 @@ async def noca_list_models(request: Request):
     return noca_provider.list_models()
 
 
+# --------------------------------------------------------------------------- #
+# Decepticon (red-team / security-maker) - PIXI face, Docker execution engine
+# --------------------------------------------------------------------------- #
+@app.post("/api/decepticon/v1/chat/completions")
+async def decepticon_chat_completions(request: Request):
+    """OpenAI-compatible proxy for the Decepticon Docker stack (token or loopback)."""
+    return await dc_proxy.chat_completions(request)
+
+
+@app.get("/api/decepticon/v1/models")
+async def decepticon_list_models(request: Request):
+    return dc_proxy.models(request)
+
+
+@app.get("/api/decepticon/status")
+def decepticon_status(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return dc_runtime.status()
+
+
+@app.post("/api/decepticon/runtime/up")
+async def decepticon_runtime_up(body: dict[str, Any] | None = None,
+                                token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    update = bool((body or {}).get("update"))
+    res = await dc_runtime.up_async(update=update)
+    if not res.get("ok"):
+        raise HTTPException(503, res.get("error") or "Decepticon runtime failed to start")
+    return res
+
+
+@app.post("/api/decepticon/runtime/down")
+async def decepticon_runtime_down(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = await dc_runtime.down_async()
+    if not res.get("ok"):
+        raise HTTPException(503, res.get("error") or "Decepticon runtime failed to stop")
+    return res
+
+
+@app.post("/api/decepticon/runtime/update")
+async def decepticon_runtime_update(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = await dc_runtime.up_async(update=True)
+    if not res.get("ok"):
+        raise HTTPException(503, res.get("error") or "Decepticon update failed")
+    return res
+
+
+@app.post("/api/decepticon/runtime/rollback")
+def decepticon_runtime_rollback(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = dc_runtime.rollback()
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "Rollback failed")
+    return res
+
+
+class DecepticonEngagementIn(BaseModel):
+    title: str = ""
+    targets: list[str] | str = []
+    instruction: str = ""
+    out_of_scope: list[str] | str = []
+    scan_mode: str = "standard"
+    requested_by: str = "operator"
+
+
+class DecepticonMakerIn(BaseModel):
+    title: str = ""
+    goal: str = ""
+    deliverable: str = ""
+    requested_by: str = "operator"
+
+
+class DecepticonApprovalIn(BaseModel):
+    approve: bool = True
+    operator: str = "operator"
+    note: str = ""
+    execute: bool = False
+
+
+@app.get("/api/decepticon/engagements")
+def decepticon_list_engagements(limit: int = 50, status: str = "", mode: str = "",
+                                token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return {"ok": True, "engagements": [dc_store.public_view(r) for r in dc_store.list_records(limit=limit, status=status, mode=mode)]}
+
+
+@app.post("/api/decepticon/engagements/redteam")
+def decepticon_propose_redteam(body: DecepticonEngagementIn,
+                               token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = dc_engagements.propose_redteam(
+        title=body.title, targets=body.targets, instruction=body.instruction,
+        out_of_scope=body.out_of_scope, scan_mode=body.scan_mode, requested_by=body.requested_by,
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "Invalid engagement")
+    return res
+
+
+@app.post("/api/decepticon/engagements/maker")
+def decepticon_propose_maker(body: DecepticonMakerIn,
+                             token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = dc_engagements.propose_maker(
+        title=body.title, goal=body.goal, deliverable=body.deliverable, requested_by=body.requested_by,
+    )
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "Invalid maker project")
+    return res
+
+
+@app.get("/api/decepticon/engagements/{engagement_id}")
+def decepticon_get_engagement(engagement_id: str,
+                              token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    rec = dc_store.load_record(engagement_id)
+    if not rec:
+        raise HTTPException(404, "Engagement not found")
+    return {"ok": True, "engagement": dc_store.public_view(rec)}
+
+
+@app.post("/api/decepticon/engagements/{engagement_id}/approve")
+async def decepticon_approve_engagement(engagement_id: str, body: DecepticonApprovalIn,
+                                        token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = dc_engagements.approve(engagement_id, operator=body.operator or "operator",
+                                 note=body.note, approve_run=body.approve)
+    if not res.get("ok"):
+        raise HTTPException(400, res.get("error") or "Approval failed")
+    if body.approve and body.execute:
+        rec = dc_store.load_record(engagement_id)
+        if rec and dc_store.approval_valid(rec):
+            async def _run() -> None:
+                await dc_engagements.execute_engagement(engagement_id)
+            asyncio.create_task(_run())
+            res["started"] = True
+    return res
+
+
+@app.post("/api/decepticon/engagements/{engagement_id}/cancel")
+async def decepticon_cancel_engagement(engagement_id: str,
+                                       token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    return await dc_engagements.cancel_engagement(engagement_id)
+
+
+@app.get("/api/decepticon/engagements/{engagement_id}/findings")
+def decepticon_engagement_findings(engagement_id: str,
+                                   token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    gated(token)
+    res = dc_engagements.findings_for(engagement_id)
+    if not res.get("ok"):
+        raise HTTPException(404, res.get("error") or "Not found")
+    return res
+
+
 # Loopback OpenAI-compatible endpoint used by the local Agent S3 runtime for
 # both its planner and visual grounding model.  Kept outside the app-lock gate
 # because it only talks to the model API for the local Agent S3 subprocess.
+# Also accepts the Decepticon runtime bearer token so the Docker langgraph
+# bridge (socat -> host:PIXI_PORT) can use /v1/* as its LiteLLM-style base URL.
 @app.post("/v1/chat/completions")
 async def agent_chat_completions(request: Request):
     host = request.client.host if request.client else ""
     if host not in ("127.0.0.1", "::1", "localhost"):
+        if dc_proxy.is_authorized(request):
+            return await dc_proxy.chat_completions(request)
         raise HTTPException(403, "Loopback only.")
+    # If a Decepticon token is presented, route to the shared noca chain.
+    if dc_proxy.is_authorized(request):
+        auth = (request.headers.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer pixi-dc-"):
+            return await dc_proxy.chat_completions(request)
     return await agent_provider.chat_completions(request)
 
 
@@ -787,7 +955,12 @@ async def agent_chat_completions(request: Request):
 async def agent_models(request: Request):
     host = request.client.host if request.client else ""
     if host not in ("127.0.0.1", "::1", "localhost"):
+        if dc_proxy.is_authorized(request):
+            return dc_proxy.models(request)
         raise HTTPException(403, "Loopback only.")
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer pixi-dc-"):
+        return dc_proxy.models(request)
     return {
         "object": "list",
         "data": [
@@ -3739,7 +3912,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "5.2.4",
+    return {"ok": True, "app": "PIXI", "version": "9.0.0",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 

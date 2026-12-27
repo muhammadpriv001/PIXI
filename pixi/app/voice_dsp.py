@@ -90,6 +90,7 @@ VOICE_SHAPING_DEFAULTS: dict[str, tuple[str, float]] = {
     "kai": ("natural", -4.0),
     "mira": ("soft", -3.0),
     "vega": ("bright", 6.0),
+    "decepticon": ("warm", -10.0),
     "ember": ("bright", 9.0),
     "sage": ("natural", -2.0),
 }

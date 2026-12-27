@@ -6,11 +6,12 @@
 
 <p align="center">
   A local-first AI desktop companion for Windows with multi-character brains,<br/>
-  a real desktop app ribbon, whole-PC control, voice, and WhatsApp.
+  a real desktop app ribbon, whole-PC control, voice, WhatsApp, and an<br/>
+  isolated red-team / security-maker operator (Decepticon).
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-8.3.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-9.0.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -57,13 +58,14 @@ Since PIXI Version 5.1.0, PIXI incorporates several design ideas from [Jarvis](h
 6. [AR / VR HUD mode](#ar--vr-hud-mode)
 7. [Desktop automation with NVIDIA NOCA (Monitor 2)](#desktop-automation-with-nvidia-noca-monitor-2)
 8. [NVIDIA PersonaPlex — Personas, Voices & Google Colab GPU Setup](#nvidia-personaplex--personas-voices--google-colab-gpu-setup)
-9. [Install & run on Windows](#install--run-on-windows)
-10. [Configuration](#configuration)
-11. [First run](#first-run)
-12. [Useful commands](#useful-commands)
-13. [Troubleshooting](#troubleshooting)
-14. [Project layout](#project-layout)
-15. [Version & changelog](#version)
+9. [Decepticon: red-team and security maker](#decepticon-red-team-and-security-maker)
+10. [Install & run on Windows](#install--run-on-windows)
+11. [Configuration](#configuration)
+12. [First run](#first-run)
+13. [Useful commands](#useful-commands)
+14. [Troubleshooting](#troubleshooting)
+15. [Project layout](#project-layout)
+16. [Version & changelog](#version)
 
 > **Release history:** full version notes from Version 1.0.0 to the current release are maintained in [CHANGELOG.md](CHANGELOG.md). This README documents the current product only.
 
@@ -110,6 +112,9 @@ routing brain, a manager, and isolated worker brains.
   multi-character `team_round` handoffs with per-character voice playback, injects live
   Google Calendar & Gmail context into every character, and brings idle Character
   Workspace crew members to life with LLM-driven movement and thought bubbles.
+- **Decepticon red-team & security maker.** A built-in red-hooded operator character
+  that runs target-blind red-team engagements in an isolated Docker sandbox or builds
+  security tooling in internet-enabled maker mode, with a hard scope-fingerprint gate.
 - **Multiple input channels.** The PIXI UI, voice, and the WhatsApp group named
   `PIXI` (with live QR pairing and built-in scheduled messages) all feed the same brain.
 
@@ -413,6 +418,7 @@ sequenceDiagram
 | Area | What you get |
 | --- | --- |
 | **Characters** | Create characters from a brief or a photo; each gets generated poses, profile art, voice, greeting lines, mood-aware replies, and its own session. |
+| **Decepticon (red-team & security maker)** | Built-in character (`pixi/scripts/create_decepticon.py`, sprites in `pixi/avatars/decepticon/`) with a conversational front in PIXI and an isolated Docker execution stack: target-blind red-team engagements, internet-enabled maker mode, scope-fingerprint approval gate, grounded findings/report explanations, and live runtime status from `run.ps1` or the API. |
 | **Decider routing & orchestration** | Six public routes (`whatsapp`, `spotify`, `pc_control`, `task`, `chat`, `visual`) with heuristic-first classification, LLM decider fallback, structured categories, explicit plans, reasoning-tier selection, approval/clarification handling, persisted local task lifecycle tracking (SQLite `orchestrator_tasks`), result verification and cancellation. |
 | **Long-term memory** | Five categories, provenance/quality controls, hybrid FTS5 + local embedding retrieval (optional Sentence Transformers, built-in offline hashing fallback), duplicate/contradiction handling with preserved history, prospective intentions, compact prompt context and a memory panel with filters/archive/importance/reindex controls. Also includes automatic learning from conversations, history backfill, memory-worthy Google Calendar event import, companion growth/maturity stages (schema v5 `companion_growth`), LLM-assisted reflection with a reliable **Reflect now** action, live WebSocket updates, and a themed growth-panel Memory modal. |
 | **Proactive monitoring** | Deterministic background checks for calendar events, overdue intentions, failed background tasks, low battery/disk, local Git projects (dirty/unpushed/behind/conflicts with optional bounded fetch) and GitHub issues/PR reviews/failed workflows; persistent deduplicated notifications with quiet hours, priorities, acknowledge/dismiss, startup briefing integration, autonomy levels 1-3 and explicitly allow-listed tool-safe automation. |
@@ -736,6 +742,67 @@ Once PIXI is running, verify the setup with these endpoints:
 
 ---
 
+## Decepticon: red-team and security maker
+
+**Decepticon** is a built-in PIXI character (red hoodie, black pants, low dry voice) who
+acts as an autonomous security operator. He talks to you through PIXI's normal chat and
+Character Workspace UI and reuses PIXI's shared LLM provider chain; heavy execution runs
+in an isolated Docker stack under `pixi/decepticon_runtime/` (git-ignored).
+
+### What he can do
+
+- **Red-team engagements** — give a URL, domain, host, or IP/CIDR and a goal. PIXI
+  proposes an engagement with a rules-of-engagement record and runs it target-blind inside
+  the Decepticon sandbox stack. Scan modes: `standard`, `deep`, `quick`, `recon`.
+- **Maker mode** — build security tooling, scripts, firmware/RF/Bluetooth test devices,
+  prototypes, or documentation in an internet-enabled workspace.
+- **Follow-ups** — ask what was found, ask him to explain a finding in plain language,
+  list/cancel engagements, or inspect/control the runtime. Recent conversation history and
+  engagement records are used to resolve which engagement you mean.
+- **Findings and reports** — findings and Markdown reports are written under
+  `pixi/decepticon_runtime/reports/<engagement-id>/` and surfaced in PIXI.
+
+### Safety and isolation model
+
+- **Scope fingerprint gate is hard-enforced** in `pixi/app/decepticon/store.py` and the
+  engine. An engagement cannot execute unless it carries a valid operator approval whose
+  scope fingerprint still matches the current RoE. Set
+  `PIXI_DECEPTICON_REQUIRE_APPROVAL=1` to require a separate manual approval step; by
+  default the operator's request is standing authorization, but scope and the fingerprint
+  gate are never bypassed.
+- **Target-blind isolation** — the only host folder bind-mounted into the sandbox and
+  langgraph containers is `pixi/decepticon_runtime/workspace/` (engagement folders only).
+  PIXI's source, `.env`, SQLite database, models, avatars, and personal files are never
+  mounted into the containers.
+- **Single credential path** — the stack calls PIXI's loopback OpenAI-compatible proxy
+  (`/api/decepticon/v1`) with a generated bearer token, so it never stores a second copy of
+  your provider keys.
+- Red-team sandboxes are network-isolated; maker mode is internet-enabled, so use it only
+  for work you are authorized to do.
+
+### Runtime layout and lifecycle
+
+| Path / endpoint | Purpose |
+| --- | --- |
+| `pixi/decepticon_runtime/repo/` | Clone of upstream `BitterSecurity/Decepticon` (`main`, tracked with one-step rollback) |
+| `pixi/decepticon_runtime/workspace/` | Engagement workspaces — the only folder mounted into containers |
+| `pixi/decepticon_runtime/engagements/`, `reports/`, `maker/` | PIXI-side engagement records, findings/reports, maker workspaces |
+| `pixi/decepticon_runtime/compose.pixi.yml`, `.env`, `llm_token.txt` | Generated lightweight compose file, stack secrets, proxy token |
+| `GET /api/decepticon/status` | Docker availability, repo/commit, stack state, `public_web_image` |
+| `POST /api/decepticon/runtime/up`, `/down`, `/update` | Start, stop, or update the stack from PIXI |
+| `pixi/scripts/create_decepticon.py` | Recreate the Decepticon persona and sprites (does not start Docker) |
+
+`pixi/run.ps1` starts the stack automatically at launch (set
+`PIXI_DECEPTICON_AUTOSTART=0` to disable). On first run it installs/starts Docker
+Desktop, clones Decepticon, writes the generated `.env`/compose, builds the sandbox image
+`decepticon-sandbox-pixi:latest`, builds the public-web image
+`decepticon-public-web:local` (one-time Rust build; `web_search`/`web_fetch` need it, and
+a failed build is non-fatal), starts the containers, and waits for the OpenShell gateway
+and langgraph server. The stack keeps only postgres, neo4j, sandbox, the OpenShell
+gateway, langgraph, and a tiny TCP bridge named `litellm` that forwards to PIXI.
+
+---
+
 ## Install & run on Windows
 
 ### 1) What you need
@@ -753,6 +820,11 @@ Once PIXI is running, verify the setup with these endpoints:
    opencode --version
    ```
 5. **Git** — <https://git-scm.com/downloads>
+6. **Docker Desktop** — required for Decepticon's isolated red-team/maker stack. Install
+   from <https://www.docker.com/products/docker-desktop/> (or
+   `winget install -e --id Docker.DockerDesktop`), launch it once, accept the WSL 2
+   prompt, and wait until the engine is running. `run.ps1` also tries to install and
+   start it for you.
 
 **Optional**
 
@@ -781,10 +853,16 @@ On first run it automatically:
 - creates a private Python virtual environment in `pixi/.venv`
 - installs Python dependencies from `pixi/requirements.txt`
 - installs Electron and bridge dependencies with `npm install`
+- installs the NVIDIA NOCA runtime and a virtual second monitor (Monitor 2)
+- installs/starts Docker Desktop when available, prepares the Decepticon stack
+  (`pixi/decepticon_runtime/`), and builds its two local images (first run only)
 - starts the FastAPI backend (which also supervises the WhatsApp WebSocket bridge)
 - opens the PIXI desktop window with Electron
 
 On later runs it starts much faster. To stop PIXI, close the desktop window.
+Before the first launch, copy `pixi/.env.example` to `pixi/.env` and add any provider keys
+you have (see [Configuration](#configuration)); PIXI also starts with defaults if
+`pixi/.env` is absent, and you can add keys later.
 
 ### 4) Manual setup (if you prefer commands)
 
@@ -811,7 +889,124 @@ cd pixi
 npm start
 ```
 
-### 5) Optional: Freefall desktop automation runtime
+### 5) AI-agent setup runbook (for a non-technical person)
+
+Give this whole block to any AI coding agent that has PowerShell access on the Windows
+PC. It contains the complete setup. **Never delete or overwrite** existing `pixi/.env`,
+`pixi/data/`, `pixi/avatars/`, or `pixi/decepticon_runtime/.env`, `llm_token.txt`,
+`compose.pixi.yml` — they may hold the user's private data and generated secrets.
+
+**Goal:** PIXI 9.0.0 is installed in the repo folder containing this README, its backend
+is healthy on `http://127.0.0.1:8765`, the desktop window opens, and Decepticon's Docker
+stack is running with both local images built.
+
+**Step 0 — check what exists (never reinstall blindly):**
+
+```powershell
+git --version; node --version; npm --version; opencode --version
+py -3.12 --version
+docker --version
+Test-Path pixi\.venv\Scripts\python.exe
+Test-Path pixi\node_modules\electron\dist\electron.exe
+```
+
+**Step 1 — install missing prerequisites (one command per missing tool):**
+
+```powershell
+winget install -e --id Git.Git --accept-package-agreements --accept-source-agreements
+winget install -e --id Python.Python.3.12 --accept-package-agreements --accept-source-agreements
+winget install -e --id OpenJS.NodeJS.LTS --accept-package-agreements --accept-source-agreements
+winget install -e --id Docker.DockerDesktop --accept-package-agreements --accept-source-agreements
+```
+
+- **OpenCode CLI** is not installed by winget: open <https://opencode.ai>, install it for
+  Windows, then reopen PowerShell and confirm `opencode --version`. If PIXI later reports
+  `opencode is not installed or not on PATH`, this is the only missing piece.
+- Python must be 3.11 or 3.12 (tick **Add Python to PATH**). Avoid Python 3.14.
+- After installing Docker Desktop, launch **Docker Desktop** once, accept the service
+  agreement / WSL 2 prompt, and wait until it says **Engine running**. If Windows asks to
+  reboot or sign out, tell the user and continue after they sign back in.
+- If `py -3.12` still says "not found", reopen PowerShell or use
+  `%LOCALAPPDATA%\Programs\Python\Python312\python.exe`.
+
+**Step 2 — prepare `pixi/.env` without destroying an existing one:**
+
+```powershell
+cd pixi
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+```
+
+Ask the user for any provider keys they already have (`GROQ_API_KEY` is the default
+direct key; `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, `NVIDIA_API_KEY`, `KILO_API_KEY` are
+optional). Put them into `pixi/.env` — never print or commit `.env` — replacing the
+`YOUR_API_KEY_HERE` / `YOUR_WHATSAPP_NUMBER_HERE` placeholders. PIXI's free model chain
+also works after `opencode auth login` (or keys imported into OpenCode). Decepticon needs
+**no extra keys**: it uses PIXI's provider chain through `/api/decepticon/v1`.
+
+**Step 3 — one-click launch (use this instead of manual `uvicorn` for a non-technical
+user):**
+
+```powershell
+cd <repo-root>\pixi
+.\run.cmd
+```
+
+`run.cmd` calls `run.ps1`, which installs anything still missing (`.venv`,
+`requirements.txt`, `node_modules`, NOCA runtime, virtual second monitor, Docker
+Desktop/engine, Decepticon stack and images) and then opens the app. First run can take
+10–30 minutes because of Python packages, Electron, NOCA, the Decepticon repo clone, and
+the two Docker image builds. Keep the window open and explain the progress lines to the
+user.
+
+**Step 4 — verify everything before handing over:**
+
+```powershell
+# wait up to ~2 minutes after Electron opens
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/health).Content
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/decepticon/status).Content
+docker images --format "{{.Repository}}:{{.Tag}}"
+docker ps --format "{{.Names}} {{.Status}}"
+```
+
+If the app has a voice/PIN lock, `/api/decepticon/status` answers
+`{"ok":false,"error":"Locked. Unlock with your voice or PIN."}`. That is not a setup
+failure: unlock PIXI in the desktop window first (or check the status inside the app), then
+retry with the token the unlocked UI uses (`X-Pixi-Token`). `/api/health` never requires the
+lock.
+
+Success looks like:
+
+- `/api/health` returns `"app":"PIXI"` and `"version":"9.0.0"` (HTTP 200).
+- `/api/decepticon/status` returns `"docker_available":true`, `"stack_up":true`, and
+  `"public_web_image":true`.
+- `docker images` lists `decepticon-sandbox-pixi:latest` and
+  `decepticon-public-web:local`.
+- `docker ps` shows the `pixi-*` Decepticon containers running.
+- The PIXI desktop window is open; **Character Workspace** shows the **Decepticon**
+  character with the red hoodie avatar.
+
+**Step 5 — recovery:**
+
+- If the Decepticon stack is not up, run from `pixi/`:
+
+  ```powershell
+  .\.venv\Scripts\python.exe -c "from app.decepticon import runtime; import sys; r=runtime.up(progress=print); print(r['ok']); sys.exit(0 if r['ok'] else 1)"
+  ```
+
+- If Docker is still starting, wait 1–2 minutes and retry; the first cold start of the
+  OpenShell gateway takes about 40 seconds.
+- If `public_web_image` is `false` but everything else is up, the public-web build failed
+  (often no network or low disk). Rebuild it with:
+
+  ```powershell
+  docker build -t decepticon-public-web:local -f decepticon_runtime\repo\containers\public-web.Dockerfile decepticon_runtime\repo
+  ```
+
+  `web_search`/`web_fetch` stay unavailable until it exists; bash and scanning still work.
+- Do not reset the user's data to fix setup problems: keep `pixi/data/`, `pixi/.env`,
+  `pixi/avatars/`, and `pixi/decepticon_runtime/.env` intact.
+
+### 6) Optional: Freefall desktop automation runtime
 
 Desktop control uses **[Freefall](https://github.com/walidboulanouar/freefall)** (MIT),
 created by the Freefall authors and contributors. PIXI expects it in its own
@@ -1013,6 +1208,20 @@ PERSONAPLEX_VOICE=NATF2.pt
 See [NVIDIA PersonaPlex — Personas, Voices & Google Colab GPU Setup](#nvidia-personaplex--personas-voices--google-colab-gpu-setup)
 for the complete step-by-step Hugging Face token and Google Colab L4 notebook walkthrough.
 
+### Decepticon (red-team & maker runtime)
+
+```env
+# Auto-start the isolated Decepticon Docker stack when run.ps1 launches PIXI (default on)
+PIXI_DECEPTICON_AUTOSTART=1
+
+# Require a separate manual approval before an engagement executes (default 0 = the
+# operator request is standing authorization; the scope fingerprint gate is always enforced)
+PIXI_DECEPTICON_REQUIRE_APPROVAL=0
+
+# Optional custom runtime folder (default pixi/decepticon_runtime)
+# PIXI_DECEPTICON_RUNTIME=
+```
+
 ### Whole-PC control (Freefall)
 
 ```env
@@ -1055,6 +1264,11 @@ When PIXI opens:
    like "what did you just calculate?" — it remembers the teammate's output.
 7. Click the **AR** segment in the workspace toolbar to open the AR / VR HUD. Search
    a destination, start navigation, talk to PIXI, or connect a phone from the menu.
+8. Open **Character Workspace** and talk to **Decepticon** (click his desk or chat with
+   him): give him a target you are authorized to test (for example
+   "scan https://example.com and tell me what's exposed"), ask him to explain findings in
+   plain language, or ask him to build a security script. His chat and thought bubbles
+   hover above his head and follow him as he moves around the office.
 
 Notes:
 - Voice/face features are optional and depend on your local hardware.
@@ -1084,6 +1298,22 @@ cd pixi
 npm start
 ```
 
+### Decepticon runtime
+
+```powershell
+# Status only (Docker availability, commit, stack_up, public_web_image).
+# When app lock is on, unlock PIXI first and pass the UI token as X-Pixi-Token.
+(Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/decepticon/status).Content
+
+# Start / stop / update the stack from PIXI
+Invoke-WebRequest -Method Post -UseBasicParsing http://127.0.0.1:8765/api/decepticon/runtime/up
+Invoke-WebRequest -Method Post -UseBasicParsing http://127.0.0.1:8765/api/decepticon/runtime/down
+Invoke-WebRequest -Method Post -UseBasicParsing http://127.0.0.1:8765/api/decepticon/runtime/update
+
+# Stack logs (run from pixi/)
+docker compose -f decepticon_runtime\compose.pixi.yml --env-file decepticon_runtime\.env -p pixi logs --tail=120 langgraph
+```
+
 ### Update dependencies
 
 ```powershell
@@ -1104,6 +1334,7 @@ PIXI's supervisor restarts it automatically and reuses the saved login.
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/health
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/whatsapp/status
 Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/control/state
+Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8765/api/decepticon/status
 ```
 
 ---
@@ -1136,6 +1367,18 @@ Close the existing PIXI instance, or use another port:
 ```powershell
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8766
 ```
+
+### Docker Desktop or the Decepticon stack is not running
+- Check `http://127.0.0.1:8765/api/decepticon/status`: `docker_available`, `stack_up`, and
+  `public_web_image` should all be `true`.
+- Open **Docker Desktop** and wait until it says **Engine running**, then retry
+  `POST /api/decepticon/runtime/up` or restart PIXI with `run.cmd`.
+- The first start pulls/builds images and initializes the OpenShell gateway; cold starts
+  can take a few minutes. Use the Decepticon logs command under
+  [Useful commands](#useful-commands) to inspect langgraph.
+- If the public-web image failed to build, `web_search`/`web_fetch` will fail while
+  scanning/bash still work; rebuild `decepticon-public-web:local` as shown in the
+  [AI-agent setup runbook](#5-ai-agent-setup-runbook-for-a-non-technical-person).
 
 ### WhatsApp QR does not appear / bridge not ready
 - Check `http://127.0.0.1:8765/api/whatsapp/status`:
@@ -1192,6 +1435,7 @@ PIXI/
    │  ├─ memory.py                 ← transcript sessions, categories/provenance, hybrid recall, contradictions, intentions, compact context, automatic extraction, calendar import, growth/maturity, reflection
    │  ├─ embeddings.py             ← optional local Sentence Transformers + built-in offline hashing embedding fallback
    │  ├─ characters.py             ← character generation (art, poses, persona)
+   │  ├─ decepticon/               ← Decepticon conversational brain, OpenAI proxy, isolated Docker runtime, engagements, findings, store
    │  ├─ personaplex.py            ← NVIDIA PersonaPlex persona/voice engine, per-user profiles, Colab WS proxy
    │  ├─ noca.py / noca_provider.py ← NVIDIA NOCA Monitor 2 automation supervisor + multi-provider model-chain proxy
    │  ├─ web_search.py             ← free zero-API-key DuckDuckGo + Wikipedia live web search
@@ -1226,6 +1470,8 @@ PIXI/
    ├─ vision-main-ui.js         — NEW main-app capture/record buttons, timer badge, media library modal, chat media cards, camera setting
    │  ├─ hud.png                   ← AR HUD visor/chin frame overlay
    │  └─ pixi_profile.png          ← PIXI logo
+   ├─ decepticon_runtime/          ← isolated Decepticon stack clone, workspace, reports, generated secrets (git-ignored)
+   ├─ avatars/decepticon/          ← generated Decepticon avatar sprites
    ├─ freefall_runtime/            ← upstream Freefall virtualenv (git-ignored)
    ├─ scripts/                     ← helper scripts
    ├─ data/                        ← local runtime data (git-ignored)
@@ -1233,7 +1479,7 @@ PIXI/
    │  ├─ freefall/                 ← Freefall app data + screenshots
    │  ├─ freefall_runs/            ← Freefall run logs and artifacts
    │  └─ session_context/<key>/    ← generated rules.md + context.md per brain session
-   ├─ tests/                       — unit tests (action safety, AR vision, visual intelligence, monitor, memory, orchestrator, voice)
+   ├─ tests/                       — unit tests (action safety, AR vision, visual intelligence, monitor, memory, orchestrator, voice, decepticon)
    ├─ media/                       — shared media library (YYYY/MM/DD/images|videos; git-ignored, contents never committed)
    ├─ requirements.txt
    ├─ package.json                 ← Electron + WhatsApp bridge dependencies
@@ -1245,7 +1491,7 @@ PIXI/
 
 ## Version
 
-**Current PIXI version: 8.3.0** (released 2026-12-26)
+**Current PIXI version: 9.0.0** (released 2026-12-27)
 
 - Local-first desktop AI companion for Windows
 - License: MIT (see `LICENSE`)

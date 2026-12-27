@@ -242,6 +242,107 @@ if ($env:PIXI_SKIP_NOCA_INSTALL -ne "1") {
   }
 }
 
+
+# Ensure Docker Desktop is installed (first run) so the Decepticon red-team
+# sandbox can run locally. Requires winget; admin/UAC prompt may appear.
+if ($env:PIXI_SKIP_DOCKER_INSTALL -ne "1") {
+  $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+  $dockerDesktopExe = Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"
+  if (-not $dockerCmd -and -not (Test-Path -LiteralPath $dockerDesktopExe)) {
+    $winget = Get-Command winget -ErrorAction SilentlyContinue
+    if ($winget) {
+      Write-Host ""
+      Write-Host "  Installing Docker Desktop (first run only, required for Decepticon) ..." -ForegroundColor Cyan
+      try {
+        & winget install -e --id Docker.DockerDesktop --accept-package-agreements --accept-source-agreements -h
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "  Docker Desktop install did not finish (exit $LASTEXITCODE). Install it manually from https://www.docker.com/products/docker-desktop/" -ForegroundColor Yellow
+        } else {
+          Write-Host "  Docker Desktop installed. A reboot/logoff may be required before the engine is ready." -ForegroundColor Yellow
+        }
+      } catch {
+        Write-Host "  Docker Desktop install failed: $($_.Exception.Message)" -ForegroundColor Yellow
+      }
+      # Refresh PATH for this process so docker.exe is visible after install.
+      $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
+    } else {
+      Write-Host "  winget not found; install Docker Desktop manually from https://www.docker.com/products/docker-desktop/" -ForegroundColor Yellow
+    }
+  }
+}
+
+# Ensure Docker is running (required for the Decepticon isolated red-team runtime).
+# Starts Docker Desktop / waits for the engine; installs on first run above when possible.
+# If the Decepticon compose file has been prepared, it also brings that stack up
+# (can be disabled with PIXI_DECEPTICON_AUTOSTART=0).
+function Start-DockerForPixi {
+  if ($env:PIXI_SKIP_DOCKER -eq "1") { return }
+  # Refresh PATH (Docker Desktop install may not have updated this session).
+  $env:Path = [System.Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path','User')
+  $dockerBin = Join-Path $env:ProgramFiles "Docker\Docker\resources\bin"
+  if ((Test-Path -LiteralPath $dockerBin) -and ($env:Path -notlike "*$dockerBin*")) { $env:Path = "$dockerBin;$env:Path" }
+  $dockerCmd = Get-Command docker -ErrorAction SilentlyContinue
+  $dockerExe = $null
+  if ($dockerCmd -and $dockerCmd.Source) { $dockerExe = $dockerCmd.Source }
+  elseif (Test-Path -LiteralPath (Join-Path $dockerBin "docker.exe")) { $dockerExe = Join-Path $dockerBin "docker.exe" }
+  $dockerDesktop = Join-Path $env:ProgramFiles "Docker\Docker\Docker Desktop.exe"
+  if (-not $dockerExe -and -not (Test-Path -LiteralPath $dockerDesktop)) {
+    Write-Host "  Docker not found (Decepticon red-team sandbox needs Docker Desktop). Skipping." -ForegroundColor DarkYellow
+    return
+  }
+  if (-not $dockerExe) { $dockerExe = "docker" }
+
+  $dockerReady = $false
+  try {
+    & $dockerExe info --format '{{.ServerVersion}}' 1>$null 2>$null
+    if ($LASTEXITCODE -eq 0) { $dockerReady = $true }
+  } catch { $dockerReady = $false }
+
+  if (-not $dockerReady) {
+    if (Test-Path -LiteralPath $dockerDesktop) {
+      Write-Host "  Starting Docker Desktop (required for Decepticon) ..." -ForegroundColor Cyan
+      try { Start-Process -FilePath $dockerDesktop | Out-Null } catch {}
+    } else {
+      Write-Host "  Docker engine is not running. Start Docker Desktop to enable Decepticon." -ForegroundColor Yellow
+    }
+    $deadline = (Get-Date).AddSeconds(120)
+    while ((Get-Date) -lt $deadline) {
+      Start-Sleep -Seconds 3
+      try {
+        & $dockerExe info --format '{{.ServerVersion}}' 1>$null 2>$null
+        if ($LASTEXITCODE -eq 0) { $dockerReady = $true; break }
+      } catch {}
+    }
+  }
+
+  if (-not $dockerReady) {
+    Write-Host "  Docker engine is not ready yet; PIXI will still start (Decepticon will wait for Docker)." -ForegroundColor Yellow
+    return
+  }
+  Write-Host "  Docker engine is ready." -ForegroundColor Green
+
+  # Auto-start the Decepticon stack (prepares clone/env/compose on first run,
+  # waits for the OpenShell gateway and restarts langgraph if it raced it).
+  if ($env:PIXI_DECEPTICON_AUTOSTART -eq "0") { return }
+  Write-Host "  Starting Decepticon isolated runtime (first run prepares it) ..." -ForegroundColor Cyan
+  try {
+    Push-Location -LiteralPath $PSScriptRoot
+    & $Py -c "import sys; from app.decepticon import runtime; r = runtime.up(progress=lambda m: print('    ' + m, flush=True)); sys.exit(0 if r.get('ok') else 1)"
+    $dcCode = $LASTEXITCODE
+    Pop-Location
+    if ($dcCode -eq 0) {
+      Write-Host "  Decepticon runtime is up." -ForegroundColor Green
+    } else {
+      Write-Host "  Decepticon runtime did not start automatically; PIXI can start it on demand." -ForegroundColor Yellow
+    }
+  } catch {
+    try { Pop-Location } catch {}
+    Write-Host "  Decepticon runtime auto-start skipped: $($_.Exception.Message)" -ForegroundColor Yellow
+  }
+}
+
+Start-DockerForPixi
+
 # Always restart cleanly: stop any old server, WhatsApp bridge or Electron app.
 Stop-PreviousPixi
 
