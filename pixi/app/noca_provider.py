@@ -79,6 +79,14 @@ def _is_placeholder(value: str) -> bool:
 def _provider_credentials(provider: str) -> tuple[str, str, dict[str, str]]:
     """Return (base_url, api_key, extra_headers) for a provider prefix."""
     p = (provider or "").strip().lower()
+    if p == "colab":
+        try:
+            from . import colab_gateway
+            if colab_gateway.is_vllm_ready():
+                return colab_gateway.vllm_base_url(), "colab-local", {}
+        except Exception:
+            pass
+        return "", "", {}
     if p == "opencode":
         key = config.OPENCODE_API_KEY or _auth_json_key("opencode")
         base = config.OPENCODE_BASE_URL or _PROVIDER_BASES["opencode"]
@@ -113,15 +121,29 @@ def _split_spec(spec: str) -> tuple[str, str]:
     if "/" in raw:
         prefix, rest = raw.split("/", 1)
         p = prefix.strip().lower()
-        if p in ("opencode", "kilo", "openrouter", "nvidia", "groq", "gemini", "google", "openai", "custom"):
-            return ("gemini" if p == "google" else p), rest.strip()
+        if p in ("colab", "opencode", "kilo", "openrouter", "nvidia", "groq", "gemini", "google", "openai", "custom"):
+            model_id = rest.strip()
+            if p == "colab" and model_id.lower() in ("auto", "default", "vllm"):
+                try:
+                    from . import colab_gateway
+                    model_id = colab_gateway.vllm_model()
+                except Exception:
+                    model_id = config.COLAB_VLLM_MODEL
+            return ("gemini" if p == "google" else p), model_id
     return "custom", raw
 
 
 def ordered_specs() -> list[str]:
-    """Return deduplicated [NOCA_MODEL] + NOCA_MODELS chain."""
+    """Return deduplicated [colab/auto (when live)] + [NOCA_MODEL] + NOCA_MODELS chain."""
     seen: set[str] = set()
     out: list[str] = []
+    try:
+        from . import colab_gateway
+        if colab_gateway.is_vllm_ready():
+            out.append("colab/auto")
+            seen.add("colab/auto")
+    except Exception:
+        pass
     primary = (config.NOCA_MODEL or "").strip()
     for item in ([primary] if primary else []) + list(config.NOCA_MODELS or []):
         s = str(item or "").strip()
@@ -446,7 +468,7 @@ def _sanitize_body_for_provider(provider: str, body: dict[str, Any]) -> dict[str
 
 
 _VISION_HINTS = (
-    "vl", "vision", "omni", "particle-1", "gemma-4", "llama-4", "gemini", "gpt-4", "gpt-5",
+    "colab/", "vl", "vision", "omni", "particle-1", "gemma-4", "llama-4", "gemini", "gpt-4", "gpt-5",
     "claude", "pixtral", "llava", "internvl", "minicpm-v", "openrouter/free",
 )
 

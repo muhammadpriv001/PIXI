@@ -361,6 +361,22 @@ if ((Test-Path $googleHelper) -and -not (Test-Path $googleMarker)) {
   ) | Out-Null
 }
 
+# Auto-wake the Google Colab Pro Unified Gateway (VLM + PersonaPlex) if it idled out.
+# Probes GET <health_url> (3s timeout); if HTTP 200 it continues immediately, otherwise
+# opens the saved Colab notebook URL and triggers Ctrl+F9 (Run All) automatically.
+if ($env:PIXI_SKIP_COLAB_WAKE -ne "1") {
+  $colabState = Join-Path $DataDir "colab_state.json"
+  $colabWake  = Join-Path $PSScriptRoot "scripts\colab_auto_restart.py"
+  if ((Test-Path -LiteralPath $colabState) -and (Test-Path -LiteralPath $colabWake)) {
+    Write-Host "  Checking self-hosted Colab GPU gateway ..." -ForegroundColor Cyan
+    try {
+      & $Py $colabWake
+    } catch {
+      Write-Host "  Colab auto-wake skipped: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+  }
+}
+
 Write-Host ""
 Write-Host "  PIXI is starting ..." -ForegroundColor Cyan
 Write-Host "  Local address: $Url"

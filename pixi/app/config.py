@@ -19,10 +19,9 @@ VISUALS = ROOT / "visuals"
 MODELS = ROOT / "models"
 VOICE_DIR = ROOT / "Voice profile"
 STATIC = ROOT / "static"
-PERSONAS_DIR = ROOT / "personas"
 SKILLSET = ROOT / "skillset.md"
 
-for _p in (DATA, UPLOADS, SCREENSHOTS, MODELS, VOICE_DIR, PERSONAS_DIR, CHARACTERS, AVATARS, TTS_CACHE, VISUALS):
+for _p in (DATA, UPLOADS, SCREENSHOTS, MODELS, VOICE_DIR, CHARACTERS, AVATARS, TTS_CACHE, VISUALS):
     _p.mkdir(parents=True, exist_ok=True)
 
 DB_PATH = DATA / "pixi.db"
@@ -58,7 +57,7 @@ def _load_dotenv() -> None:
 _load_dotenv()
 
 APP_NAME = "PIXI"
-VERSION = "9.0.0"
+VERSION = "9.1.0"
 PORT = int(os.environ.get("PIXI_PORT") or os.environ.get("AURA_PORT") or "8765")
 HOST = os.environ.get("PIXI_HOST") or os.environ.get("AURA_HOST") or "127.0.0.1"
 
@@ -571,8 +570,11 @@ PERSONAPLEX_ENABLED = (
 PERSONAPLEX_MODE = (os.environ.get("PERSONAPLEX_MODE", "auto") or "auto").strip().lower()
 if PERSONAPLEX_MODE not in ("auto", "light", "server"):
     PERSONAPLEX_MODE = "auto"
-PERSONAPLEX_URL = (os.environ.get("PERSONAPLEX_URL") or "").strip().rstrip("/")
+PERSONAPLEX_URL = (os.environ.get("PERSONAPLEX_URL") or os.environ.get("COLAB_GATEWAY_URL") or "").strip().rstrip("/")
 PERSONAPLEX_PORT = _env_int("PERSONAPLEX_PORT", 8998)
+COLAB_GATEWAY_URL = (os.environ.get("COLAB_GATEWAY_URL") or PERSONAPLEX_URL or "").strip().rstrip("/")
+COLAB_NOTEBOOK_URL = (os.environ.get("COLAB_NOTEBOOK_URL") or "").strip()
+COLAB_VLLM_MODEL = (os.environ.get("COLAB_VLLM_MODEL") or "Qwen/Qwen2.5-VL-7B-Instruct").strip()
 PERSONAPLEX_VOICE = (os.environ.get("PERSONAPLEX_VOICE") or "NATF2.pt").strip()
 PERSONAPLEX_RUNTIME_DIR = Path(
     os.environ.get("PERSONAPLEX_RUNTIME_DIR", str(ROOT / "personaplex_runtime"))

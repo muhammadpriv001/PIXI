@@ -599,10 +599,54 @@ async def personaplex_chat(body: ChatIn, token: str = Header("", alias="X-Pixi-T
     return await personaplex.converse(dict(row), body.text.strip(), lang=body.lang or "auto")
 
 
+class ColabConfigIn(BaseModel):
+    notebook_url: str | None = None
+    gateway_url: str | None = None
+    vllm_model: str | None = None
+    auto_restart: bool | None = None
+
+
+@app.get("/api/colab/status")
+async def colab_status(force: bool = False) -> dict[str, Any]:
+    """Status of the zero-API-cost Google Colab Unified Gateway (vLLM + PersonaPlex)."""
+    from . import colab_gateway
+    return {"ok": True, **(await colab_gateway.status_summary(force=force))}
+
+
+@app.post("/api/colab/config")
+async def colab_save_config(body: ColabConfigIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Save Colab notebook URL / gateway tunnel URL, sync .env & OpenCode, and probe health."""
+    gated(token)
+    from . import colab_gateway
+    colab_gateway.save_state(
+        notebook_url=body.notebook_url,
+        gateway_url=body.gateway_url,
+        vllm_model=body.vllm_model,
+        auto_restart=body.auto_restart,
+        sync_env=True,
+    )
+    return {"ok": True, **(await colab_gateway.status_summary(force=True))}
+
+
+@app.post("/api/colab/restart")
+async def colab_restart(token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Open the saved Colab notebook URL and trigger Ctrl+F9 (Run All) to wake the GPU VM."""
+    gated(token)
+    from . import colab_gateway
+    return colab_gateway.trigger_auto_restart()
+
+
 @app.websocket("/ws/personaplex/{persona_id}")
 async def personaplex_ws_proxy(ws: WebSocket, persona_id: str) -> None:
-    """Full-duplex WebSocket proxy to a running NVIDIA PersonaPlex moshi.server.
-    Uses the character's local per-user voice_prompt + text_prompt."""
+    """Full-duplex binary WebSocket proxy to the unified Colab gateway (/ws/app) or
+    local PersonaPlex moshi.server (/api/chat).
+
+    Enforces Windows websockets v14+ invariants:
+    - ssl=ssl.create_default_context() for public wss:// tunnels
+    - family=socket.AF_INET (avoids Windows IPv6 timeouts on Cloudflare AAAA)
+    - ping_interval=None + auto-reconnect loop (prevents proxy 1011 drops)
+    - binary frames chunked under 44 KB (prevents reverse-proxy buffering stalls)
+    """
     from . import personaplex
     await ws.accept()
     with db.connect() as conn:
@@ -622,41 +666,74 @@ async def personaplex_ws_proxy(ws: WebSocket, persona_id: str) -> None:
         })
         await ws.close()
         return
+
+    MAX_BIN_CHUNK = 44_000
     try:
         import socket
         import ssl
         import websockets  # type: ignore
 
         target_url = personaplex.server_ws_url(profile["voice_prompt"], profile["text_prompt"])
-        ssl_ctx = ssl._create_unverified_context() if target_url.startswith("wss://") else None
-        async with websockets.connect(target_url, ssl=ssl_ctx, family=socket.AF_INET) as upstream:
-            async def _client_to_upstream() -> None:
-                while True:
-                    msg = await ws.receive()
-                    if msg.get("type") == "websocket.disconnect":
+        is_local = "127.0.0.1" in target_url or "localhost" in target_url
+        if target_url.startswith("wss://"):
+            ssl_ctx = ssl._create_unverified_context() if is_local else ssl.create_default_context()
+        else:
+            ssl_ctx = None
+
+        client_closed = False
+        for attempt in range(3):
+            if client_closed:
+                break
+            try:
+                async with websockets.connect(
+                    target_url,
+                    ssl=ssl_ctx,
+                    family=socket.AF_INET,
+                    ping_interval=None,
+                    max_size=8 * 1024 * 1024,
+                    open_timeout=15,
+                ) as upstream:
+                    async def _client_to_upstream() -> None:
+                        nonlocal client_closed
+                        while True:
+                            msg = await ws.receive()
+                            if msg.get("type") == "websocket.disconnect":
+                                client_closed = True
+                                break
+                            if msg.get("bytes") is not None:
+                                raw = bytes(msg["bytes"])
+                                if len(raw) > MAX_BIN_CHUNK + 1 and raw[:1] in (b"\x01", b"\x03"):
+                                    prefix = raw[:1]
+                                    body = raw[1:]
+                                    for i in range(0, len(body), MAX_BIN_CHUNK):
+                                        await upstream.send(prefix + body[i:i + MAX_BIN_CHUNK])
+                                else:
+                                    await upstream.send(raw)
+                            elif msg.get("text") is not None:
+                                await upstream.send(msg["text"])
+
+                    async def _upstream_to_client() -> None:
+                        async for data in upstream:
+                            if isinstance(data, (bytes, bytearray)):
+                                await ws.send_bytes(bytes(data))
+                            else:
+                                await ws.send_text(str(data))
+
+                    t1 = asyncio.create_task(_client_to_upstream())
+                    t2 = asyncio.create_task(_upstream_to_client())
+                    done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
+                    for p in pending:
+                        p.cancel()
+                    if client_closed:
                         break
-                    if msg.get("bytes") is not None:
-                        await upstream.send(msg["bytes"])
-                    elif msg.get("text") is not None:
-                        await upstream.send(msg["text"])
-
-            async def _upstream_to_client() -> None:
-                async for data in upstream:
-                    if isinstance(data, (bytes, bytearray)):
-                        await ws.send_bytes(bytes(data))
-                    else:
-                        await ws.send_text(str(data))
-
-            t1 = asyncio.create_task(_client_to_upstream())
-            t2 = asyncio.create_task(_upstream_to_client())
-            done, pending = await asyncio.wait({t1, t2}, return_when=asyncio.FIRST_COMPLETED)
-            for p in pending:
-                p.cancel()
-    except Exception as exc:
-        try:
-            await ws.send_json({"ok": False, "error": str(exc)[:240]})
-        except Exception:
-            pass
+            except Exception as exc:
+                if client_closed or attempt >= 2:
+                    try:
+                        await ws.send_json({"ok": False, "error": str(exc)[:240]})
+                    except Exception:
+                        pass
+                    break
+                await asyncio.sleep(1.5)
     finally:
         try:
             await ws.close()
@@ -2479,12 +2556,13 @@ async def task_followup(body: FollowupIn, token: str = Header("", alias="X-Pixi-
 # chat
 # --------------------------------------------------------------------------- #
 class ChatIn(BaseModel):
-    text: str
+    text: str = ""
     persona_id: str | None = None
     lang: str = "auto"
     allow_tools: bool = True
     voice_mood: dict[str, Any] | None = None
     route: str = ""
+    attachments: list[dict[str, Any]] = []
 
 class RouteIn(BaseModel):
     text: str
@@ -2530,17 +2608,196 @@ async def orchestrator_cancel(body: OrchestratorCancelIn, token: str = Header(""
     return orchestrator.cancel_task(body.task_id, body.reason)
 
 
+@app.post("/api/chat/attach")
+async def chat_attach(file: UploadFile = File(...), token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
+    """Upload an image or document (PNG/JPG/JPEG/WEBP/GIF/BMP/TIFF, PDF, DOCX, DOC,
+    XLSX, PPTX, RTF, TXT, CSV, JSON, code, etc.) for multimodal VLM chat."""
+    gated(token)
+    import base64
+    import io
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(400, "Empty file.")
+    if len(raw) > 25 * 1024 * 1024:
+        raise HTTPException(400, "File exceeds 25 MB limit.")
+    orig_name = Path(file.filename or "attachment").name
+    ext = Path(orig_name).suffix.lower()
+    ctype = (file.content_type or "").lower()
+    aid = uuid.uuid4().hex[:12]
+    safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", orig_name).strip("_") or f"file{ext}"
+    config.UPLOADS.mkdir(parents=True, exist_ok=True)
+    saved_path = config.UPLOADS / f"{aid}_{safe_name}"
+    saved_path.write_bytes(raw)
+
+    image_exts = {".png", ".jpg", ".jpeg", ".jfif", ".webp", ".gif", ".bmp", ".tif", ".tiff", ".ico", ".avif", ".heic"}
+    is_image = (ctype.startswith("image/") and ext != ".svg") or ext in image_exts
+    if is_image:
+        data_url = ""
+        out_mime = "image/jpeg"
+        try:
+            from PIL import Image
+            img = Image.open(io.BytesIO(raw))
+            if img.mode in ("RGBA", "LA", "P"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                if img.mode == "P":
+                    img = img.convert("RGBA")
+                bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
+                img = bg
+            else:
+                img = img.convert("RGB")
+            img.thumbnail((1280, 1280))
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=84, optimize=True)
+            data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            out_mime = ctype if ctype.startswith("image/") else (f"image/{ext.lstrip('.')}" if ext else "image/png")
+            data_url = f"data:{out_mime};base64," + base64.b64encode(raw).decode("ascii")
+        return {
+            "ok": True,
+            "attachment": {
+                "id": aid,
+                "name": orig_name,
+                "kind": "image",
+                "mime": out_mime,
+                "size": len(raw),
+                "path": str(saved_path),
+                "data_url": data_url,
+            },
+        }
+
+    # Document text extraction (PDF, DOCX, DOC, XLSX, PPTX, RTF, SVG, plain text / code)
+    text_excerpt = ""
+    page_images: list[str] = []
+    if ext == ".pdf":
+        try:
+            import fitz  # PyMuPDF
+            doc = fitz.open(stream=raw, filetype="pdf")
+            chunks = [page.get_text("text") for page in doc[:12]]
+            text_excerpt = "\n\n".join(c.strip() for c in chunks if c.strip())
+            if not text_excerpt:
+                for page in doc[:2]:
+                    pix = page.get_pixmap(dpi=130)
+                    page_images.append("data:image/png;base64," + base64.b64encode(pix.tobytes("png")).decode("ascii"))
+        except Exception:
+            try:
+                from pypdf import PdfReader
+                reader = PdfReader(io.BytesIO(raw))
+                chunks = [(p.extract_text() or "").strip() for p in reader.pages[:12]]
+                text_excerpt = "\n\n".join(c for c in chunks if c)
+            except Exception:
+                text_excerpt = "(PDF uploaded; install pypdf or pymupdf for full text extraction.)"
+    elif ext == ".docx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                xml_bytes = zf.read("word/document.xml")
+            root = ET.fromstring(xml_bytes)
+            paras = ["".join(p.itertext()).strip() for p in root.iter() if p.tag.split("}")[-1] == "p"]
+            text_excerpt = "\n".join(p for p in paras if p)
+        except Exception as exc:
+            text_excerpt = f"(Could not extract DOCX text: {exc})"
+    elif ext == ".doc":
+        # Legacy binary .doc: extract readable Unicode / ASCII text runs cleanly
+        try:
+            u16 = raw.decode("utf-16-le", errors="ignore")
+            runs_u16 = [m.group(0).strip() for m in re.finditer(r"[\x20-\x7E\r\n\t]{12,}", u16)]
+            asc = raw.decode("latin-1", errors="ignore")
+            runs_asc = [m.group(0).strip() for m in re.finditer(r"[\x20-\x7E\r\n\t]{12,}", asc)]
+            best = runs_u16 if sum(len(x) for x in runs_u16) >= sum(len(x) for x in runs_asc) else runs_asc
+            text_excerpt = "\n".join(best)[:16000]
+        except Exception as exc:
+            text_excerpt = f"(Could not extract DOC text: {exc})"
+    elif ext in (".xlsx", ".xlsm"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                shared: list[str] = []
+                if "xl/sharedStrings.xml" in zf.namelist():
+                    sroot = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    shared = ["".join(si.itertext()) for si in sroot.iter() if si.tag.split("}")[-1] == "si"]
+                lines: list[str] = []
+                sheets = sorted(n for n in zf.namelist() if n.startswith("xl/worksheets/sheet") and n.endswith(".xml"))
+                for sname in sheets[:4]:
+                    sh = ET.fromstring(zf.read(sname))
+                    lines.append(f"[{Path(sname).stem}]")
+                    for row in sh.iter():
+                        if row.tag.split("}")[-1] != "row":
+                            continue
+                        vals = []
+                        for c in row:
+                            if c.tag.split("}")[-1] != "c":
+                                continue
+                            t = c.attrib.get("t", "")
+                            v_el = next((ch for ch in c if ch.tag.split("}")[-1] == "v"), None)
+                            if v_el is None or v_el.text is None:
+                                vals.append("")
+                            elif t == "s" and v_el.text.isdigit() and int(v_el.text) < len(shared):
+                                vals.append(shared[int(v_el.text)])
+                            else:
+                                vals.append(v_el.text)
+                        if any(vals):
+                            lines.append(" | ".join(vals))
+                text_excerpt = "\n".join(lines)[:16000]
+        except Exception as exc:
+            text_excerpt = f"(Could not extract XLSX text: {exc})"
+    elif ext == ".pptx":
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                slides = sorted(n for n in zf.namelist() if n.startswith("ppt/slides/slide") and n.endswith(".xml"))
+                out_slides: list[str] = []
+                for idx, sname in enumerate(slides[:20], 1):
+                    sroot = ET.fromstring(zf.read(sname))
+                    texts = [el.text.strip() for el in sroot.iter() if el.tag.split("}")[-1] == "t" and el.text and el.text.strip()]
+                    if texts:
+                        out_slides.append(f"Slide {idx}: " + " ".join(texts))
+                text_excerpt = "\n\n".join(out_slides)[:16000]
+        except Exception as exc:
+            text_excerpt = f"(Could not extract PPTX text: {exc})"
+    elif ext == ".rtf":
+        try:
+            txt = raw.decode("latin-1", errors="ignore")
+            txt = re.sub(r"\\[a-zA-Z]+-?\d* ?", "", txt)
+            txt = re.sub(r"[{}]", "", txt)
+            text_excerpt = re.sub(r"\s+", " ", txt).strip()[:16000]
+        except Exception:
+            text_excerpt = raw.decode("utf-8", errors="replace")[:16000]
+    else:
+        try:
+            text_excerpt = raw.decode("utf-8", errors="replace")
+        except Exception:
+            text_excerpt = ""
+
+    return {
+        "ok": True,
+        "attachment": {
+            "id": aid,
+            "name": orig_name,
+            "kind": "doc",
+            "mime": ctype or "text/plain",
+            "size": len(raw),
+            "path": str(saved_path),
+            "text_excerpt": text_excerpt[:16000],
+            "page_images": page_images[:2],
+        },
+    }
+
+
 @app.post("/api/chat")
 async def chat(body: ChatIn, token: str = Header("", alias="X-Pixi-Token")) -> dict[str, Any]:
     gated(token)
-    if not body.text.strip():
+    msg_text = (body.text or "").strip()
+    if not msg_text and not body.attachments:
         raise HTTPException(400, "Empty message.")
-    text_mood = mood.analyze_text(body.text)
+    if not msg_text:
+        msg_text = "Please analyze the attached file(s)."
+    text_mood = mood.analyze_text(msg_text)
     voice_mood = body.voice_mood or mood.get_last_voice()
     current = mood.fuse(text_mood, voice_mood)
     try:
-        result = await agent.respond(body.text.strip(), body.persona_id, body.lang,
-                                     body.allow_tools, current, route=body.route)
+        result = await agent.respond(msg_text, body.persona_id, body.lang,
+                                     body.allow_tools, current, route=body.route,
+                                     attachments=body.attachments)
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -3912,7 +4169,7 @@ async def take_screenshot(token: str = Header("", alias="X-Pixi-Token")) -> dict
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "app": "PIXI", "version": "9.0.0",
+    return {"ok": True, "app": "PIXI", "version": "9.1.0",
             "voice": voice.any_voice(), "face": face.any_face(),
             "key": grok.has_key()}
 

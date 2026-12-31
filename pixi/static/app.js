@@ -3039,15 +3039,87 @@ function autosize() {
   el.style.height = Math.min(110, el.scrollHeight) + "px";
 }
 
+// Pending multimodal attachments (images + docs) for the next chat turn
+let pendingAttachments = [];
+
+function renderAttachmentChips() {
+  const bar = $("#chat-attachments");
+  if (!bar) return;
+  bar.innerHTML = "";
+  if (!pendingAttachments.length) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  for (const att of pendingAttachments) {
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    if (att.kind === "image" && att.data_url) {
+      const img = document.createElement("img");
+      img.src = att.data_url;
+      img.alt = att.name;
+      chip.appendChild(img);
+    }
+    const label = document.createElement("span");
+    label.textContent = att.name || "file";
+    label.title = att.name || "file";
+    chip.appendChild(label);
+    const rm = document.createElement("button");
+    rm.type = "button";
+    rm.textContent = "×";
+    rm.title = "Remove attachment";
+    rm.onclick = () => {
+      pendingAttachments = pendingAttachments.filter((x) => x.id !== att.id);
+      renderAttachmentChips();
+    };
+    chip.appendChild(rm);
+    bar.appendChild(chip);
+  }
+}
+
+async function uploadChatFiles(fileList) {
+  const files = Array.from(fileList || []).slice(0, 4);
+  if (!files.length) return;
+  for (const f of files) {
+    if (pendingAttachments.length >= 4) {
+      toast("Up to 4 attachments per message.", "warn");
+      break;
+    }
+    const fd = new FormData();
+    fd.append("file", f);
+    try {
+      const headers = {};
+      if (S.token) headers["X-Pixi-Token"] = S.token;
+      const resp = await fetch("/api/chat/attach", { method: "POST", headers, body: fd });
+      const data = await resp.json();
+      if (data && data.ok && data.attachment) {
+        pendingAttachments.push(data.attachment);
+        renderAttachmentChips();
+      } else {
+        toast("Could not attach " + f.name + ": " + (data?.detail || "failed"), "bad");
+      }
+    } catch (err) {
+      toast("Upload failed for " + f.name, "bad");
+    }
+  }
+}
+
 async function sendText(text, voiceMood = null) {
   text = (text || "").trim();
-  if (!text) return;
+  const attachmentsToSend = pendingAttachments.slice();
+  if (!text && !attachmentsToSend.length) return;
+  if (!text) text = "Please analyze the attached file(s).";
   // Interrupt any ongoing speech/queued TTS when user gives a new input.
   S.inputSeq++;
   stopSpeech();
+  pendingAttachments = [];
+  renderAttachmentChips();
   const pid = S.personaId;
   const senderPersona = S.personas.find(x => x.id === pid) || null;
-  addMessage("user", text);
+  const displayMsg = attachmentsToSend.length
+    ? `${text}\n[Attached: ${attachmentsToSend.map(a => a.name).join(", ")}]`
+    : text;
+  addMessage("user", displayMsg);
   $("#text").value = "";
   autosize();
   S.pending[pid] = (S.pending[pid] || 0) + 1;
@@ -3065,19 +3137,28 @@ async function sendText(text, voiceMood = null) {
     // WhatsApp incl. implicit "tell Ali I'll be late", Spotify, PC control,
     // task or chat) and pass that hint to the chat pipeline.
     let routeHint = "";
-    try {
-      const routeRes = await api("/api/route", { method: "POST", body: JSON.stringify({ text }) });
-      routeHint = routeRes.route || "";
-      if (routeHint === "visual") {
-        finishPending();
-        if (S.personaId === pid) addMessage("assistant", "Sending this to the Visual session...", "", senderPersona);
-        await loadVisual(text);
-        return;
-      }
-    } catch (_) { /* fall back to normal chat */ }
+    if (!attachmentsToSend.length) {
+      try {
+        const routeRes = await api("/api/route", { method: "POST", body: JSON.stringify({ text }) });
+        routeHint = routeRes.route || "";
+        if (routeHint === "visual") {
+          finishPending();
+          if (S.personaId === pid) addMessage("assistant", "Sending this to the Visual session...", "", senderPersona);
+          await loadVisual(text);
+          return;
+        }
+      } catch (_) { /* fall back to normal chat */ }
+    }
     const res = await api("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ text, persona_id: pid, lang: S.lang, voice_mood: voiceMood || undefined, route: routeHint || undefined }),
+      body: JSON.stringify({
+        text,
+        persona_id: pid,
+        lang: S.lang,
+        voice_mood: voiceMood || undefined,
+        route: routeHint || undefined,
+        attachments: attachmentsToSend.length ? attachmentsToSend : undefined,
+      }),
     });
     finishPending();
     const resPid = res.persona_id || pid;
@@ -6813,6 +6894,136 @@ $('#gsetup-connect').onclick = async () => {
 
 const gas = $("#google-auto-setup"); if (gas) gas.onclick = () => openGoogleSetupModal();
 
+// Paperclip attachment button + drag-and-drop + clipboard image paste
+const attachBtn = $("#attach-btn");
+const attachInput = $("#attach-input");
+if (attachBtn && attachInput) {
+  attachBtn.onclick = () => attachInput.click();
+  attachInput.onchange = async () => {
+    if (attachInput.files && attachInput.files.length) {
+      await uploadChatFiles(attachInput.files);
+      attachInput.value = "";
+    }
+  };
+}
+const textComposer = $("#text");
+if (textComposer) {
+  textComposer.addEventListener("paste", async (ev) => {
+    const items = Array.from(ev.clipboardData?.items || []);
+    const files = items.filter((it) => it.kind === "file").map((it) => it.getAsFile()).filter(Boolean);
+    if (files.length) {
+      ev.preventDefault();
+      await uploadChatFiles(files);
+    }
+  });
+}
+const composerEl = document.querySelector(".composer");
+if (composerEl) {
+  composerEl.addEventListener("dragover", (ev) => { ev.preventDefault(); });
+  composerEl.addEventListener("drop", async (ev) => {
+    ev.preventDefault();
+    if (ev.dataTransfer?.files?.length) await uploadChatFiles(ev.dataTransfer.files);
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Colab GPU Server ($0 Self-Hosted VLM + Full-Duplex PersonaPlex) Settings UI
+// ---------------------------------------------------------------------------
+async function refreshColabStatus(force = false) {
+  const stEl = $("#colab-status");
+  if (!stEl) return;
+  try {
+    const r = await api(`/api/colab/status${force ? "?force=1" : ""}`);
+    const nb = $("#set-colab-notebook-url");
+    const gw = $("#set-colab-gateway-url");
+    const ar = $("#set-colab-auto-restart");
+    if (nb && !nb.value && r.notebook_url) nb.value = r.notebook_url;
+    if (gw && !gw.value && r.gateway_url) gw.value = r.gateway_url;
+    if (ar && typeof r.auto_restart === "boolean") ar.checked = r.auto_restart;
+    if (r.healthy) {
+      const parts = [];
+      parts.push(r.vllm_ready ? `VLM Ready (${r.vllm_model || "vLLM"})` : "VLM starting…");
+      parts.push(r.personaplex_ready ? "PersonaPlex Live" : "Voice standby");
+      if (r.gpu) parts.push(`${r.gpu} ${r.vram_gb || ""}GB`);
+      stEl.textContent = "Connected — " + parts.join(" · ");
+      stEl.style.color = "#4ade80";
+    } else if (r.configured) {
+      stEl.textContent = `Configured but offline (${r.error || "idle"}) — click Wake Colab Now or restart Colab.`;
+      stEl.style.color = "#fbbf24";
+    } else {
+      stEl.textContent = "Not configured — using fallback cloud chain. Open the setup guide below for $0 self-hosted VLM + Voice.";
+      stEl.style.color = "";
+    }
+  } catch {
+    stEl.textContent = "Could not check Colab gateway status.";
+  }
+}
+
+const colabSaveBtn = $("#colab-save-test");
+if (colabSaveBtn) {
+  colabSaveBtn.onclick = async () => {
+    const nb = ($("#set-colab-notebook-url")?.value || "").trim();
+    const gw = ($("#set-colab-gateway-url")?.value || "").trim();
+    const ar = !!($("#set-colab-auto-restart")?.checked);
+    colabSaveBtn.disabled = true;
+    try {
+      const r = await api("/api/colab/config", {
+        method: "POST",
+        body: JSON.stringify({ notebook_url: nb, gateway_url: gw, auto_restart: ar }),
+      });
+      await refreshColabStatus(true);
+      toast(r.healthy ? "Colab GPU gateway connected ($0 VLM primary)!" : "Saved Colab config (gateway currently offline).", r.healthy ? "ok" : "warn");
+    } catch (err) {
+      toast("Failed to save Colab config: " + (err.message || err), "bad");
+    } finally {
+      colabSaveBtn.disabled = false;
+    }
+  };
+}
+
+const colabWakeBtn = $("#colab-wake-now");
+if (colabWakeBtn) {
+  colabWakeBtn.onclick = async () => {
+    try {
+      const r = await api("/api/colab/restart", { method: "POST" });
+      toast(r.ok ? (r.message || "Opening Colab notebook…") : (r.error || "Could not wake Colab."), r.ok ? "ok" : "bad");
+    } catch (err) {
+      toast("Wake failed: " + (err.message || err), "bad");
+    }
+  };
+}
+
+const colabDuplexBtn = $("#colab-duplex-toggle");
+if (colabDuplexBtn) {
+  colabDuplexBtn.onclick = async () => {
+    if (!window.PixiDuplex) { toast("Full-duplex module not loaded.", "bad"); return; }
+    if (window.PixiDuplex.isActive()) {
+      window.PixiDuplex.stop();
+      colabDuplexBtn.textContent = "Start Live Full-Duplex Voice";
+      toast("Full-duplex PersonaPlex stopped.", "ok");
+      return;
+    }
+    colabDuplexBtn.disabled = true;
+    try {
+      const pid = (S && S.activePersonaId) || "pixi";
+      let liveLine = "";
+      const res = await window.PixiDuplex.start(pid, {
+        onStatus: (msg, live) => {
+          colabDuplexBtn.textContent = live ? "Stop Live Full-Duplex Voice" : "Start Live Full-Duplex Voice";
+        },
+        onToken: (tok) => {
+          liveLine += tok;
+          const cap = $("#voice-caption") || $("#status-text");
+          if (cap) cap.textContent = liveLine.slice(-160);
+        },
+      });
+      toast(res.ok ? "Live full-duplex PersonaPlex connected!" : ("Full-duplex unavailable: " + res.detail), res.ok ? "ok" : "warn");
+    } finally {
+      colabDuplexBtn.disabled = false;
+    }
+  };
+}
+
 /* ------------------------- Spotify guided setup ------------------------- */
 let SPOTIFY_REDIRECT_URI = "http://127.0.0.1:8765/api/spotify/callback";
 let _spSetupPoll = null;
@@ -7016,6 +7227,7 @@ $("#google-disconnect").onclick = async () => {
 const _openSettingsOrig = openSettings;
 openSettings = async function() {
   await _openSettingsOrig();
+  if (typeof refreshColabStatus === "function") refreshColabStatus(false);
   await refreshGoogleStatus().catch(() => {});
   await refreshSpotifyStatus().catch(() => {});
 };

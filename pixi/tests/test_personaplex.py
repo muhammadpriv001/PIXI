@@ -45,10 +45,30 @@ class PersonaPlexTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Alpha", str(loaded_b))
 
     def test_ws_url_format_matches_moshi_server(self):
-        url = personaplex.server_ws_url("NATF2.pt", "You enjoy having a good conversation.", seed=42)
-        self.assertIn("/api/chat?", url)
-        self.assertIn("voice_prompt=NATF2.pt", url)
-        self.assertIn("seed=42", url)
+        unified_url = personaplex.server_ws_url("NATF2.pt", "You enjoy having a good conversation.", seed=42, unified=True)
+        self.assertIn("/ws/app?", unified_url)
+        self.assertIn("voice_prompt=NATF2.pt", unified_url)
+        self.assertIn("seed=42", unified_url)
+        direct_url = personaplex.server_ws_url("NATF2.pt", "You enjoy having a good conversation.", seed=42, unified=False)
+        self.assertIn("/api/chat?", direct_url)
+
+    def test_colab_gateway_primary_routing_and_vision(self):
+        from app import colab_gateway, grok, noca_provider
+        with patch.object(colab_gateway, "is_vllm_ready", return_value=True), \
+             patch.object(colab_gateway, "vllm_base_url", return_value="https://demo.trycloudflare.com/v1"), \
+             patch.object(colab_gateway, "vllm_model", return_value="Qwen/Qwen2.5-VL-7B-Instruct"):
+            cands = grok._candidates("main")
+            self.assertTrue(cands)
+            self.assertEqual(cands[0]["provider"], "colab")
+            self.assertEqual(cands[0]["model"], "Qwen/Qwen2.5-VL-7B-Instruct")
+            self.assertEqual(cands[0]["base"], "https://demo.trycloudflare.com/v1")
+
+            noca_specs = noca_provider.ordered_specs()
+            self.assertEqual(noca_specs[0], "colab/auto")
+            self.assertTrue(noca_provider._is_vision_spec("colab/auto"))
+            prov, mid = noca_provider._split_spec("colab/auto")
+            self.assertEqual(prov, "colab")
+            self.assertEqual(mid, "Qwen/Qwen2.5-VL-7B-Instruct")
 
     async def test_light_converse_uses_pinned_prompt_and_saves_local_history(self):
         persona = {"id": "pixi", "name": "Pixi", "role": "Companion", "gender": "female", "system_prompt": "Warm, witty desktop companion."}

@@ -515,10 +515,15 @@
         <div id="notes-list" class="notes-list"></div>
       </div>
 
+      <div id="chat-attachments" class="chat-attachments hidden" aria-label="Attached files"></div>
       <footer class="composer">
         <button class="mic-btn" id="mic" title="Hold to talk (voiceprint checked)">
           <svg viewBox="0 0 24 24"><path d="M12 3a3 3 0 0 0-3 3v6a3 3 0 0 0 6 0V6a3 3 0 0 0-3-3Zm5 9a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.92V21h2v-2.08A7 7 0 0 0 19 12Z"/></svg>
         </button>
+        <button class="attach-btn" id="attach-btn" type="button" title="Attach image or document (PNG, JPG, PDF, DOCX, TXT, code)">
+          <svg viewBox="0 0 24 24"><path d="M16.5 6v11.5a4 4 0 0 1-8 0V5a2.5 2.5 0 0 1 5 0v10.5a1 1 0 0 1-2 0V6H10v9.5a2.5 2.5 0 0 0 5 0V5a4 4 0 0 0-8 0v12.5a5.5 5.5 0 0 0 11 0V6Z"/></svg>
+        </button>
+        <input id="attach-input" type="file" multiple hidden accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.xlsm,.ppt,.pptx,.rtf,.txt,.md,.csv,.tsv,.json,.py,.js,.ts,.html,.css,.log,.xml,.yaml,.yml,.sql" />
         <textarea id="text" rows="1" placeholder="Type to PIXI" title="Enter to send  /  Shift+Enter for a new line"></textarea>
         <button class="send-btn" id="send" title="Send">
           <svg viewBox="0 0 24 24"><path d="m3 20 18-8L3 4v6l12 2-12 2Z"/></svg>
@@ -737,6 +742,30 @@
           <button class="btn ghost" id="memory-refresh">Refresh memories</button>
         </div>
         <p class="muted small" id="memory-db-info"></p>
+      </section>
+
+      <section>
+        <h3>Colab GPU Server ($0 Self-Hosted VLM + PersonaPlex)</h3>
+        <p class="muted small" id="colab-status">Not configured — using fallback cloud chain.</p>
+        <p class="muted small">Host a vision-capable open-weights VLM (<code>Qwen2.5-VL</code>) + NVIDIA PersonaPlex-7B full-duplex voice on your Google Colab Pro GPU behind one reverse tunnel with <b>$0 per-API-call cost</b>. Becomes primary across OpenCode, chat, AR, and NOCA with automatic fallback.</p>
+        <label class="field"><span>Colab Notebook URL (for auto-wake on startup)</span><input id="set-colab-notebook-url" placeholder="https://colab.research.google.com/drive/..." /></label>
+        <label class="field"><span>Colab Gateway Tunnel URL</span><input id="set-colab-gateway-url" placeholder="https://xxxx.trycloudflare.com" /></label>
+        <label class="check"><input id="set-colab-auto-restart" type="checkbox" checked /> Auto-wake Colab notebook (open + Ctrl+F9) on startup when idle</label>
+        <div class="row">
+          <button class="btn primary" id="colab-save-test" type="button">Save &amp; Test</button>
+          <button class="btn" id="colab-wake-now" type="button">Wake Colab Now</button>
+          <button class="btn ghost" id="colab-duplex-toggle" type="button">Start Live Full-Duplex Voice</button>
+        </div>
+        <details style="margin-top:8px">
+          <summary class="muted small">First-time Colab GPU setup guide (3 minutes)</summary>
+          <ol class="muted small" style="margin:8px 0 0 18px;line-height:1.55">
+            <li>Accept NVIDIA's license at <code>huggingface.co/nvidia/personaplex-7b-v1</code> and create a <b>Read</b> token at <code>huggingface.co/settings/tokens</code>.</li>
+            <li>Upload <code>pixi/scripts/personaplex_colab.ipynb</code> to <b>colab.research.google.com</b>.</li>
+            <li>Select <b>Runtime -&gt; Change runtime type -&gt; A100 GPU</b> (40GB/80GB, recommended) or <b>L4 GPU</b> (24GB).</li>
+            <li>Click the <b>Key icon (Secrets)</b> in Colab's sidebar -&gt; add secret <code>HF_TOKEN</code> -&gt; toggle <b>Notebook access ON</b>.</li>
+            <li>Press <b>Ctrl+F9 (Run All)</b>. Copy the printed <code>COLAB_GATEWAY_URL=https://....trycloudflare.com</code> and your notebook URL above, then click <b>Save &amp; Test</b>.</li>
+          </ol>
+        </details>
       </section>
 
       <section>
@@ -1479,7 +1508,8 @@
 <script src="/static/vendor/leaflet/leaflet.js"></script>
 <script type="module" src="/static/world-globe.js?v=12"></script>
 <script src="/static/vision-core.js?v=1"></script>
-<script src="/static/app.js?v=9.0.0"></script>
+<script src="/static/personaplex-duplex.js?v=9.1.0"></script>
+<script src="/static/app.js?v=9.1.0"></script>
 <script src="/static/pose-metrics.js?v=2"></script>
 <script src="/static/ar.js?v=14"></script>
 <script src="/static/ink.js?v=5.2.1"></script>

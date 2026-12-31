@@ -264,8 +264,15 @@ async def probe_local_async(timeout: float = 1.0) -> dict[str, Any]:
 
 
 def main_chain() -> list[str]:
-    """PIXI's global opencode chain from config."""
+    """PIXI's global opencode chain from config (with $0 Colab VLM primary when live)."""
     chain: list[str] = []
+    try:
+        from . import colab_gateway
+        if colab_gateway.is_vllm_ready():
+            colab_gateway.sync_opencode_config()
+            chain.append(f"colab/{colab_gateway.vllm_model()}")
+    except Exception:
+        pass
     preferred = (getattr(config, "OPENCODE_MODEL", "") or "").strip()
     pool = [preferred, *(getattr(config, "OPENCODE_MODELS", []) or [])]
     for m in pool:

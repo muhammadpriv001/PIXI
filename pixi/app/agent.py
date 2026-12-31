@@ -1,4 +1,4 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import asyncio
 import json
@@ -164,15 +164,25 @@ _LAST_PREEMPTION: dict[str, Any] | None = None
 
 def _model_chain(profile: str = "") -> list[str]:
     profile = str(profile or "").strip()
+    chain: list[str] = []
+    try:
+        from . import colab_gateway
+        if colab_gateway.is_vllm_ready():
+            colab_gateway.sync_opencode_config()
+            chain.append(f"colab/{colab_gateway.vllm_model()}")
+    except Exception:
+        pass
     if profile:
         try:
             from . import model_profiles
             chosen = model_profiles.chain(profile)
             if chosen:
-                return chosen
+                for m in chosen:
+                    if m not in chain:
+                        chain.append(m)
+                return chain
         except Exception:
             log.debug("model profile lookup failed", exc_info=True)
-    chain: list[str] = []
     preferred = (getattr(config, "OPENCODE_MODEL", "") or "").strip()
     pool = [preferred, *(getattr(config, "OPENCODE_MODELS", []) or [])]
     for m in pool:
@@ -3732,11 +3742,67 @@ async def respond(text: str, persona_id: str | None = None,
                   mood_info: dict[str, Any] | None = None,
                   context_key: str = "",
                   route: str = "",
-                  notify: dict[str, Any] | None = None) -> dict[str, Any]:
+                  notify: dict[str, Any] | None = None,
+                  attachments: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     raw_text = text
     main = persona(persona_id)
     persona_id = str(main["id"])
     route_hint = str(route or "").strip().lower().replace("-", "_")
+    attach_list = [a for a in (attachments or []) if isinstance(a, dict)]
+    if attach_list:
+        names = ", ".join(str(a.get("name") or "file") for a in attach_list[:6])
+        await _add("user", f"{text}\n[Attached: {names}]", persona_id)
+        try:
+            from . import personaplex
+            profile = personaplex.load_persona_profile(main)
+            sys_prompt = str(profile.get("system_prompt_tagged") or main.get("system_prompt") or "You are a helpful AI assistant.")
+            user_blocks: list[dict[str, Any]] = []
+            doc_parts: list[str] = []
+            img_count = 0
+            for att in attach_list:
+                kind = str(att.get("kind") or "")
+                name = str(att.get("name") or "file")
+                if kind == "image" and att.get("data_url") and img_count < 4:
+                    user_blocks.append({"type": "image_url", "image_url": {"url": str(att["data_url"])}})
+                    img_count += 1
+                else:
+                    excerpt = str(att.get("text_excerpt") or "").strip()
+                    if excerpt:
+                        doc_parts.append(f"--- Document: {name} ---\n{excerpt[:12000]}")
+                    for pimg in (att.get("page_images") or [])[:2]:
+                        if pimg and img_count < 4:
+                            user_blocks.append({"type": "image_url", "image_url": {"url": str(pimg)}})
+                            img_count += 1
+            prompt_text = text
+            if doc_parts:
+                prompt_text = prompt_text + "\n\n" + "\n\n".join(doc_parts)
+            if user_blocks:
+                user_content: Any = [{"type": "text", "text": prompt_text}, *user_blocks]
+            else:
+                user_content = prompt_text
+            msgs = [
+                {"role": "system", "content": f"{sys_prompt}\nAnalyze the user's attached image(s)/document(s) accurately and concisely in character."},
+                {"role": "user", "content": user_content},
+            ]
+            res = await grok.complete_chain(msgs, profile="vision", max_tokens=900, temperature=0.3)
+            reply_text = str(res.get("content") or "").strip() or "I reviewed the attachment."
+            model_used = str(res.get("model") or "vlm")
+            personaplex.append_history(persona_id, f"{text} [Attached: {names}]", reply_text)
+            await _add("assistant", reply_text, persona_id)
+            return {
+                "reply": reply_text,
+                "persona": main,
+                "persona_id": persona_id,
+                "tools": ["multimodal_attach"],
+                "model": model_used,
+                "error": "",
+            }
+        except Exception as exc:
+            log.warning("multimodal attachment handling failed: %s", exc)
+            err_reply = f"I couldn't process the attachment right now: {str(exc)[:180]}"
+            await _add("assistant", err_reply, persona_id)
+            return {"reply": err_reply, "persona": main, "persona_id": persona_id, "tools": [], "model": "", "error": str(exc)[:200]}
+
     await _add("user", text, persona_id)
     if _is_decepticon_persona(main):
         return await _decepticon_direct_reply(main, text, lang=lang)

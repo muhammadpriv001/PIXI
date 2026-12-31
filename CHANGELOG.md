@@ -7,6 +7,62 @@ Only releases tagged with a SemVer version in the project history are documented
 unversioned commits are not listed separately. Entries are ordered newest first,
 from the current release back to Version 1.0.0.
 
+## [9.1.0] - 2026-12-31
+
+Zero-API-cost self-hosted VLM/LLM + full-duplex NVIDIA PersonaPlex unified Google Colab Pro
+gateway as PRIMARY across all PIXI LLM chains (with existing cloud providers as automatic
+fallback), full-duplex binary WebSocket client, and automatic Colab notebook self-restart on
+startup.
+
+### Added
+- **Unified Zero-API-Cost Colab Pro Gateway (`pixi/scripts/personaplex_colab.ipynb`):**
+  upgraded the Colab notebook to host both **System 1** (NVIDIA PersonaPlex-7B `moshi.server` on
+  `:8998`) and **System 2** (vision-capable vLLM OpenAI-compatible server on `:8000` —
+  `Qwen/Qwen2.5-VL-7B-Instruct` on A100 40/80GB, or L4 native FP8 `Qwen/Qwen2.5-VL-3B-Instruct`
+  with `--quantization fp8` on L4 24GB) behind a single `aiohttp` gateway on port **`8765`**
+  (avoiding Colab's occupied `8080`) and a no-SIGPIPE `cloudflared` tunnel (with `localhost.run`
+  SSH fallback). Exposes `GET /health`, `/v1/*` OpenAI-compatible VLM proxy (supporting images
+  and `json_schema` guided decoding), `/api/chat`, and the unified binary WebSocket `/ws/app`
+  (`0x00` handshake, `0x01` 24kHz Ogg/Opus audio, `0x02` live UTF-8 tokens, `0x03` JSON
+  control/intent with `epoch_id` cancellation).
+- **Colab Gateway Manager & OpenCode Auto-Wiring (`pixi/app/colab_gateway.py`, `pixi/app/main.py`):**
+  persists `notebook_url`, `gateway_url`, `health_url`, `ws_url`, `vllm_model`, and `auto_restart`
+  in git-ignored `pixi/data/colab_state.json`, caches 3-second `/health` probes, automatically
+  syncs `pixi/opencode.json` (and `~/.config/opencode/opencode.json`) with a vision-enabled
+  `colab` OpenAI-compatible provider, and exposes `GET /api/colab/status`, `POST /api/colab/config`,
+  and `POST /api/colab/restart`.
+- **Full-Duplex Binary WebSocket Client & Hardened Proxy (`pixi/static/personaplex-duplex.js`, `pixi/app/main.py`):**
+  added `window.PixiDuplex` implementing the `0x00`/`0x01`/`0x02`/`0x03` protocol with live mic
+  Opus streaming, real-time audio playback, streaming captions, and `epoch_id` barge-in/abort;
+  hardened `/ws/personaplex/{persona_id}` for Windows `websockets` v14+ (`ssl.create_default_context()`,
+  `family=socket.AF_INET`, `ping_interval=None`, auto-reconnect, `< 44 KB` binary chunking).
+- **Self-Restarting Colab Launcher & Settings Guide (`pixi/scripts/colab_auto_restart.py`, `pixi/run.ps1`, `pixi/static/index.html`, `pixi/static/app.js`):**
+  `run.ps1` / `run.cmd` probes `GET <health_url>` (3s timeout) on startup and automatically opens
+  `notebook_url` + triggers `Ctrl+F9` (Run All) if Colab idled out (`PIXI_SKIP_COLAB_WAKE=1`
+  disables it). Added **Settings -> Colab GPU Server** with live status, URL config, Save & Test,
+  Wake Colab Now, Live Full-Duplex Voice toggle, and an inline 3-minute first-time setup guide.
+- **Multimodal Chat Attachments — Paperclip, Drag-and-Drop & Paste (`pixi/app/main.py`, `pixi/app/agent.py`, `pixi/static/index.html`, `pixi/static/style.css`, `pixi/static/app.js`):**
+  added `POST /api/chat/attach`, a paperclip button (`#attach-btn`), thumbnail/filename preview
+  chips (`#chat-attachments`), drag-and-drop, and clipboard image paste (`Ctrl+V`) in the chat
+  composer (up to 4 files per message). Supports images (`.png` including RGBA transparency,
+  `.jpg`, `.jpeg`, `.jfif`, `.webp`, `.gif`, `.bmp`, `.tif`, `.tiff`, `.avif`, `.heic`) and
+  documents (`.pdf`, `.docx`, legacy `.doc`, `.xlsx`/`.xlsm`, `.pptx`, `.rtf`, `.txt`, `.md`,
+  `.csv`, `.tsv`, `.json`, `.xml`, `.yaml`, `.sql`, code/logs), routing them directly through
+  `grok.complete_chain(..., profile="vision")` to the $0 Colab `Qwen2.5-VL` primary with automatic
+  cloud vision fallback.
+
+### Changed
+- **$0 Self-Hosted Colab VLM as Primary Across All Chains (`pixi/app/grok.py`, `pixi/app/noca_provider.py`, `pixi/app/model_profiles.py`, `pixi/app/agent.py`, `pixi/app/config.py`, `pixi/.env.example`):**
+  placed `colab/auto` (active Colab VLM) at index 0 of direct chat/JSON (`grok.py`), NOCA text &
+  vision (`/api/noca/v1`), OpenCode CLI (`_model_chain` + `opencode.json`), and all model profiles
+  whenever Colab `/health` reports `vllm_ready: true`, seamlessly falling back to the existing
+  Groq/Gemini/Kilo/OpenRouter/OpenCode chain whenever Colab is offline.
+
+### Removed
+- **Unused `pixi/personas/` directory (`pixi/app/config.py`):**
+  removed the empty legacy `PERSONAS_DIR` placeholder folder and stopped creating it at boot
+  (character data lives in SQLite `pixi/data/pixi.db` and per-user `pixi/data/personaplex_profiles/`).
+
 ## [9.0.0] - 2026-12-27
 
 Decepticon character and isolated red-team / security-maker runtime, Character Workspace

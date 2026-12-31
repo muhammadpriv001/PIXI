@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version" src="https://img.shields.io/badge/version-9.0.0-6366f1" />
+  <img alt="Version" src="https://img.shields.io/badge/version-9.1.0-6366f1" />
   <img alt="Platform" src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0ea5e9" />
   <img alt="Backend" src="https://img.shields.io/badge/backend-FastAPI-009688" />
   <img alt="Desktop" src="https://img.shields.io/badge/desktop-Electron-47848f" />
@@ -602,8 +602,32 @@ How PIXI uses NOCA:
 
 ## NVIDIA PersonaPlex — Personas, Voices & Google Colab GPU Setup
 
-PIXI uses **[NVIDIA PersonaPlex](https://github.com/NVIDIA/personaplex)** (`nvidia/personaplex-7b-v1`)
-for character personalities, tone controls, and optional real-time full-duplex speech-to-speech audio.
+PIXI v9.1.0 combines **System 1** ([NVIDIA PersonaPlex-7B](https://github.com/NVIDIA/personaplex)
+full-duplex speech-to-speech on `:8998`) and **System 2** (self-hosted vision-capable **vLLM**
+OpenAI API on `:8000` — `Qwen/Qwen2.5-VL-7B-Instruct` on A100 40/80GB or L4 native FP8
+`Qwen/Qwen2.5-VL-3B-Instruct` on L4 24GB) behind **one unified `aiohttp` gateway on port `8765`**
+(never `8080`, which Colab occupies) and a single reverse tunnel (`cloudflared` with `localhost.run`
+SSH fallback).
+
+- **$0 per-API-call LLM/VLM as primary:** When your Colab gateway is live, `pixi/app/colab_gateway.py`
+  automatically places it FIRST across direct chat/JSON (`grok.py`), NOCA vision/text (`/api/noca/v1`),
+  OpenCode CLI (`opencode.json` auto-synced), and all model profiles — while keeping your existing
+  Groq/Gemini/Kilo/OpenRouter/OpenCode chain as an automatic fallback whenever Colab is offline.
+- **Self-restarting on startup (`run.ps1` / `run.cmd`):** Save your Colab notebook URL & tunnel URL
+  in **Settings → Colab GPU Server** (persisted in git-ignored `pixi/data/colab_state.json`). On
+  every launch, `pixi/scripts/colab_auto_restart.py` probes `GET <health_url>` (3 s timeout); if
+  Colab idled out, it opens the notebook and sends `Ctrl+F9` (Run All) automatically
+  (`PIXI_SKIP_COLAB_WAKE=1` disables it).
+- **Full-duplex binary WebSocket (`/ws/app` & `pixi/static/personaplex-duplex.js`):** Single binary
+  protocol (`0x00` handshake, `0x01` 24 kHz Ogg/Opus audio, `0x02` live UTF-8 text tokens, `0x03`
+  JSON control/intent with `epoch_id` cancellation), hardened for Windows `websockets` v14+
+  (`ssl.create_default_context()`, `family=socket.AF_INET`, `ping_interval=None`, `< 44 KB` chunking).
+- **Multimodal chat attachments (images & documents):** Click the paperclip button in the chat
+  composer, drag-and-drop files, or paste screenshots (`Ctrl+V`) to attach up to 4 images
+  (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`, `.bmp`, `.tif`, `.avif`, `.heic`) or documents
+  (`.pdf`, `.docx`, `.doc`, `.xlsx`, `.pptx`, `.rtf`, `.txt`, `.md`, `.csv`, `.json`, code).
+  Attachments route directly to your $0 Colab `Qwen2.5-VL` VLM primary (with automatic cloud
+  vision fallback).
 
 ### Operating modes
 
@@ -1491,7 +1515,7 @@ PIXI/
 
 ## Version
 
-**Current PIXI version: 9.0.0** (released 2026-12-27)
+**Current PIXI version: 9.1.0** (released 2026-12-31)
 
 - Local-first desktop AI companion for Windows
 - License: MIT (see `LICENSE`)

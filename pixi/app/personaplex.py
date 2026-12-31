@@ -274,13 +274,20 @@ def list_local_profiles(user_override: str = "") -> list[dict[str, Any]]:
 # PersonaPlex server detection & WebSocket URL builder
 # --------------------------------------------------------------------------- #
 def server_base_url() -> str:
+    try:
+        from . import colab_gateway
+        gw = colab_gateway.gateway_url()
+        if gw:
+            return gw
+    except Exception:
+        pass
     explicit = (config.PERSONAPLEX_URL or "").strip().rstrip("/")
     if explicit:
         return explicit
     return f"http://127.0.0.1:{config.PERSONAPLEX_PORT}"
 
 
-def server_ws_url(voice_prompt: str, text_prompt: str, seed: int | None = None) -> str:
+def server_ws_url(voice_prompt: str, text_prompt: str, seed: int | None = None, *, unified: bool | None = None) -> str:
     base = server_base_url()
     if base.startswith("https://"):
         ws_base = "wss://" + base[len("https://"):]
@@ -296,7 +303,9 @@ def server_ws_url(voice_prompt: str, text_prompt: str, seed: int | None = None) 
     }
     if seed is not None:
         params["seed"] = str(int(seed))
-    return f"{ws_base.rstrip('/')}/api/chat?{urllib.parse.urlencode(params)}"
+    use_unified = unified if unified is not None else (not base.startswith("http://127.0.0.1:8998") and not base.startswith("https://127.0.0.1:8998"))
+    route = "/ws/app" if use_unified else "/api/chat"
+    return f"{ws_base.rstrip('/')}{route}?{urllib.parse.urlencode(params)}"
 
 
 def runtime_installed() -> bool:
@@ -305,10 +314,18 @@ def runtime_installed() -> bool:
     return venv_py.exists() and repo.exists()
 
 
-async def probe_server(timeout: float = 4.0) -> bool:
-    """Check whether a live NVIDIA PersonaPlex moshi.server is reachable."""
+async def probe_server(timeout: float = 3.5) -> bool:
+    """Check whether a live NVIDIA PersonaPlex gateway or moshi.server is reachable."""
     if config.PERSONAPLEX_MODE == "light":
         return False
+    try:
+        from . import colab_gateway
+        if colab_gateway.gateway_url():
+            h = await colab_gateway.probe_health(timeout=timeout)
+            if h.get("ok"):
+                return bool(h.get("personaplex_ready") or h.get("vllm_ready"))
+    except Exception:
+        pass
     base = server_base_url()
     http_url = base
     if http_url.startswith("wss://"):

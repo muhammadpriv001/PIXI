@@ -34,7 +34,7 @@ _AUTH_JSON_PATHS = (
     Path.home() / ".local" / "share" / "opencode" / "auth.json",
     Path.home() / ".config" / "opencode" / "auth.json",
 )
-_PROVIDER_PREFIXES = {"groq", "google", "gemini", "openrouter", "deepseek", "xai", "kilo", "opencode"}
+_PROVIDER_PREFIXES = {"colab", "groq", "google", "gemini", "openrouter", "deepseek", "xai", "kilo", "opencode"}
 
 
 def credentials() -> tuple[str, str, str]:
@@ -88,6 +88,16 @@ def _auth_api_key(provider: str) -> str:
 def _provider_credentials(provider: str) -> tuple[str, str]:
     """Return (api_key, base_url) for a chain provider prefix."""
     prov = str(provider or "").lower()
+    if prov == "colab":
+        try:
+            from . import colab_gateway
+            if colab_gateway.is_vllm_ready():
+                base = colab_gateway.vllm_base_url()
+                if base:
+                    return "colab-local", base
+        except Exception:
+            pass
+        return "", ""
     if prov == "groq":
         _key, _model, base = credentials()
         key = (
@@ -175,6 +185,12 @@ def _resolve_model(spec: str) -> dict[str, str] | None:
         key, base = _provider_credentials(provider)
         if not key or not base:
             return None
+        if provider == "colab" and model.lower() in ("auto", "default", "vllm"):
+            try:
+                from . import colab_gateway
+                model = colab_gateway.vllm_model()
+            except Exception:
+                model = config.COLAB_VLLM_MODEL
         return {"spec": raw, "key": key, "base": base, "model": model, "provider": provider}
     # Bare model id: use the configured direct Groq/xAI credentials.
     key, _cfg_model, base = credentials()
@@ -206,10 +222,19 @@ def model_chain(profile: str = "background") -> list[str]:
 
 
 def _candidates(profile: str = "background") -> list[dict[str, str]]:
-    """Every directly reachable model in chain order (deduplicated)."""
+    """Every directly reachable model in chain order (deduplicated).
+    When the self-hosted $0 Google Colab VLM gateway is live, it is always
+    placed FIRST as primary (with the existing cloud chain as fallback)."""
     out: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    for spec in model_chain(profile):
+    specs = list(model_chain(profile))
+    try:
+        from . import colab_gateway
+        if colab_gateway.is_vllm_ready() and not any(s.lower().startswith("colab/") for s in specs):
+            specs.insert(0, "colab/auto")
+    except Exception:
+        pass
+    for spec in specs:
         resolved = _resolve_model(spec)
         if not resolved:
             continue
@@ -310,19 +335,19 @@ def _stored_active_model() -> str:
 def _ordered_candidates(profile: str = "background") -> list[dict[str, str]]:
     """Healthy models first, then models whose cooldown expired/hasn't elapsed.
 
-    The last successfully used model goes first so a working free model is
-    reused until it actually fails, then the rest of the chain is tried in
-    order.  If every model is cooling we still try them (the quota may have
-    reset or the network may be back).
+    When the $0 self-hosted Colab VLM is live and healthy, it always stays
+    primary at the head of the chain; otherwise the last successfully used
+    fallback model goes first.
     """
     candidates = _candidates(profile)
     if not candidates:
         return []
+    colab_cands = [c for c in candidates if c.get("provider") == "colab" and not _model_is_cooling(c["spec"])]
     active = _stored_active_model()
-    ordered: list[dict[str, str]] = []
+    ordered: list[dict[str, str]] = list(colab_cands)
     if active:
         for c in candidates:
-            if c["spec"] == active:
+            if c["spec"] == active and c not in ordered:
                 ordered.append(c)
                 break
     for c in candidates:
